@@ -1,0 +1,98 @@
+//! Debug information for the Win32 sample program.
+//!
+//! The sample keeps a table right before its only interesting procedure. It
+//! starts with a mark, so no address has to be written down here.
+
+use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
+
+const MARK: &[u8] = b"DELPHI-DBG-TEST:";
+pub const SAMPLE_FILE: &str = "Sample.pas";
+pub const SAMPLE_CLASS: &str = "@Sample@TSample";
+
+/// Line numbers given to the procedure `Sample.TSample.Compute`.
+pub struct SampleLines;
+
+impl SampleLines {
+    pub const BEGIN: u16 = 10;
+    /// `Doubled := Count * 2`
+    pub const DOUBLE_COUNT: u16 = 11;
+    /// `Product := Product * 2`
+    pub const DOUBLE_PRODUCT: u16 = 12;
+    pub const END: u16 = 14;
+}
+
+/// Returns the sample with debug information, or `None` if it has no table.
+pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
+    let mark = sample.windows(MARK.len()).position(|bytes| bytes == MARK)?;
+    let word = |index: usize| read32(sample, mark + MARK.len() + 4 * index);
+    let [line11, line12, line14, length, product] =
+        [word(0)?, word(1)?, word(2)?, word(3)?, word(4)?];
+    let code = u32::try_from(mark + MARK.len() + 20).ok()?;
+    let sections = read_sections(sample)?;
+    let find = |matches: &dyn Fn(&Section) -> bool| {
+        let index = sections.iter().position(matches)?;
+        Some((u16::try_from(index + 1).ok()?, &sections[index]))
+    };
+    let (text, section) =
+        find(&|section| (section.start..section.start + section.size).contains(&code))?;
+    let start = code - section.start;
+    let pe = usize::try_from(read32(sample, 0x3c)?).ok()?;
+    let product = product - read32(sample, pe + 52)?;
+    let (data, data_section) =
+        find(&|section| (section.rva..section.rva + section.virtual_size).contains(&product))?;
+
+    let mut info = DebugInfo::new(SAMPLE_FILE);
+    let class = info.class(SAMPLE_CLASS);
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Compute$qqri",
+        section: text,
+        distance: start,
+        length,
+        frame_start: line11,
+        frame_end: line14,
+        locals: &[
+            ("Self", -4, class),
+            ("Count", -8, INTEGER),
+            ("Doubled", -12, INTEGER),
+            ("$1", -12, INTEGER),
+        ],
+        registers: &[],
+    });
+    info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
+    info.line(text, start, SampleLines::BEGIN);
+    info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
+    info.line(text, start + line12, SampleLines::DOUBLE_PRODUCT);
+    info.line(text, start + line14, SampleLines::END);
+    let mut exe = sample.to_vec();
+    exe.extend(info.build());
+    Some(exe)
+}
+
+struct Section {
+    rva: u32,
+    virtual_size: u32,
+    start: u32,
+    size: u32,
+}
+
+fn read_sections(exe: &[u8]) -> Option<Vec<Section>> {
+    let pe = usize::try_from(read32(exe, 0x3c)?).ok()?;
+    let count = read32(exe, pe + 4)? >> 16;
+    let table = pe + 24 + usize::try_from(read32(exe, pe + 20)? & 0xffff).ok()?;
+    (0..usize::try_from(count).ok()?)
+        .map(|index| {
+            let at = table + 40 * index;
+            Some(Section {
+                virtual_size: read32(exe, at + 8)?,
+                rva: read32(exe, at + 12)?,
+                size: read32(exe, at + 16)?,
+                start: read32(exe, at + 20)?,
+            })
+        })
+        .collect()
+}
+
+fn read32(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}

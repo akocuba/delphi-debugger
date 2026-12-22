@@ -1,0 +1,291 @@
+//! Debugs a real Win32 program. Needs the built sample, but no Delphi.
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
+use process::{AttachError, WindowsProgram, find};
+use session::{
+    Address, Debuggee, End, Ending, ExeIdentity, Memory, Origin, Session, State, StopReason,
+    Symbols, Value,
+};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn read_symbols() -> Symbols {
+    Symbols::read(std::fs::read(sample_exe()).unwrap()).unwrap()
+}
+
+fn start() -> Session<WindowsProgram> {
+    let exe = sample_exe();
+    let program = WindowsProgram::start(exe, exe.parent().unwrap()).unwrap();
+    Session::new(program, read_symbols(), Origin::Launched)
+}
+
+/// The sample started without a debugger. Ended together with the test.
+struct Running {
+    child: Child,
+    input: Option<ChildStdin>,
+}
+
+impl Running {
+    fn new(mode: &str) -> Self {
+        let mut child = Command::new(sample_exe())
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        let output = child.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let input = child.stdin.take();
+        Self { child, input }
+    }
+
+    fn attach(&self) -> Session<WindowsProgram> {
+        let symbols = read_symbols();
+        let program = WindowsProgram::attach(self.child.id(), symbols.identity()).unwrap();
+        Session::new(program, symbols, Origin::Attached)
+    }
+
+    fn go(&mut self) {
+        let input = self.input.as_mut().unwrap();
+        input.write_all(b"go\n").unwrap();
+    }
+
+    /// Closes the input and waits for the exit code.
+    fn finish(mut self) -> i32 {
+        drop(self.input.take());
+        self.child.wait().unwrap().code().unwrap()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+fn wait_for_change(session: &mut Session<WindowsProgram>) -> State {
+    let started = Instant::now();
+    while *session.state() == State::Running {
+        assert!(started.elapsed() < LIMIT, "nothing happened");
+        session.turn(Duration::from_millis(100)).unwrap();
+    }
+    session.state().clone()
+}
+
+fn is_at_breakpoint(state: &State) -> bool {
+    matches!(state, State::Stopped(stop) if matches!(stop.reason, StopReason::Breakpoint { .. }))
+}
+
+fn value(session: &Session<WindowsProgram>, name: &str) -> Value {
+    let variables = session.variables().unwrap();
+    let mut all = variables.locals.into_iter().chain(variables.globals);
+    all.find(|variable| variable.name == name).unwrap().value
+}
+
+#[test]
+fn starts_stops_and_reads_variables() {
+    let mut session = start();
+    let line = u32::from(SampleLines::DOUBLE_PRODUCT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    for product in [1.5, 3.0, 6.0] {
+        session.resume().unwrap();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        assert_eq!(session.place().unwrap().line, line);
+        assert_eq!(value(&session, "Count"), Value::Integer(21));
+        assert_eq!(value(&session, "Doubled"), Value::Integer(42));
+        assert_eq!(value(&session, "Product"), Value::Double(product));
+        let object = value(&session, "Self");
+        assert!(matches!(object, Value::Object { class, .. } if class == "TDerivedSample"));
+    }
+    session.resume().unwrap();
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(wait_for_change(&mut session), ended);
+}
+
+#[test]
+fn passes_neighbouring_breakpoints_one_by_one() {
+    let mut session = start();
+    let lines = [
+        SampleLines::DOUBLE_COUNT,
+        SampleLines::DOUBLE_PRODUCT,
+        SampleLines::END,
+    ];
+    for line in lines {
+        session
+            .set_breakpoint(SAMPLE_FILE, u32::from(line))
+            .unwrap();
+    }
+    for line in lines.repeat(3) {
+        session.resume().unwrap();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        assert_eq!(session.place().unwrap().line, u32::from(line));
+        assert_eq!(value(&session, "Count"), Value::Integer(21));
+    }
+    session.resume().unwrap();
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(wait_for_change(&mut session), ended);
+}
+
+#[test]
+fn closes_a_launched_program_standing_at_a_breakpoint() {
+    let mut session = start();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    session.resume().unwrap();
+    wait_for_change(&mut session);
+    session.end(End::AsFound).unwrap();
+    let ended = State::Ended(Ending::Exited { code: 1 });
+    assert_eq!(*session.state(), ended);
+}
+
+#[test]
+fn attaches_and_leaves_the_program_running() {
+    let mut running = Running::new("go");
+    for _ in 0..2 {
+        let mut session = running.attach();
+        let line = u32::from(SampleLines::DOUBLE_PRODUCT);
+        session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+        running.go();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        assert_eq!(value(&session, "Doubled"), Value::Integer(42));
+        session.end(End::AsFound).unwrap();
+        assert_eq!(*session.state(), State::Ended(Ending::Detached));
+        running.go();
+    }
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn leaves_the_code_exactly_as_it_was() {
+    let mut running = Running::new("go");
+    let symbols = read_symbols();
+    let mut program = WindowsProgram::attach(running.child.id(), symbols.identity()).unwrap();
+    let place = symbols.find_line(SAMPLE_FILE, 11).unwrap()[0].at;
+    let at = Address(program.base().0 + place.0);
+    let read = |program: &WindowsProgram| {
+        let mut code = [0; 16];
+        program.read(at, &mut code).unwrap();
+        code
+    };
+    let before = read(&program);
+    program.insert_trap(at).unwrap();
+    assert_eq!(read(&program), before, "the trap must not be visible");
+    assert!(program.insert_trap(at).is_err(), "no second trap");
+    program.detach().unwrap();
+
+    let again = WindowsProgram::attach(running.child.id(), symbols.identity());
+    let mut again = again.unwrap();
+    assert_eq!(read(&again), before);
+    again.detach().unwrap();
+    running.go();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn counts_every_hit_of_four_threads() {
+    let mut running = Running::new("threads");
+    let mut session = running.attach();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    running.go();
+    while is_at_breakpoint(&wait_for_change(&mut session)) {
+        session.resume().unwrap();
+    }
+    assert_eq!(session.breakpoints()[0].hits, 8000);
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(*session.state(), ended);
+}
+
+#[test]
+fn detaches_in_the_middle_of_busy_threads() {
+    for hits in [1, 2, 50, 501] {
+        let mut running = Running::new("threads");
+        let mut session = running.attach();
+        let line = u32::from(SampleLines::DOUBLE_COUNT);
+        session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+        running.go();
+        for _ in 0..hits {
+            assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+            session.resume().unwrap();
+        }
+        session.end(End::Detach).unwrap();
+        assert_eq!(running.finish(), 7, "after {hits} hits");
+    }
+}
+
+#[test]
+fn removes_and_restores_breakpoints_under_running_threads() {
+    let mut running = Running::new("threads");
+    let mut session = running.attach();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    running.go();
+    for _ in 0..20 {
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        session.silence_breakpoints().unwrap();
+        session.arm_breakpoints().unwrap();
+        session.resume().unwrap();
+    }
+    session.silence_breakpoints().unwrap();
+    if is_at_breakpoint(session.state()) {
+        session.resume().unwrap();
+    }
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(wait_for_change(&mut session), ended);
+}
+
+#[test]
+fn a_dead_debugger_ends_the_program() {
+    let mut running = Running::new("go");
+    let id = running.child.id();
+    // The debugging relation belongs to the thread, which ends here.
+    std::thread::spawn(move || {
+        drop(WindowsProgram::attach(id, read_symbols().identity()).unwrap());
+    })
+    .join()
+    .unwrap();
+    let started = Instant::now();
+    while running.child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(10), "still alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn refuses_to_attach_for_a_stated_reason() {
+    let running = Running::new("go");
+    let id = running.child.id();
+    let identity = read_symbols().identity();
+    let other = ExeIdentity {
+        linked_at: identity.linked_at ^ 1,
+        ..identity
+    };
+    let refused = |id, identity| WindowsProgram::attach(id, identity).err();
+    assert_eq!(refused(id, other), Some(AttachError::DifferentBuild));
+    let own = std::process::id();
+    assert_eq!(refused(own, identity), Some(AttachError::NotWin32));
+    let mut first = WindowsProgram::attach(id, identity).unwrap();
+    assert_eq!(refused(id, identity), Some(AttachError::AlreadyDebugged));
+    first.detach().unwrap();
+    drop(first);
+    assert_eq!(running.finish(), 7);
+    assert_eq!(refused(id, identity), Some(AttachError::NotRunning));
+}
+
+#[test]
+fn finds_a_running_program_by_its_file_name() {
+    let running = Running::new("go");
+    let found = find("SAMPLE.EXE").unwrap();
+    let found = found.iter().find(|found| found.id == running.child.id());
+    let path = found.unwrap().path.clone().unwrap();
+    assert!(path.ends_with(Path::new("sample.exe")));
+}

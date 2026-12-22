@@ -1,0 +1,354 @@
+//! Safe functions over the Windows debugging API. The only `unsafe` code here.
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+
+use session::DebuggeeError;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Diagnostics::Debug as dbg;
+use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
+use windows_sys::Win32::System::ProcessStatus as modules;
+use windows_sys::Win32::System::Threading as threading;
+
+pub use dbg::WOW64_CONTEXT as Context;
+
+/// The wait for a debug event ended without one.
+const TIMEOUT: u32 = 121;
+
+/// An open process or thread, closed on drop.
+pub struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid and owned by this value alone.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub struct DebugEvent {
+    pub thread: u32,
+    pub kind: EventKind,
+}
+
+pub enum EventKind {
+    ProcessCreated { base: u32 },
+    ThreadCreated,
+    ThreadExited,
+    ProcessExited { code: u32 },
+    Exception { code: i32, at: u32 },
+    Other,
+}
+
+pub struct ListedProcess {
+    pub id: u32,
+    pub file_name: String,
+}
+
+fn last_error(operation: &'static str) -> DebuggeeError {
+    // SAFETY: only reads a value of the current thread.
+    let code = unsafe { GetLastError() };
+    DebuggeeError { operation, code }
+}
+
+fn check(result: i32, operation: &'static str) -> Result<(), DebuggeeError> {
+    match result {
+        0 => Err(last_error(operation)),
+        _ => Ok(()),
+    }
+}
+
+fn own(handle: HANDLE, operation: &'static str) -> Result<Handle, DebuggeeError> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(last_error(operation));
+    }
+    Ok(Handle(handle))
+}
+
+fn to_wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Starts a program under the debugger. It gets its own console, so that its
+/// output never mixes with ours.
+pub fn launch(exe: &Path, folder: &Path) -> Result<(Handle, u32), DebuggeeError> {
+    let application = to_wide(exe.as_os_str());
+    let mut command = to_wide(format!("\"{}\"", exe.display()).as_ref());
+    let folder = to_wide(folder.as_os_str());
+    let startup = threading::STARTUPINFOW {
+        cb: size_of::<threading::STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut created = threading::PROCESS_INFORMATION::default();
+    // SAFETY: all strings end with zero and outlive the call, the structures
+    // have the declared sizes and no handle is inherited.
+    let result = unsafe {
+        threading::CreateProcessW(
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            threading::DEBUG_ONLY_THIS_PROCESS | threading::CREATE_NEW_CONSOLE,
+            null(),
+            folder.as_ptr(),
+            &startup,
+            &mut created,
+        )
+    };
+    check(result, "start the program")?;
+    drop(Handle(created.hThread));
+    Ok((Handle(created.hProcess), created.dwProcessId))
+}
+
+pub fn open_process(id: u32, for_debugging: bool) -> Result<Handle, DebuggeeError> {
+    let rights = match for_debugging {
+        true => threading::PROCESS_ALL_ACCESS,
+        false => threading::PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: no pointers are passed.
+    let handle = unsafe { threading::OpenProcess(rights, 0, id) };
+    own(handle, "open the program")
+}
+
+pub fn open_thread(id: u32) -> Result<Handle, DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    let handle = unsafe { threading::OpenThread(threading::THREAD_ALL_ACCESS, 0, id) };
+    own(handle, "open a thread")
+}
+
+pub fn attach(id: u32) -> Result<(), DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    check(unsafe { dbg::DebugActiveProcess(id) }, "attach")
+}
+
+pub fn detach(id: u32) -> Result<(), DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    check(unsafe { dbg::DebugActiveProcessStop(id) }, "detach")
+}
+
+/// Makes Windows end debugged programs together with the debugger. Traps left
+/// behind would otherwise break the program later, at a random moment. Has an
+/// effect only on a thread that already debugs something.
+pub fn end_programs_with_debugger() -> Result<(), DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    let result = unsafe { dbg::DebugSetProcessKillOnExit(1) };
+    check(result, "tie the program to the debugger")
+}
+
+/// Waits for an event of any program debugged by the current thread.
+pub fn wait_event(wait: Duration) -> Result<Option<DebugEvent>, DebuggeeError> {
+    let mut event = dbg::DEBUG_EVENT::default();
+    // Never the value that means waiting forever.
+    let milliseconds = wait.as_millis().min(60_000) as u32;
+    // SAFETY: `event` is a valid place for the result.
+    if unsafe { dbg::WaitForDebugEvent(&mut event, milliseconds) } == 0 {
+        let error = last_error("wait for the program");
+        return if error.code == TIMEOUT {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(Some(DebugEvent {
+        thread: event.dwThreadId,
+        kind: read_kind(&event),
+    }))
+}
+
+fn read_kind(event: &dbg::DEBUG_EVENT) -> EventKind {
+    match event.dwDebugEventCode {
+        dbg::CREATE_PROCESS_DEBUG_EVENT => {
+            // SAFETY: the event code says which member is filled.
+            let info = unsafe { event.u.CreateProcessInfo };
+            close_file(info.hFile);
+            EventKind::ProcessCreated {
+                base: info.lpBaseOfImage as usize as u32,
+            }
+        }
+        dbg::LOAD_DLL_DEBUG_EVENT => {
+            // SAFETY: the event code says which member is filled.
+            let info = unsafe { event.u.LoadDll };
+            close_file(info.hFile);
+            EventKind::Other
+        }
+        dbg::EXIT_PROCESS_DEBUG_EVENT => {
+            // SAFETY: the event code says which member is filled.
+            let info = unsafe { event.u.ExitProcess };
+            EventKind::ProcessExited {
+                code: info.dwExitCode,
+            }
+        }
+        dbg::EXCEPTION_DEBUG_EVENT => {
+            // SAFETY: the event code says which member is filled.
+            let info = unsafe { event.u.Exception };
+            EventKind::Exception {
+                code: info.ExceptionRecord.ExceptionCode,
+                at: info.ExceptionRecord.ExceptionAddress as usize as u32,
+            }
+        }
+        dbg::CREATE_THREAD_DEBUG_EVENT => EventKind::ThreadCreated,
+        dbg::EXIT_THREAD_DEBUG_EVENT => EventKind::ThreadExited,
+        _ => EventKind::Other,
+    }
+}
+
+/// Windows hands over the file of every loaded module and never closes it.
+fn close_file(file: HANDLE) {
+    drop(own(file, ""));
+}
+
+/// `handled` false lets the program deal with its own exception.
+pub fn continue_event(process: u32, thread: u32, handled: bool) -> Result<(), DebuggeeError> {
+    let status = match handled {
+        true => DBG_CONTINUE,
+        false => DBG_EXCEPTION_NOT_HANDLED,
+    };
+    // SAFETY: no pointers are passed.
+    let result = unsafe { dbg::ContinueDebugEvent(process, thread, status) };
+    check(result, "continue the program")
+}
+
+pub fn read_memory(process: &Handle, at: u32, into: &mut [u8]) -> Result<(), DebuggeeError> {
+    // SAFETY: the buffer is valid for its whole length. The other address
+    // belongs to the debugged program and Windows checks it.
+    let result = unsafe {
+        dbg::ReadProcessMemory(
+            process.0,
+            at as usize as *const c_void,
+            into.as_mut_ptr().cast(),
+            into.len(),
+            null_mut(),
+        )
+    };
+    check(result, "read memory")
+}
+
+/// Replaces one byte of code.
+pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeError> {
+    let target = at as usize as *const c_void;
+    // SAFETY: the source is one valid byte. Windows checks the target.
+    let result = unsafe {
+        dbg::WriteProcessMemory(process.0, target, (&raw const byte).cast(), 1, null_mut())
+    };
+    check(result, "write code")?;
+    // SAFETY: Windows checks the address, nothing is read through it here.
+    let result = unsafe { dbg::FlushInstructionCache(process.0, target, 1) };
+    check(result, "write code")
+}
+
+/// Registers of a 32-bit thread.
+pub fn read_context(thread: &Handle) -> Result<Context, DebuggeeError> {
+    let mut context = Context {
+        ContextFlags: dbg::WOW64_CONTEXT_CONTROL,
+        ..Default::default()
+    };
+    // SAFETY: `context` is valid and says which part to fill.
+    let result = unsafe { dbg::Wow64GetThreadContext(thread.0, &mut context) };
+    check(result, "read registers")?;
+    Ok(context)
+}
+
+pub fn write_context(thread: &Handle, context: &Context) -> Result<(), DebuggeeError> {
+    // SAFETY: `context` is valid and says which part to use.
+    let result = unsafe { dbg::Wow64SetThreadContext(thread.0, context) };
+    check(result, "write registers")
+}
+
+/// False when the thread is already gone.
+pub fn suspend(thread: &Handle) -> bool {
+    // SAFETY: no pointers are passed.
+    unsafe { threading::SuspendThread(thread.0) != u32::MAX }
+}
+
+pub fn unsuspend(thread: &Handle) {
+    // SAFETY: no pointers are passed. A thread that is gone needs no resuming.
+    unsafe { threading::ResumeThread(thread.0) };
+}
+
+pub fn terminate(process: &Handle) -> Result<(), DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    let result = unsafe { threading::TerminateProcess(process.0, 1) };
+    check(result, "close the program")
+}
+
+pub fn has_exited(process: &Handle) -> bool {
+    // SAFETY: no pointers are passed.
+    unsafe { threading::WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
+}
+
+/// True for a 32-bit program on 64-bit Windows.
+pub fn is_win32(process: &Handle) -> Result<bool, DebuggeeError> {
+    let mut result = 0;
+    // SAFETY: `result` is a valid place for the answer.
+    let called = unsafe { threading::IsWow64Process(process.0, &mut result) };
+    check(called, "examine the program")?;
+    Ok(result != 0)
+}
+
+pub fn is_debugged(process: &Handle) -> Result<bool, DebuggeeError> {
+    let mut result = 0;
+    // SAFETY: `result` is a valid place for the answer.
+    let called = unsafe { dbg::CheckRemoteDebuggerPresent(process.0, &mut result) };
+    check(called, "examine the program")?;
+    Ok(result != 0)
+}
+
+/// The executable is always the first module.
+pub fn find_base(process: &Handle) -> Result<u32, DebuggeeError> {
+    let mut module = null_mut();
+    let mut needed = 0;
+    // SAFETY: the buffer has room for one module, as the size says.
+    let result = unsafe {
+        modules::K32EnumProcessModulesEx(
+            process.0,
+            &mut module,
+            size_of_val(&module) as u32,
+            &mut needed,
+            modules::LIST_MODULES_32BIT,
+        )
+    };
+    check(result, "find where the program is loaded")?;
+    Ok(module as usize as u32)
+}
+
+pub fn read_image_path(process: &Handle) -> Result<PathBuf, DebuggeeError> {
+    let mut text = vec![0_u16; 32_768];
+    let mut length = text.len() as u32;
+    // SAFETY: the buffer has the length given in `length`.
+    let result = unsafe {
+        threading::QueryFullProcessImageNameW(process.0, 0, text.as_mut_ptr(), &mut length)
+    };
+    check(result, "read the path of the program")?;
+    text.truncate(length as usize);
+    Ok(std::ffi::OsString::from_wide(&text).into())
+}
+
+pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    let snapshot = unsafe { list::CreateToolhelp32Snapshot(list::TH32CS_SNAPPROCESS, 0) };
+    let snapshot = own(snapshot, "list programs")?;
+    let mut entry = list::PROCESSENTRY32W {
+        dwSize: size_of::<list::PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: `entry` is valid and carries its own size.
+    let mut more = unsafe { list::Process32FirstW(snapshot.0, &mut entry) };
+    while more != 0 {
+        let name = entry.szExeFile.iter().take_while(|unit| **unit != 0);
+        found.push(ListedProcess {
+            id: entry.th32ProcessID,
+            file_name: String::from_utf16_lossy(&name.copied().collect::<Vec<_>>()),
+        });
+        // SAFETY: `entry` is valid and carries its own size.
+        more = unsafe { list::Process32NextW(snapshot.0, &mut entry) };
+    }
+    Ok(found)
+}

@@ -1,0 +1,7 @@
+target/
+__pycache__/
+dist/
+*.exe
+*.dll
+*.map
+*.zip

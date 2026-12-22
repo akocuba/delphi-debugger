@@ -1,0 +1,15 @@
+[package]
+name = "session"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+symbols = { path = "../symbols" }
+values = { path = "../values" }
+
+[dev-dependencies]
+fixtures = { path = "../fixtures" }
+
+[lints]
+workspace = true
