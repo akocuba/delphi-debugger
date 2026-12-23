@@ -42,8 +42,8 @@ pub fn run(path: &Path) -> Result<String, String> {
             report.push("Informacje TD32: nie, to nie jest program Win32".to_owned());
         }
         Err(SymbolsError::Damaged(damage)) => report.push(format!(
-            "Informacje TD32: nie do odczytania, pozycja {}: {}",
-            damage.offset, damage.reason
+            "Informacje TD32: nie do odczytania, plik niepełny albo uszkodzony, pozycja {}",
+            damage.offset
         )),
     }
     report.push(match found.packages {

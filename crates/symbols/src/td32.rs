@@ -320,7 +320,7 @@ impl Reader<'_> {
         let start = self.headers.to_rva(section, distance, data)?;
         let length = self.file.u32(offset(data, 1, 12)?)?;
         let frame_start = self.file.u32(offset(data, 1, 16)?)?;
-        if start.0.checked_add(length).is_none() || (frame_start > 0 && frame_start >= length) {
+        if start.0.checked_add(length).is_none() || frame_start > length {
             return Err(Damage {
                 offset: data,
                 reason: "a procedure reaches past the program",
@@ -329,7 +329,12 @@ impl Reader<'_> {
         Ok(Procedure {
             start,
             length,
-            frame_start,
+            // Behind the last instruction there is no place with a frame.
+            frame_start: if frame_start == length {
+                0
+            } else {
+                frame_start
+            },
             frame_end: self.file.u32(offset(data, 1, 20)?)?,
             module,
             name: self.read_name_id(offset(data, 1, 36)?)?,

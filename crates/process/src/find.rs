@@ -1,7 +1,7 @@
 //! Running programs that could be attached to.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::SystemTime;
 
 use session::DebuggeeError;
 
@@ -16,8 +16,8 @@ pub struct Found {
     /// `None` when Windows denies access, usually because the program runs with
     /// higher rights than the debugger.
     pub path: Option<PathBuf>,
-    /// How long it has been running, `None` when Windows denies access.
-    pub age: Option<Duration>,
+    /// `None` when Windows denies access.
+    pub started_at: Option<SystemTime>,
 }
 
 /// Finds running programs by the name of their file, with or without a window,
@@ -38,7 +38,7 @@ pub fn find(file_name: &str) -> Result<Vec<Found>, DebuggeeError> {
             id: process.id,
             started_by: started_by(process.parent),
             path: handle.and_then(|handle| win32::read_image_path(handle).ok()),
-            age: handle.and_then(|handle| win32::read_age(handle).ok()),
+            started_at: handle.and_then(|handle| win32::read_start_time(handle).ok()),
         }
     });
     Ok(found.collect())

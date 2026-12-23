@@ -238,6 +238,33 @@ fn detaches_from_a_program_that_never_stops_reporting() {
     assert_eq!(running.finish(), 7);
 }
 
+/// The end is reported only after the answer to the hit, in the last moment.
+#[test]
+fn a_program_killed_at_a_breakpoint_is_not_reported_as_running() {
+    for _ in 0..20 {
+        let mut running = Running::new("go");
+        let mut session = running.attach();
+        let line = u32::from(SampleLines::DOUBLE_COUNT);
+        session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+        running.go();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        running.child.kill().unwrap();
+        session.end(End::AsFound).unwrap();
+        let ended = State::Ended(Ending::Exited { code: 1 });
+        assert_eq!(*session.state(), ended);
+    }
+}
+
+/// The debugger must not swallow an exception that belongs to the program.
+#[test]
+fn an_exception_of_the_program_stays_its_own() {
+    let mut running = Running::new("crash");
+    let mut session = running.attach();
+    running.go();
+    let ended = State::Ended(Ending::Exited { code: 0xe000_0001 });
+    assert_eq!(wait_for_change(&mut session), ended);
+}
+
 #[test]
 fn a_wrong_handle_does_no_more_harm_than_without_a_debugger() {
     let mut running = Running::new("misuse");
@@ -318,7 +345,8 @@ fn finds_a_running_program_by_its_file_name() {
     let found = found.iter().find(|found| found.id == running.child.id());
     let path = found.unwrap().path.clone().unwrap();
     assert!(path.ends_with(Path::new("sample.exe")));
-    assert!(found.unwrap().age.unwrap() < Duration::from_secs(60));
+    let started = found.unwrap().started_at.unwrap();
+    assert!(started.elapsed().unwrap() < Duration::from_secs(60));
     let name = find_name(running.child.id()).unwrap().unwrap();
     assert!(name.eq_ignore_ascii_case("sample.exe"));
 }

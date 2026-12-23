@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use session::DebuggeeError;
 use windows_sys::Win32::Foundation::{
@@ -16,7 +16,6 @@ use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
 use windows_sys::Win32::System::ProcessStatus as modules;
-use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading as threading;
 
 pub use dbg::WOW64_CONTEXT as Context;
@@ -24,6 +23,8 @@ pub use dbg::WOW64_CONTEXT as Context;
 /// The wait for a debug event ended without one.
 const TIMEOUT: u32 = 121;
 pub const ACCESS_DENIED: u32 = 5;
+/// Windows counts time from 1601.
+const FROM_1601_TO_1970: Duration = Duration::from_secs(11_644_473_600);
 
 /// An open process or thread, closed on drop.
 pub struct Handle(HANDLE);
@@ -317,7 +318,10 @@ pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeErr
     check(result, "write code")?;
     // SAFETY: Windows checks the address, nothing is read through it here.
     let result = unsafe { dbg::FlushInstructionCache(process.0, target, 1) };
-    check(result, "write code")
+    check(result, "write code")?;
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::FlushCode)?;
+    Ok(())
 }
 
 /// Registers of a 32-bit thread.
@@ -360,6 +364,14 @@ pub fn terminate(process: &Handle) -> Result<(), DebuggeeError> {
 pub fn has_exited(process: &Handle) -> bool {
     // SAFETY: no pointers are passed.
     unsafe { threading::WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
+}
+
+pub fn read_exit_code(process: &Handle) -> Result<u32, DebuggeeError> {
+    let mut code = 0;
+    // SAFETY: `code` is a valid place for the answer.
+    let result = unsafe { threading::GetExitCodeProcess(process.0, &mut code) };
+    check(result, "read the exit code")?;
+    Ok(code)
 }
 
 /// True for a 32-bit program on 64-bit Windows.
@@ -433,8 +445,7 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
     Ok(found)
 }
 
-/// How long ago a process started.
-pub fn read_age(process: &Handle) -> Result<Duration, DebuggeeError> {
+pub fn read_start_time(process: &Handle) -> Result<SystemTime, DebuggeeError> {
     let mut started = FILETIME::default();
     let mut unused = [FILETIME::default(); 3];
     let [exited, kernel, user] = &mut unused;
@@ -442,14 +453,9 @@ pub fn read_age(process: &Handle) -> Result<Duration, DebuggeeError> {
     let result =
         unsafe { threading::GetProcessTimes(process.0, &mut started, exited, kernel, user) };
     check(result, "read when the program started")?;
-    let mut now = FILETIME::default();
-    // SAFETY: `now` is a valid place for the result.
-    unsafe { GetSystemTimeAsFileTime(&mut now) };
-    // Counted in steps of 100 nanoseconds.
-    let count =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    let steps = count(now).saturating_sub(count(started));
-    Ok(Duration::from_micros(steps / 10))
+    let steps = (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime);
+    let since_1970 = Duration::from_micros(steps / 10).saturating_sub(FROM_1601_TO_1970);
+    Ok(SystemTime::UNIX_EPOCH + since_1970)
 }
 
 /// Refuses chosen calls, so that tests see what a failure leaves behind. Absent
@@ -464,6 +470,8 @@ pub mod faults {
     pub enum Call {
         ContinueEvent,
         WriteCode,
+        /// Fails after the byte is already written.
+        FlushCode,
         WriteContext,
         Detach,
     }

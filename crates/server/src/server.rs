@@ -24,6 +24,8 @@ const TURN: Duration = Duration::from_millis(20);
 const IDLE: Duration = Duration::from_millis(200);
 /// Each attempt already repeats what fails for a few seconds.
 const CLOSE_ATTEMPTS: u32 = 3;
+/// How long the client may still read answers after closing the input.
+const LAST_ANSWERS: Duration = Duration::from_secs(3);
 
 /// Serves requests until the client closes the input.
 pub fn serve(options: Options) -> std::io::Result<()> {
@@ -33,6 +35,14 @@ pub fn serve(options: Options) -> std::io::Result<()> {
     // First of all, or Windows would close a program somebody works in.
     server.close();
     drop(answers);
+    let started = Instant::now();
+    while !writer.is_finished() {
+        // A client that does not read must not keep us alive.
+        if started.elapsed() > LAST_ANSWERS {
+            return Ok(());
+        }
+        std::thread::sleep(TURN);
+    }
     writer.join().unwrap_or(Ok(()))
 }
 
@@ -135,6 +145,7 @@ struct Watch {
 struct Missed {
     record: String,
     since: Instant,
+    stood: Duration,
 }
 
 struct Waiting {
@@ -255,8 +266,11 @@ impl Server {
     ) -> Result<Option<String>, String> {
         let request = tools::read_request(tool, arguments)?;
         // Leaving and asking must work even when Windows refuses the traps.
-        if !matches!(request, Request::End(_) | Request::Status) {
-            self.arm_breakpoints()?;
+        match request {
+            Request::End(_) => {}
+            // The answer tells whether it worked.
+            Request::Status => drop(self.arm_breakpoints()),
+            _ => self.arm_breakpoints()?,
         }
         match request {
             Request::Start { program } => self.start(program.as_deref()),
@@ -375,15 +389,15 @@ impl Server {
         let session = self.require_session()?;
         let variables = session.variables();
         let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
+        let place = text::describe_place(session.place().as_ref());
         let Some(name) = name else {
-            let place = text::describe_place(session.place().as_ref());
             return Ok(format!("{place}\n{}", text::describe_variables(&variables)));
         };
         // A local variable hides one of the unit, as in Pascal.
         let mut all = variables.locals.iter().chain(&variables.globals);
         let found = all.find(|variable| variable.name.eq_ignore_ascii_case(name));
         found
-            .map(text::describe_variable)
+            .map(|variable| format!("{place}\n{}", text::describe_variable(variable)))
             .ok_or_else(|| format!("Nie ma tu zmiennej {name}."))
     }
 
@@ -447,7 +461,8 @@ impl Server {
         let mut answer = String::new();
         if let Some(missed) = self.missed.take() {
             self.numbers.count_wait(missed.since.elapsed());
-            answer = missed.record;
+            answer = self.describe_missed(&missed);
+            answer.push('\n');
         }
         answer.push_str(&self.describe_state());
         if let Some(stop) = &mut self.stop {
@@ -486,18 +501,32 @@ impl Server {
         let resumed = session.resume();
         let since = stop.since;
         // After an error the program is let go as soon as Windows allows.
-        let outcome = match self.note_resumed(resumed) {
-            Ok(()) => "został wznowiony",
-            Err(_) => "powinien ruszyć, ale Windows na razie odmawia",
-        };
+        let _ = self.note_resumed(resumed);
         self.numbers.resumed_unattended += 1;
-        let record = format!(
+        self.missed = Some(Missed {
+            record: format!("{place}\n{variables}"),
+            since,
+            stood: since.elapsed(),
+        });
+    }
+
+    /// Told when the agent asks, because meanwhile things may have changed.
+    fn describe_missed(&self, missed: &Missed) -> String {
+        let outcome = match self.resuming {
+            true => "powinien ruszyć, ale Windows na razie odmawia",
+            false => "został wznowiony",
+        };
+        let is_silenced = self.session().is_some_and(Session::is_silenced);
+        let breakpoints = match is_silenced {
+            true => "Breakpointy są jeszcze wyłączone.",
+            false => "Breakpointy znów działają.",
+        };
+        format!(
             "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania \
-             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{place}\n{variables}\n\
-             Breakpointy znów działają.\n\n",
-            text::describe_time(since.elapsed())
-        );
-        self.missed = Some(Missed { record, since });
+             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{}\n{breakpoints}\n",
+            text::describe_time(missed.stood),
+            missed.record
+        )
     }
 
     /// Any call shows that somebody is there again.
@@ -511,10 +540,15 @@ impl Server {
 
     fn describe_state(&self) -> String {
         let state = self.describe_plain_state();
+        // A stopped program is let go again only when it should run.
+        let retry = match self.resuming || self.is_program_running() {
+            true => "Próbuje dalej. ",
+            false => "",
+        };
         match &self.problem {
             Some(problem) => format!(
                 "{state} Uwaga: debugger ma kłopot z prowadzeniem programu, więc program może \
-                 stać. Próbuje dalej. {problem}"
+                 stać. {retry}{problem}"
             ),
             None => state,
         }
@@ -528,8 +562,8 @@ impl Server {
             State::Running => "Program działa.".to_owned(),
             State::Closing => "Program jest zamykany, ale jeszcze nie zniknął.".to_owned(),
             State::Ended(ending) => {
-                let hits = session.breakpoints().iter().map(|b| b.hits).sum();
-                text::describe_ending(*ending, self.lasted.unwrap_or_default(), hits)
+                let lasted = self.lasted.unwrap_or_default();
+                text::describe_ending(*ending, lasted, session.hits())
             }
             State::Stopped(stop) => match stop.reason {
                 StopReason::Start => "Program stoi przed pierwszą instrukcją.".to_owned(),
@@ -544,7 +578,11 @@ impl Server {
 
     fn describe_status(&self) -> String {
         let mut parts = vec![self.describe_state()];
-        parts.extend(self.missed.as_ref().map(|missed| missed.record.clone()));
+        parts.extend(
+            self.missed
+                .as_ref()
+                .map(|missed| self.describe_missed(missed)),
+        );
         if let Some(session) = self.session() {
             parts.push(match session.origin() {
                 Origin::Launched => "Program uruchomił debugger, end go zamknie.".to_owned(),

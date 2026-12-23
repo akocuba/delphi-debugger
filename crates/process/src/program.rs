@@ -434,28 +434,33 @@ impl WindowsProgram {
             result = result.and(self.remove_trap(Address(at)));
         }
         for thread in self.stepping.iter().copied().collect::<Vec<_>>() {
-            self.cancel_step(thread);
+            result = result.and(self.cancel_step(thread));
         }
         result.and(self.answer())
     }
 
     /// A thread whose flag is already gone has finished the step. Its event
     /// must still be answered, so it stays on the list.
-    fn cancel_step(&mut self, thread: u32) {
+    fn cancel_step(&mut self, thread: u32) -> Result<(), DebuggeeError> {
         let Some(handle) = self.threads.get(&thread) else {
             self.stepping.remove(&thread);
-            return;
+            return Ok(());
         };
         if !win32::suspend(handle) {
-            return;
+            return Err(DebuggeeError {
+                operation: "suspend a thread",
+                code: 0,
+            });
         }
-        if win32::read_context(handle).is_ok_and(|context| context.EFlags & STEP_FLAG != 0) {
-            // A failure leaves the thread on the list for the next attempt.
-            let _ = self.set_step_flag(thread, false);
-        }
+        let cancelled =
+            win32::read_context(handle).and_then(|context| match context.EFlags & STEP_FLAG {
+                0 => Ok(()),
+                _ => self.set_step_flag(thread, false),
+            });
         if let Some(handle) = self.threads.get(&thread) {
             win32::unsuspend(handle);
         }
+        cancelled
     }
 
     /// Finds a thread that ran into a trap or finished a step but whose event
@@ -480,7 +485,8 @@ impl WindowsProgram {
     fn drain(&mut self) -> Result<(), DebuggeeError> {
         let deadline = Instant::now() + QUIET;
         while let Some(event) = self.wait_until(deadline)? {
-            if self.handle(&event)?.is_some() {
+            // A program that never stops reporting must not hold us here.
+            if self.handle(&event)?.is_some() || Instant::now() >= deadline {
                 break;
             }
         }
@@ -509,6 +515,8 @@ impl Debuggee for WindowsProgram {
     fn next_event(&mut self, wait: Duration) -> Result<Option<Event>, DebuggeeError> {
         // The program may have ended while a trap was being passed.
         if let Some(code) = self.exit_code {
+            // Windows keeps the program until the answer.
+            self.answer()?;
             return Ok(Some(Event::Exited { code }));
         }
         // Still owed after an earlier error.
@@ -518,6 +526,9 @@ impl Debuggee for WindowsProgram {
         while let Some(event) = self.wait_until(deadline)? {
             if let Some(event) = self.handle(&event)? {
                 return Ok(Some(event));
+            }
+            if Instant::now() >= deadline {
+                break;
             }
         }
         // Reported last: without answers to events the program would stand.
@@ -607,24 +618,30 @@ impl Debuggee for WindowsProgram {
         let deadline = Instant::now() + DETACH_LIMIT;
         loop {
             let cleaned = self.clean();
+            // Also in the first round: the program may be ending already, and
+            // it reports that only after the answer. Errors come back in the
+            // next round.
+            let _ = self.drain();
             if self.exit_code.is_some() {
                 return Ok(self.exit_code);
             }
             let is_late = Instant::now() >= deadline;
-            // A thread may also stand right behind a former trap in the
-            // ordinary way. Then the limit ends the waiting.
-            let released = match cleaned {
+            // An event may have come meanwhile. A thread may also stand right
+            // behind a former trap in the ordinary way. Then the limit ends the
+            // waiting.
+            let released = match cleaned.and_then(|()| self.answer()) {
                 Ok(()) if !is_late && self.is_event_on_its_way() => None,
                 Ok(()) => Some(win32::detach(self.id)),
                 Err(error) => Some(Err(error)),
             };
             match released {
+                Some(Ok(())) if win32::has_exited(&self.process) => {
+                    return win32::read_exit_code(&self.process).map(Some);
+                }
                 Some(Ok(())) => return Ok(None),
                 Some(Err(error)) if is_late => return Err(error),
                 _ => {}
             }
-            // An error comes back in the next round.
-            let _ = self.drain();
         }
     }
 }

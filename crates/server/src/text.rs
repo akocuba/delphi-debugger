@@ -1,7 +1,7 @@
 //! Everything the agent and the user read, in Polish.
 
 use std::fmt::Write;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
@@ -45,8 +45,8 @@ pub fn describe_attach(error: AttachError, file: ExeIdentity) -> String {
         AttachError::DifferentBuild { running } => format!(
             "Działający program pochodzi z innej kompilacji niż plik z konfiguracji. \
              Program: {}, plik: {}. Uruchom program ponownie albo popraw ścieżkę.",
-            describe_date(running.linked_at),
-            describe_date(file.linked_at)
+            describe_build(running),
+            describe_build(file)
         ),
         AttachError::NotReleased(error) => format!(
             "Podłączenie się nie udało, a debugger nie może się odłączyć. Program może stać. \
@@ -61,7 +61,10 @@ pub fn describe_system_error(error: &DebuggeeError) -> String {
     match error.code {
         ELEVATION_REQUIRED => "Program wymaga uprawnień administratora.".to_owned(),
         // Refused by the debugger itself, before asking Windows.
-        0 => format!("Debugger przerwał operację: {}.", error.operation),
+        0 => format!(
+            "Debugger nie mógł wykonać operacji. Szczegóły: {}.",
+            error.operation
+        ),
         code => format!("Windows odmówił: {} (kod {code}).", error.operation),
     }
 }
@@ -99,13 +102,17 @@ pub fn list_processes<'a>(found: impl Iterator<Item = &'a Found>) -> String {
         let path = process.path.as_ref();
         let path = path.map(|path| path.display().to_string());
         let path = path.unwrap_or("brak dostępu, wyższe uprawnienia".to_owned());
-        let age = process.age.map_or(String::new(), |age| {
-            format!(", działa od {}", describe_long_time(age))
+        let start = process.started_at.map_or(String::new(), |started| {
+            format!(", start {}", describe_date(started))
         });
         let role = process
             .started_by
             .map(|parent| format!(" (proces pomocniczy, uruchomiony przez {parent})"));
-        format!("  {}: {path}{age}{}", process.id, role.unwrap_or_default())
+        format!(
+            "  {}: {path}{start}{}",
+            process.id,
+            role.unwrap_or_default()
+        )
     });
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -229,9 +236,11 @@ pub fn describe_freshness(freshness: &Freshness) -> Option<String> {
     }
 }
 
-/// Seconds since 1970 as `2026-12-23 14:05 UTC`.
-fn describe_date(seconds: u32) -> String {
-    let (days, minutes) = (seconds / 86_400, seconds % 86_400 / 60);
+/// `2026-12-23 14:05:10 UTC`
+fn describe_date(time: SystemTime) -> String {
+    let seconds = time.duration_since(SystemTime::UNIX_EPOCH);
+    let seconds = seconds.unwrap_or_default().as_secs();
+    let (days, second) = (seconds / 86_400, seconds % 86_400);
     // Years that begin in March end with the leap day. Day 0 is 0000-03-01.
     let days = days + 719_468;
     let (era, day) = (days / 146_097, days % 146_097);
@@ -244,12 +253,15 @@ fn describe_date(seconds: u32) -> String {
         shifted - 9
     };
     let day = day - (153 * shifted + 2) / 5 + 1;
-    let year = era * 400 + year + u32::from(month < 3);
-    format!(
-        "{year}-{month:02}-{day:02} {:02}:{:02} UTC",
-        minutes / 60,
-        minutes % 60
-    )
+    let year = era * 400 + year + u64::from(month < 3);
+    let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// The time a compiler writes into a program.
+fn describe_build(identity: ExeIdentity) -> String {
+    let since_1970 = Duration::from_secs(u64::from(identity.linked_at));
+    describe_date(SystemTime::UNIX_EPOCH + since_1970)
 }
 
 #[cfg(test)]
@@ -258,10 +270,12 @@ mod tests {
 
     #[test]
     fn writes_dates() {
-        assert_eq!(describe_date(0), "1970-01-01 00:00 UTC");
-        assert_eq!(describe_date(951_782_399), "2000-02-28 23:59 UTC");
-        assert_eq!(describe_date(951_782_400), "2000-02-29 00:00 UTC");
-        assert_eq!(describe_date(1_600_000_000), "2020-09-13 12:26 UTC");
-        assert_eq!(describe_date(1_735_689_599), "2024-12-31 23:59 UTC");
+        let describe =
+            |seconds| describe_date(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(describe(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(describe(951_782_399), "2000-02-28 23:59:59 UTC");
+        assert_eq!(describe(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(describe(1_600_000_000), "2020-09-13 12:26:40 UTC");
+        assert_eq!(describe(1_735_689_599), "2024-12-31 23:59:59 UTC");
     }
 }

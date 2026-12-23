@@ -117,6 +117,8 @@ pub struct Session<D> {
     origin: Origin,
     state: State,
     stops: u32,
+    /// Also of breakpoints removed since.
+    hits: u32,
     breakpoints: Vec<Breakpoint>,
     next_breakpoint: u32,
     /// Breakpoints exist but the program runs past them.
@@ -140,6 +142,7 @@ impl<D: Debuggee> Session<D> {
             origin,
             state,
             stops,
+            hits: 0,
             breakpoints: Vec::new(),
             next_breakpoint: 1,
             silenced: false,
@@ -156,6 +159,16 @@ impl<D: Debuggee> Session<D> {
 
     pub fn symbols(&self) -> &Symbols {
         &self.symbols
+    }
+
+    /// How often the program stopped at any breakpoint.
+    pub fn hits(&self) -> u32 {
+        self.hits
+    }
+
+    /// Whether the program runs past its breakpoints.
+    pub fn is_silenced(&self) -> bool {
+        self.silenced
     }
 
     pub fn breakpoints(&self) -> &[Breakpoint] {
@@ -370,6 +383,7 @@ impl<D: Debuggee> Session<D> {
             return Ok(self.debuggee.resume()?);
         };
         self.stops += 1;
+        self.hits += 1;
         self.state = State::Stopped(Stop {
             number: self.stops,
             reason: StopReason::Breakpoint { id, thread, at },

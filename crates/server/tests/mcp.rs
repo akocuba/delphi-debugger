@@ -167,7 +167,7 @@ fn shows_variables_of_a_launched_program() {
     ];
     assert_contains(&shown, &expected);
     let one = client.call_ok("variables", json!({ "name": "doubled" }));
-    assert_eq!(one, "Doubled = 42");
+    assert_eq!(one, "Sample.TSample.Compute, Sample.pas:12\nDoubled = 42");
     let ended = client.call_ok("end", json!({}));
     assert_contains(&ended, &["z kodem 1.", "trafienia breakpointów: 2"]);
     // Delphi must be able to build the program again. Windows needs a moment.
@@ -192,7 +192,7 @@ fn attaches_and_leaves_the_program_running() {
     running.go();
     client.call_ok("wait", json!({}));
     let shown = client.call_ok("variables", json!({ "name": "Doubled" }));
-    assert_eq!(shown, "Doubled = 42");
+    assert_contains(&shown, &["Doubled = 42"]);
     client.call_ok("end", json!({}));
     running.go();
     assert_eq!(running.finish(), Some(7));
@@ -254,6 +254,14 @@ fn every_answer_tells_about_a_stop() {
     std::thread::sleep(Duration::from_millis(1800));
     let late = client.call("variables", json!({})).unwrap_err();
     assert_contains(&late, &["Program działa", "sam ruszył"]);
+    // Asking for the state also counts and brings the breakpoints back.
+    running.go();
+    std::thread::sleep(Duration::from_millis(1800));
+    let status = client.call_ok("status", json!({}));
+    assert_contains(&status, &["został wznowiony", "Breakpointy znów działają"]);
+    client.call_ok("wait", json!({ "seconds": 0 }));
+    running.go();
+    assert_contains(&client.call_ok("wait", json!({})), &["Zatrzymanie 5"]);
     client.leave();
 }
 

@@ -81,23 +81,31 @@ fn wait_for_hit(program: &mut WindowsProgram) {
     }
 }
 
+/// Every call made while passing a trap, and how often it is made.
+const PASSING: [(Call, u32); 4] = [
+    (Call::ContinueEvent, 2),
+    (Call::WriteCode, 2),
+    (Call::FlushCode, 2),
+    (Call::WriteContext, 1),
+];
+
 #[test]
 fn passes_a_trap_after_any_single_failure() {
-    for call in CALLS {
-        for passed in 0..4 {
+    for (call, times) in PASSING {
+        for passed in 0..times {
             let mut sample = Sample::new("go");
             let (mut program, at) = attach(&sample);
             program.insert_trap(at).unwrap();
             sample.go();
-            plan(call, passed, 1);
             wait_for_hit(&mut program);
+            plan(call, passed, 1);
             while program.resume().is_err() {}
             let _ = program.next_event(QUIET);
+            assert!(is_over(), "{call:?} after {passed} never failed");
             // The next round comes back to the same trap.
             sample.go();
             wait_for_hit(&mut program);
             assert_eq!(read_raw(&program, at), TRAP, "{call:?} after {passed}");
-            plan(call, 0, 0);
             assert_eq!(program.detach(), Ok(None));
             sample.finish();
         }
@@ -105,23 +113,70 @@ fn passes_a_trap_after_any_single_failure() {
 }
 
 #[test]
+fn a_hit_survives_a_failure_to_move_the_thread_back() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    plan(Call::WriteContext, 0, 1);
+    sample.go();
+    wait_for_hit(&mut program);
+    assert!(is_over());
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
 fn detaches_from_a_hit_after_any_single_failure() {
-    for call in CALLS.into_iter().chain([Call::Detach]) {
-        for passed in 0..2 {
-            let mut sample = Sample::new("go");
-            let (mut program, at) = attach(&sample);
-            let original = read_raw(&program, at);
-            program.insert_trap(at).unwrap();
-            sample.go();
-            wait_for_hit(&mut program);
-            plan(call, passed, 1);
-            let detached = program.detach().or_else(|_| program.detach());
-            assert_eq!(detached, Ok(None), "{call:?} after {passed}");
-            assert_eq!(read_raw(&program, at), original);
-            drop(program);
-            sample.finish();
-        }
+    for call in [
+        Call::ContinueEvent,
+        Call::WriteCode,
+        Call::FlushCode,
+        Call::Detach,
+    ] {
+        let mut sample = Sample::new("go");
+        let (mut program, at) = attach(&sample);
+        let original = read_raw(&program, at);
+        program.insert_trap(at).unwrap();
+        sample.go();
+        wait_for_hit(&mut program);
+        plan(call, 0, 1);
+        assert_eq!(program.detach(), Ok(None), "{call:?}");
+        assert!(is_over(), "{call:?} never failed");
+        assert_eq!(read_raw(&program, at), original);
+        drop(program);
+        sample.finish();
     }
+}
+
+#[test]
+fn never_lets_a_program_go_with_a_step_flag() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    sample.go();
+    wait_for_hit(&mut program);
+    let thread = program.owed.as_ref().unwrap().thread;
+    program.set_step_flag(thread, true).unwrap();
+    plan(Call::WriteContext, 0, FOREVER);
+    assert!(program.cancel_step(thread).is_err());
+    plan(Call::WriteContext, 0, 1);
+    assert_eq!(program.detach(), Ok(None));
+    assert!(is_over());
+    sample.finish();
+}
+
+#[test]
+fn a_trap_written_despite_an_error_is_taken_back() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    let original = read_raw(&program, at);
+    plan(Call::FlushCode, 0, 1);
+    assert!(program.insert_trap(at).is_err());
+    assert_eq!(read_raw(&program, at), original);
+    sample.go();
+    assert_eq!(program.next_event(QUIET), Ok(None));
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
 }
 
 #[test]
@@ -216,8 +271,6 @@ fn a_program_that_ends_while_detaching_gives_its_exit_code() {
     sample.go();
     wait_for_hit(&mut program);
     win32::terminate(&program.process).unwrap();
-    // The exit is reported only after the answer to the hit.
-    plan(Call::Detach, 0, 1);
     let detached = program.detach();
     assert!(matches!(detached, Ok(Some(_))), "{detached:?}");
 }
