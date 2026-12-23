@@ -68,6 +68,15 @@ struct Owed {
     trap: Option<u32>,
 }
 
+/// One instruction that a thread should run.
+struct Step {
+    /// Where the instruction is.
+    from: u32,
+    /// The flag was taken back in time. The step stays known, because a
+    /// repeated instruction reports each round from the same place.
+    is_cancelled: bool,
+}
+
 /// What the memory holds at the address of a trap.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrapState {
@@ -96,7 +105,7 @@ pub struct WindowsProgram {
     owed: Option<Owed>,
     /// Threads told to stop after one instruction. A flag left behind would
     /// end the program once nobody debugs it.
-    stepping: BTreeSet<u32>,
+    steps: BTreeMap<u32, Step>,
     exit_code: Option<u32>,
 }
 
@@ -157,7 +166,7 @@ impl WindowsProgram {
             traps: BTreeMap::new(),
             former_traps: BTreeSet::new(),
             owed: None,
-            stepping: BTreeSet::new(),
+            steps: BTreeMap::new(),
             exit_code: None,
         }
     }
@@ -216,14 +225,14 @@ impl WindowsProgram {
             }
             EventKind::ThreadExited => {
                 self.threads.remove(&event.thread);
-                self.stepping.remove(&event.thread);
+                self.steps.remove(&event.thread);
             }
             EventKind::Exception {
                 code: TRAP_REACHED,
                 at,
             } if self.is_own_trap(*at) => owed.trap = Some(*at),
             EventKind::Exception { code, .. } => {
-                let own_step = *code == STEP_DONE && self.stepping.remove(&event.thread);
+                let own_step = *code == STEP_DONE && self.steps.remove(&event.thread).is_some();
                 owed.handled = own_step || RAISED_BY_WINDOWS.contains(code);
             }
             EventKind::ProcessExited { code } => {
@@ -275,18 +284,23 @@ impl WindowsProgram {
     }
 
     fn set_step_flag(&mut self, thread: u32, on: bool) -> Result<(), DebuggeeError> {
-        if on {
-            self.stepping.insert(thread);
-        }
         let handle = self.thread(thread)?;
         let mut context = win32::read_context(handle)?;
         context.EFlags = match on {
             true => context.EFlags | STEP_FLAG,
             false => context.EFlags & !STEP_FLAG,
         };
-        win32::write_context(handle, &context)?;
+        if on {
+            let begun = Step {
+                from: context.Eip,
+                is_cancelled: false,
+            };
+            // Before the change, because it may happen despite an error.
+            self.steps.insert(thread, begun);
+        }
+        win32::write_context(self.thread(thread)?, &context)?;
         if !on {
-            self.stepping.remove(&thread);
+            self.steps.remove(&thread);
         }
         Ok(())
     }
@@ -329,7 +343,7 @@ impl WindowsProgram {
             .and_then(|()| self.lift_trap(at))
             .and_then(|()| self.answer());
         if begun.is_err() {
-            // If this fails too, the flag stays on the list of `stepping`.
+            // If this fails too, the thread stays on the list of `steps`.
             let _ = self.set_step_flag(thread, false);
         }
         begun
@@ -437,17 +451,18 @@ impl WindowsProgram {
         for at in self.traps.keys().copied().collect::<Vec<_>>() {
             result = result.and(self.remove_trap(Address(at)));
         }
-        for thread in self.stepping.iter().copied().collect::<Vec<_>>() {
+        for thread in self.steps.keys().copied().collect::<Vec<_>>() {
             result = result.and(self.cancel_step(thread));
         }
         result.and(self.answer())
     }
 
-    /// A thread whose flag is already gone has finished the step. Its event
-    /// must still be answered, so it stays on the list.
+    /// Takes a step flag back. The registers of a thread may still show the flag
+    /// although the instruction has run and the event is on its way. Only the
+    /// place of the thread tells, and then the event must be awaited.
     fn cancel_step(&mut self, thread: u32) -> Result<(), DebuggeeError> {
         let Some(handle) = self.threads.get(&thread) else {
-            self.stepping.remove(&thread);
+            self.steps.remove(&thread);
             return Ok(());
         };
         if !win32::suspend(handle) {
@@ -456,11 +471,17 @@ impl WindowsProgram {
                 code: 0,
             });
         }
-        let cancelled =
-            win32::read_context(handle).and_then(|context| match context.EFlags & STEP_FLAG {
-                0 => Ok(()),
-                _ => self.set_step_flag(thread, false),
-            });
+        let cancelled = win32::read_context(handle).and_then(|mut context| {
+            if context.EFlags & STEP_FLAG == 0 {
+                return Ok(());
+            }
+            context.EFlags &= !STEP_FLAG;
+            win32::write_context(handle, &context)?;
+            if let Some(step) = self.steps.get_mut(&thread) {
+                step.is_cancelled = step.from == context.Eip;
+            }
+            Ok(())
+        });
         if let Some(handle) = self.threads.get(&thread) {
             win32::unsuspend(handle);
         }
@@ -471,7 +492,7 @@ impl WindowsProgram {
     /// has not been answered. Windows can hold a thread before it sends the
     /// event, so waiting for silence proves nothing.
     fn is_event_on_its_way(&self) -> bool {
-        !self.stepping.is_empty()
+        self.steps.values().any(|step| !step.is_cancelled)
             || self.threads.values().any(|thread| {
                 // A thread that is just ending cannot be suspended.
                 if !win32::suspend(thread) {
