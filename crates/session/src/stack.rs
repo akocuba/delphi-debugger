@@ -19,7 +19,7 @@ const SEARCH_LIMIT: u32 = 0x1_0000;
 /// The longest call instruction.
 const CALL_LENGTH: u32 = 7;
 const PAGE: u32 = 4096;
-/// No thread has a larger stack.
+/// Two frames farther apart than this do not follow each other.
 const LARGEST_STACK: u32 = 0x100_0000;
 /// The main block of a program is there.
 const MAIN_FILE: &str = ".dpr";

@@ -313,6 +313,28 @@ fn nobody_reads_that_a_standing_program_has_gone_on() {
     scene.finish();
 }
 
+/// The program has not gone on by itself, the step moved it.
+#[test]
+fn a_step_after_a_refused_way_on_does_not_say_that_the_program_has_gone_on() {
+    let mut scene = Scene::new();
+    scene.stop();
+    plan(Call::ContinueEvent, 0, u32::MAX);
+    scene.advance_until("resuming", |server| server.missed.is_some());
+    plan(Call::ContinueEvent, 0, 0);
+    ask(&mut scene, "step", &json!({}));
+    let step = scene.answer();
+    for part in ["Sample.pas:12", "miał sam ruszyć, ale Windows odmówił"] {
+        assert!(step.contains(part), "{step}");
+    }
+    ask(&mut scene, "wait", &json!({}));
+    let wait = scene.answer();
+    assert!(
+        wait.contains("ale Windows odmówił, więc stał dalej"),
+        "{wait}"
+    );
+    scene.finish();
+}
+
 #[test]
 fn an_agent_that_lets_the_program_go_reads_that_it_did() {
     let mut scene = Scene::new();

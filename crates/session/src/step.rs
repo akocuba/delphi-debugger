@@ -570,13 +570,20 @@ impl<D: Debuggee> Session<D> {
             return;
         };
         let (thread, start) = (step.thread, step.start);
+        let is_caller = step.unread_trap.is_some_and(|at| match &step.goal {
+            Goal::Callers(callers) => callers.places().any(|place| place == at),
+            Goal::AnyLine(line) => !line.places.contains(&at),
+            _ => false,
+        });
         let refused = Some(step.clone());
         let registers = self.debuggee.registers(thread);
-        let at = registers.map_or(start.0, |registers| registers.instruction);
+        // The trap is where the thread stands, even without its registers.
+        let known = step.unread_trap.unwrap_or(start.0);
+        let at = registers.map_or(known, |registers| registers.instruction);
         self.stop(StopReason::Step {
             thread,
             at,
-            is_return: start == (at, true),
+            is_return: start == (at, true) || is_caller,
             note: Some(StepNote::Refused(error)),
         });
         self.refused_step = refused;

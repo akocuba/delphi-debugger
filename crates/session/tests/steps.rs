@@ -162,21 +162,23 @@ impl Scene {
     /// The stack of the story. `Sort` leaves no frame, so the frame above
     /// `Compare` belongs to `Count`. An address from `Old` was left behind.
     fn in_compare(line: u32) -> Self {
-        Self::new(
-            "Sale.pas",
-            &[
-                // The next call of line 12 leaves this.
-                (STACK - 4, at(COMPARE, 0x15)),
-                (FRAME, FRAME + 0x40),
-                (FRAME + 4, at(SORT, 6)),
-                (FRAME + 0x10, at(OLD, 13)),
-                (FRAME + 0x20, at(COUNT, 13)),
-                (FRAME + 0x40, FRAME + 0x80),
-                (FRAME + 0x44, at(CLOSE, 0x10)),
-                (FRAME + 0x80, 0),
-            ],
-            line,
-        )
+        Self::in_changed_compare(line, &[])
+    }
+
+    /// `changes` are words in memory that differ from the file.
+    fn in_changed_compare(line: u32, changes: &[(u32, u32)]) -> Self {
+        let words = [
+            // The next call of line 12 leaves this.
+            (STACK - 4, at(COMPARE, 0x15)),
+            (FRAME, FRAME + 0x40),
+            (FRAME + 4, at(SORT, 6)),
+            (FRAME + 0x10, at(OLD, 13)),
+            (FRAME + 0x20, at(COUNT, 13)),
+            (FRAME + 0x40, FRAME + 0x80),
+            (FRAME + 0x44, at(CLOSE, 0x10)),
+            (FRAME + 0x80, 0),
+        ];
+        Self::new("Sale.pas", &[&words, changes].concat(), line)
     }
 
     /// The program runs alone up to a trap.
@@ -925,35 +927,51 @@ fn a_long_line_that_windows_does_not_let_go_can_be_repeated() {
 /// pass.
 #[test]
 fn a_trap_that_could_not_be_examined_is_not_passed() {
-    // Begins a step, and tells the place of its trap and the line it ends in.
-    type Begin = fn(&mut Scene) -> (How, u32, u32, u32);
-    let ways: [Begin; 3] = [
+    // Begins a step, and tells the place of its trap, the line there and the
+    // line it ends in.
+    type Begin = fn(&mut Scene) -> (How, u32, u32, [u32; 2]);
+    let ways: [Begin; 4] = [
         |scene| {
             scene.session.step(How::Out).unwrap();
-            (How::Out, at(COUNT, 13), FRAME + 0x24, 31)
+            (How::Out, at(COUNT, 13), FRAME + 0x24, [31, 31])
         },
         |scene| {
             wait_in_line(scene, How::Over);
-            (How::Over, at(COMPARE, 0x10), STACK, 12)
+            (How::Over, at(COUNT, 13), FRAME + 0x24, [31, 31])
+        },
+        |scene| {
+            wait_in_line(scene, How::Over);
+            (How::Over, at(COMPARE, 0x10), STACK, [12, 12])
         },
         |scene| {
             scene.session.step(How::Over).unwrap();
             scene.lead(&[(at(COMPARE, 4), STACK)]);
             scene.turn();
             scene.lead(&[(at(COMPARE, 0x10), STACK)]);
-            (How::Over, at(COMPARE, 9), STACK, 12)
+            (How::Over, at(COMPARE, 9), STACK, [11, 12])
         },
     ];
     for begin in ways {
         let mut scene = Scene::in_compare(11);
-        let (how, place, stack, line) = begin(&mut scene);
+        let (how, place, stack, [here, line]) = begin(&mut scene);
         scene.log.borrow_mut().refuses_registers = true;
         scene.hit(OWN, place, stack);
         assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
-        // It may be refused again.
+        // A call that ends its line is still in that line.
+        let is_behind_call = here == 31;
+        assert!(matches!(scene.session.state(), State::Stopped(stop)
+            if matches!(stop.reason, StopReason::Step { is_return, .. }
+                if is_return == is_behind_call)));
+        assert_eq!(scene.line(), here);
+        // It may be refused again, also before the thread is asked.
+        scene.log.borrow_mut().broken_trap = Some(Address(place));
+        scene.session.step(how).unwrap();
+        assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+        scene.log.borrow_mut().broken_trap = None;
         scene.log.borrow_mut().calls.clear();
         scene.session.step(how).unwrap();
         assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+        assert_eq!(scene.line(), here);
         scene.log.borrow_mut().refuses_registers = false;
         scene.session.step(how).unwrap();
         scene.turn();
@@ -998,4 +1016,19 @@ fn a_long_end_does_not_wait_for_the_next_call() {
     wait_in_line(&mut scene, How::Over);
     let begin = Address(at(OLD, 0));
     assert!(!scene.log.borrow().traps.contains(&begin));
+}
+
+/// Something else has changed the code there, so nobody knows what a trap would
+/// replace.
+#[test]
+fn a_long_line_puts_no_trap_into_changed_code() {
+    let next = at(COMPARE, 0x10);
+    let mut scene = Scene::in_changed_compare(11, &[(next, 0x9090_90e9)]);
+    wait_in_line(&mut scene, How::Over);
+    assert!(!scene.log.borrow().traps.contains(&Address(next)));
+    scene.hit(OWN, at(COUNT, 13), FRAME + 0x24);
+    assert_eq!(
+        (scene.line(), scene.note()),
+        (31, Some(StepNote::RanFreely))
+    );
 }
