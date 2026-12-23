@@ -4,6 +4,7 @@
 //! `Fail` raises an exception the way Delphi does.
 
 use std::arch::{asm, global_asm};
+use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
@@ -241,9 +242,12 @@ extern "C" fn sample_report(arguments: *const usize) {
     unsafe { RaiseException(DELPHI_EXCEPTION, 0, ARGUMENTS, arguments) };
 }
 
-/// Stands in Windows until somebody answers, like a modal window.
+/// Stands in Windows until somebody answers, like a modal window. Says so
+/// first, for tests that need the thread to be here.
 #[unsafe(no_mangle)]
 extern "C" fn sample_wait() {
+    // Most tests do not listen.
+    let _ = writeln!(std::io::stdout(), "waiting");
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 

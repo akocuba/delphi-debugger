@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
 use process::faults::{Call, plan};
@@ -17,6 +18,8 @@ const LIMIT: Duration = Duration::from_millis(300);
 struct Scene {
     server: Server,
     sample: Child,
+    /// What the sample writes after it is ready.
+    lines: Receiver<String>,
 }
 
 impl Scene {
@@ -32,8 +35,14 @@ impl Scene {
             .spawn()
             .unwrap();
         let output = sample.stdout.take().unwrap();
+        let mut output = BufReader::new(output);
         let mut ready = String::new();
-        BufReader::new(output).read_line(&mut ready).unwrap();
+        output.read_line(&mut ready).unwrap();
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            let mut lines = output.lines().map_while(Result::ok);
+            lines.all(|line| sender.send(line).is_ok())
+        });
         let mut server = Server::new(Options {
             programs: vec![sample_exe().to_owned()],
             sources: None,
@@ -43,7 +52,11 @@ impl Scene {
         server.call(&json!(1), "attach", &attach).unwrap();
         let line = json!({ "file": SAMPLE_FILE, "line": line });
         server.call(&json!(2), "set_breakpoint", &line).unwrap();
-        Self { server, sample }
+        Self {
+            server,
+            sample,
+            lines,
+        }
     }
 
     fn go(&mut self) {
@@ -63,6 +76,16 @@ impl Scene {
             }
         }
         panic!("no answer");
+    }
+
+    /// A program that was let go may not have run yet. Until then a breakpoint
+    /// set again at the same place stops it once more.
+    fn advance_until_waiting(&mut self) {
+        let started = Instant::now();
+        while self.lines.try_recv().is_err() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never waiting");
+            self.server.advance();
+        }
     }
 
     /// Lets the server work until something is true.
@@ -405,6 +428,7 @@ fn an_old_record_does_not_shorten_a_step() {
     let mut scene = Scene::at("rest", SampleLines::WAIT);
     scene.stop();
     scene.advance_until("running", |server| server.missed.is_some());
+    scene.advance_until_waiting();
     ask(&mut scene, "status", &json!({}));
     scene.go();
     scene.stop();
