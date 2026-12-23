@@ -24,6 +24,9 @@ struct Client {
     output: BufReader<ChildStdout>,
     /// The only process of the debugger that the client knows.
     launcher: u32,
+    /// Whether the client itself is in a job, for example the one of Cargo. The
+    /// debugger cannot leave that one.
+    is_in_job: bool,
     debugger: PathBuf,
 }
 
@@ -43,13 +46,15 @@ impl Client {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut launcher = String::new();
+        let mut first = String::new();
         let errors = process.stderr.take().unwrap();
-        BufReader::new(errors).read_line(&mut launcher).unwrap();
+        BufReader::new(errors).read_line(&mut first).unwrap();
+        let (launcher, is_in_job) = first.trim().split_once(' ').unwrap();
         let mut client = Self {
             input: process.stdin.take(),
             output: BufReader::new(process.stdout.take().unwrap()),
-            launcher: launcher.trim().parse().unwrap(),
+            launcher: launcher.parse().unwrap(),
+            is_in_job: is_in_job.parse().unwrap(),
             process,
             debugger,
         };
@@ -210,9 +215,7 @@ fn check_survival_in(kind: &str, state: &str, prepare: impl Fn(&mut Client, &mut
         let before = sample.read_code();
         let mut client = Client::new(kind, state, sample_exe());
         let answer = client.call("attach", json!({ "process_id": sample.0.id() }));
-        // Cargo has a job of its own around the tests, which stays.
-        let is_tied = process::is_killed_with_job();
-        assert_eq!(answer.contains(WARNING), is_tied, "{answer}");
+        assert_eq!(answer.contains(WARNING), client.is_in_job, "{answer}");
         prepare(&mut client, &mut sample);
         client.kill(way);
         client.wait_until_nothing_is_left();
@@ -277,11 +280,18 @@ fn a_program_in_a_step_survives() {
 
 #[test]
 fn a_launched_program_is_closed() {
-    for way in WAYS {
+    for (way, has_run) in WAYS.into_iter().flat_map(|way| [(way, false), (way, true)]) {
         let program = sample_exe().with_file_name("launched-by-killed.exe");
         std::fs::copy(sample_exe(), &program).unwrap();
         let mut client = Client::new("free", "launched", &program);
         client.call("start", json!({}));
+        if has_run {
+            let place = json!({ "file": "Sample.pas", "line": 11 });
+            client.call("set_breakpoint", place);
+            client.call("continue", json!({}));
+            let answer = client.call("wait", json!({}));
+            assert!(answer.contains("Sample.pas:11"), "{answer}");
+        }
         assert_eq!(find(&program).len(), 1);
         client.kill(way);
         client.wait_until_nothing_is_left();
@@ -306,12 +316,35 @@ fn a_program_ends_with_a_debugger_that_is_killed_itself() {
 
 #[test]
 fn a_debugger_that_cannot_leave_the_job_says_so() {
+    for kind in ["locked", "nested", "alone"] {
+        let mut sample = Running::new();
+        let mut client = Client::new(kind, kind, sample_exe());
+        let answer = client.call("attach", json!({ "process_id": sample.0.id() }));
+        assert!(answer.contains(WARNING), "{kind} {answer}");
+        let processes = find(&client.debugger).len();
+        assert_eq!(processes, if kind == "alone" { 1 } else { 2 }, "{kind}");
+        assert!(client.call("end", json!({})).contains("jest odłączony"));
+        client.kill(Way::Client);
+        client.wait_until_nothing_is_left();
+        drop(sample.0.stdin.take());
+        assert_eq!(sample.0.wait().unwrap().code(), Some(7), "{kind}");
+    }
+}
+
+/// The client is gone, so nobody needs what it wanted.
+#[test]
+fn requests_that_still_wait_are_dropped() {
     let mut sample = Running::new();
-    let mut client = Client::new("locked", "locked", sample_exe());
-    let answer = client.call("attach", json!({ "process_id": sample.0.id() }));
-    assert!(answer.contains(WARNING), "{answer}");
-    assert!(client.call("end", json!({})).contains("jest odłączony"));
-    client.kill(Way::Client);
+    let mut client = Client::new("free", "queue", sample_exe());
+    client.call("attach", json!({ "process_id": sample.0.id() }));
+    client.call("pause", json!({}));
+    // They take much longer than killing the debugger.
+    for _ in 0..5000 {
+        client.send("tools/call", &json!({ "name": "stack", "arguments": {} }));
+    }
+    let close = json!({ "name": "end", "arguments": { "how": "close" } });
+    client.send("tools/call", &close);
+    client.kill(Way::Debugger);
     client.wait_until_nothing_is_left();
     drop(sample.0.stdin.take());
     assert_eq!(sample.0.wait().unwrap().code(), Some(7));

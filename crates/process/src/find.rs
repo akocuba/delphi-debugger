@@ -50,3 +50,20 @@ pub fn find_name(id: u32) -> Result<Option<String>, DebuggeeError> {
     let found = processes.find(|process| process.id == id);
     Ok(found.map(|process| process.file_name))
 }
+
+/// Whether a process with this number runs the same file as this one. Windows
+/// gives numbers of ended processes to new ones.
+pub fn is_own_copy(id: u32) -> Result<bool, DebuggeeError> {
+    let own = std::process::id();
+    let Some(name) = find_name(own)? else {
+        return Ok(false);
+    };
+    let found = find(&name)?;
+    // Both paths come from Windows in the same form.
+    let find_path = |id| {
+        let process = found.iter().find(|process| process.id == id);
+        process.and_then(|process| process.path.as_ref())
+    };
+    let path = find_path(id);
+    Ok(path.is_some() && path == find_path(own))
+}

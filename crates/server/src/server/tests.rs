@@ -43,11 +43,14 @@ impl Scene {
             let mut lines = output.lines().map_while(Result::ok);
             lines.all(|line| sender.send(line).is_ok())
         });
-        let mut server = Server::new(Options {
-            programs: vec![sample_exe().to_owned()],
-            sources: None,
-            unattended: LIMIT,
-        });
+        let mut server = Server::new(
+            Options {
+                programs: vec![sample_exe().to_owned()],
+                sources: None,
+                unattended: LIMIT,
+            },
+            true,
+        );
         let attach = json!({ "process_id": sample.id() });
         server.call(&json!(1), "attach", &attach).unwrap();
         let line = json!({ "file": SAMPLE_FILE, "line": line });
@@ -231,11 +234,14 @@ fn a_lasting_failure_without_a_client_ends_the_program() {
     let id = sample.sample.id();
     // Windows ties the program to the debugging thread, which ends here.
     std::thread::spawn(move || {
-        let mut server = Server::new(Options {
-            programs: vec![sample_exe().to_owned()],
-            sources: None,
-            unattended: LIMIT,
-        });
+        let mut server = Server::new(
+            Options {
+                programs: vec![sample_exe().to_owned()],
+                sources: None,
+                unattended: LIMIT,
+            },
+            true,
+        );
         let attach = json!({ "process_id": id });
         server.call(&json!(1), "attach", &attach).unwrap();
         plan(Call::Detach, 0, u32::MAX);

@@ -63,9 +63,14 @@ pub fn work_apart(arguments: &[OsString]) -> Option<u32> {
     // Windows refuses it in a job that must not be left. Then the worker still
     // survives the end of the launcher alone.
     let helper = help(LEAVE_JOB).or_else(|| help(0))?;
-    let worker = helper.code().filter(|code| *code != 0)?;
-    // A worker that is already gone had nothing to do.
-    Some(process::wait_for_exit(worker as u32).unwrap_or(0))
+    // A helper that failed ends with a code that is no number of a worker.
+    let worker = helper.code()? as u32;
+    // When a worker has already ended because the client closed the input, this
+    // process finds the same and ends as well.
+    if !process::is_own_copy(worker).unwrap_or(true) {
+        return None;
+    }
+    process::wait_for_exit(worker).ok()
 }
 
 /// The number of the new worker, 0 when there is none.

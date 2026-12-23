@@ -516,23 +516,16 @@ pub fn wait_for_exit(id: u32) -> Result<u32, DebuggeeError> {
     read_exit_code(&process)
 }
 
-/// Whether Windows kills this process together with the last owner of its job.
-/// Only the innermost job can be asked.
-pub fn is_killed_with_job() -> bool {
-    let mut limits = jobs::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // SAFETY: the structure has the declared size. No handle means the job of
-    // this process, and without a job the call fails.
-    let result = unsafe {
-        jobs::QueryInformationJobObject(
-            null_mut(),
-            jobs::JobObjectExtendedLimitInformation,
-            (&raw mut limits).cast(),
-            size_of_val(&limits) as u32,
-            null_mut(),
-        )
-    };
-    let flags = limits.BasicLimitInformation.LimitFlags;
-    result != 0 && flags & jobs::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0
+/// Whether this process belongs to a job. Whoever owns the job may kill it. Of
+/// several jobs around a process Windows describes only the innermost, so a more
+/// exact question would miss some.
+pub fn is_in_job() -> bool {
+    let mut result = 0;
+    // SAFETY: no pointers are passed. The handle always means this process.
+    let own = unsafe { threading::GetCurrentProcess() };
+    // SAFETY: no second handle means any job, and `result` is a valid place.
+    let asked = unsafe { jobs::IsProcessInJob(own, null_mut(), &mut result) };
+    asked == 0 || result != 0
 }
 
 /// Whether no other process uses the console window of this one.

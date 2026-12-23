@@ -3,7 +3,12 @@
 //! One thread reads requests. The other owns the session, because Windows ties
 //! debugging to a thread, and alternates between requests and events.
 
+// It panics when the client is gone, and the debugged program would end with it.
+#![deny(clippy::print_stderr)]
+
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +38,7 @@ const RECORDED_FRAMES: usize = 5;
 
 /// Serves requests until the client closes the input or the launcher ends.
 pub fn serve(options: Options, launcher: Option<u32>) -> std::io::Result<()> {
-    let mut server = Server::new(options);
+    let mut server = Server::new(options, launcher.is_none());
     let (answers, writer) = write_answers();
     converse(&mut server, &answers, launcher);
     // First of all, or Windows would close a program somebody works in.
@@ -53,9 +58,15 @@ pub fn serve(options: Options, launcher: Option<u32>) -> std::io::Result<()> {
 /// Works until the client closes the input, stops accepting answers or kills the
 /// launcher.
 fn converse(server: &mut Server, answers: &Sender<Value>, launcher: Option<u32>) {
-    let lines = read_lines(launcher);
+    let is_abandoned = Arc::new(AtomicBool::new(false));
+    let lines = read_lines(launcher, &is_abandoned);
     loop {
-        match receive(&lines, server.is_program_running()) {
+        let input = receive(&lines, server.is_program_running());
+        // Requests that still wait are of no use to anybody.
+        if is_abandoned.load(Ordering::Relaxed) {
+            return;
+        }
+        match input {
             Ok(Some(Input::End)) | Err(Disconnected) => return,
             Ok(Some(Input::Line(line))) => {
                 for answer in server.handle_line(&line) {
@@ -81,13 +92,17 @@ enum Input {
     End,
 }
 
-fn read_lines(launcher: Option<u32>) -> Receiver<Input> {
+fn read_lines(launcher: Option<u32>, is_abandoned: &Arc<AtomicBool>) -> Receiver<Input> {
     let (sender, lines) = mpsc::channel();
     if let Some(launcher) = launcher {
         let sender = sender.clone();
+        let is_abandoned = Arc::clone(is_abandoned);
         std::thread::spawn(move || {
             // An error means that it is already gone.
-            let _ = process::wait_for_exit(launcher);
+            if process::is_own_copy(launcher).unwrap_or(true) {
+                let _ = process::wait_for_exit(launcher);
+            }
+            is_abandoned.store(true, Ordering::Relaxed);
             let _ = sender.send(Input::End);
         });
     }
@@ -136,6 +151,8 @@ fn write_answers() -> (Sender<Value>, JoinHandle<std::io::Result<()>>) {
 
 struct Server {
     options: Options,
+    /// Whether the client started this very process and may kill it.
+    is_known_to_client: bool,
     sources: Sources,
     opened: Option<Opened>,
     waiting: Option<Waiting>,
@@ -200,11 +217,12 @@ impl Numbers {
 }
 
 impl Server {
-    fn new(options: Options) -> Self {
+    fn new(options: Options, is_known_to_client: bool) -> Self {
         let sources = options.sources.as_deref().map(Sources::list);
         Self {
             sources: sources.unwrap_or_default(),
             options,
+            is_known_to_client,
             opened: None,
             waiting: None,
             stop: None,
@@ -356,7 +374,7 @@ impl Server {
         let mut answer = "Debugger jest podłączony, program działa dalej. Ustaw breakpointy. \
             Gdyby debugger padł, Windows zamknie też program."
             .to_owned();
-        if process::is_killed_with_job() {
+        if self.is_known_to_client || process::is_in_job() {
             answer.push_str(text::TIED_TO_CLIENT);
         }
         Ok(answer)
@@ -847,7 +865,10 @@ impl Server {
         for _ in 0..CLOSE_ATTEMPTS {
             match opened.session.end(End::AsFound) {
                 Ok(_) => return,
-                Err(refused) => eprintln!("{}", text::describe_refusal(&refused)),
+                Err(refused) => {
+                    let problem = text::describe_refusal(&refused);
+                    let _ = writeln!(std::io::stderr(), "{problem}");
+                }
             }
         }
     }
