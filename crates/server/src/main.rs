@@ -1,5 +1,6 @@
 //! Debugger of Delphi Win32 programs for an agent that speaks MCP.
 
+mod apart;
 mod check_exe;
 mod clicked;
 mod options;
@@ -12,6 +13,7 @@ mod tools;
 
 use std::process::ExitCode;
 
+use apart::Role;
 use options::Mode;
 
 fn main() -> ExitCode {
@@ -20,7 +22,15 @@ fn main() -> ExitCode {
         // A failure would keep the window open in Windows Terminal.
         return ExitCode::SUCCESS;
     }
-    let mode = match options::parse(std::env::args_os().skip(1)) {
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let launcher = match apart::take_role(&mut arguments) {
+        Role::Helper(launcher) => {
+            std::process::exit(apart::start_worker(launcher, &arguments));
+        }
+        Role::Worker(launcher) => Some(launcher),
+        Role::Launcher => None,
+    };
+    let mode = match options::parse(arguments.iter().cloned()) {
         Ok(mode) => mode,
         Err(problem) => {
             eprintln!("{problem}\n\n{}", options::USAGE);
@@ -28,7 +38,14 @@ fn main() -> ExitCode {
         }
     };
     let result = match mode {
-        Mode::Serve(options) => server::serve(options).map_err(|error| error.to_string()),
+        Mode::Serve(options) => {
+            if launcher.is_none()
+                && let Some(code) = apart::work_apart(&arguments)
+            {
+                std::process::exit(code as i32);
+            }
+            server::serve(options, launcher).map_err(|error| error.to_string())
+        }
         Mode::CheckExe(path) => check_exe::run(&path).map(|report| println!("{report}")),
         Mode::Version => {
             println!("{}", options::describe_version());

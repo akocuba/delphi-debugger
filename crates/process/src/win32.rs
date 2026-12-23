@@ -16,6 +16,7 @@ use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Console as console;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
+use windows_sys::Win32::System::JobObjects as jobs;
 use windows_sys::Win32::System::Memory as memory;
 use windows_sys::Win32::System::ProcessStatus as modules;
 use windows_sys::Win32::System::Threading as threading;
@@ -502,6 +503,36 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
         more = unsafe { list::Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)
+}
+
+/// Waits until another process ends and returns its exit code.
+pub fn wait_for_exit(id: u32) -> Result<u32, DebuggeeError> {
+    let rights = threading::PROCESS_SYNCHRONIZE | threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: no pointers are passed.
+    let process = unsafe { threading::OpenProcess(rights, 0, id) };
+    let process = own(process, "watch a process")?;
+    // SAFETY: the handle is valid during the call.
+    unsafe { threading::WaitForSingleObject(process.0, threading::INFINITE) };
+    read_exit_code(&process)
+}
+
+/// Whether Windows kills this process together with the last owner of its job.
+/// Only the innermost job can be asked.
+pub fn is_killed_with_job() -> bool {
+    let mut limits = jobs::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: the structure has the declared size. No handle means the job of
+    // this process, and without a job the call fails.
+    let result = unsafe {
+        jobs::QueryInformationJobObject(
+            null_mut(),
+            jobs::JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            null_mut(),
+        )
+    };
+    let flags = limits.BasicLimitInformation.LimitFlags;
+    result != 0 && flags & jobs::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0
 }
 
 /// Whether no other process uses the console window of this one.

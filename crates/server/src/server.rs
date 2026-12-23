@@ -31,11 +31,11 @@ const LAST_ANSWERS: Duration = Duration::from_secs(3);
 /// How many procedures with source are kept when the program goes on by itself.
 const RECORDED_FRAMES: usize = 5;
 
-/// Serves requests until the client closes the input.
-pub fn serve(options: Options) -> std::io::Result<()> {
+/// Serves requests until the client closes the input or the launcher ends.
+pub fn serve(options: Options, launcher: Option<u32>) -> std::io::Result<()> {
     let mut server = Server::new(options);
     let (answers, writer) = write_answers();
-    converse(&mut server, &answers);
+    converse(&mut server, &answers, launcher);
     // First of all, or Windows would close a program somebody works in.
     server.close();
     drop(answers);
@@ -50,12 +50,14 @@ pub fn serve(options: Options) -> std::io::Result<()> {
     writer.join().unwrap_or(Ok(()))
 }
 
-/// Works until the client closes the input or stops accepting answers.
-fn converse(server: &mut Server, answers: &Sender<Value>) {
-    let lines = read_lines();
+/// Works until the client closes the input, stops accepting answers or kills the
+/// launcher.
+fn converse(server: &mut Server, answers: &Sender<Value>, launcher: Option<u32>) {
+    let lines = read_lines(launcher);
     loop {
         match receive(&lines, server.is_program_running()) {
-            Ok(Some(line)) => {
+            Ok(Some(Input::End)) | Err(Disconnected) => return,
+            Ok(Some(Input::Line(line))) => {
                 for answer in server.handle_line(&line) {
                     if answers.send(answer).is_err() {
                         return;
@@ -63,7 +65,6 @@ fn converse(server: &mut Server, answers: &Sender<Value>) {
                 }
             }
             Ok(None) => {}
-            Err(Disconnected) => return,
         }
         for answer in server.advance() {
             if answers.send(answer).is_err() {
@@ -75,21 +76,35 @@ fn converse(server: &mut Server, answers: &Sender<Value>) {
 
 struct Disconnected;
 
-fn read_lines() -> Receiver<String> {
+enum Input {
+    Line(String),
+    End,
+}
+
+fn read_lines(launcher: Option<u32>) -> Receiver<Input> {
     let (sender, lines) = mpsc::channel();
+    if let Some(launcher) = launcher {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            // An error means that it is already gone.
+            let _ = process::wait_for_exit(launcher);
+            let _ = sender.send(Input::End);
+        });
+    }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if !line.trim().is_empty() && sender.send(line).is_err() {
+            if !line.trim().is_empty() && sender.send(Input::Line(line)).is_err() {
                 break;
             }
         }
+        let _ = sender.send(Input::End);
     });
     lines
 }
 
 /// While the program runs, waiting happens in its events instead.
-fn receive(lines: &Receiver<String>, running: bool) -> Result<Option<String>, Disconnected> {
+fn receive(lines: &Receiver<Input>, running: bool) -> Result<Option<Input>, Disconnected> {
     if running {
         return match lines.try_recv() {
             Ok(line) => Ok(Some(line)),
@@ -338,11 +353,13 @@ impl Server {
         let exe = target::choose_program(&self.options.programs, program)?;
         let opened = target::attach(exe, id)?;
         self.open(opened);
-        Ok(
-            "Debugger jest podłączony, program działa dalej. Ustaw breakpointy. \
+        let mut answer = "Debugger jest podłączony, program działa dalej. Ustaw breakpointy. \
             Gdyby debugger padł, Windows zamknie też program."
-                .to_owned(),
-        )
+            .to_owned();
+        if process::is_killed_with_job() {
+            answer.push_str(text::TIED_TO_CLIENT);
+        }
+        Ok(answer)
     }
 
     fn require_no_session(&self) -> Result<(), String> {

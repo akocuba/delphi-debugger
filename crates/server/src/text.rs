@@ -13,6 +13,9 @@ use symbols::SymbolsError;
 
 use crate::sources::Freshness;
 
+pub const TIED_TO_CLIENT: &str = "\nUwaga: gdy klient nagle zniknie, na przykład po zamknięciu \
+    VS Code, Windows może zamknąć razem z nim debugger i program. Najpierw zakończ sesję \
+    przez end.";
 const ELEVATION_REQUIRED: u32 = 740;
 /// A unit may have thousands of variables, an agent cannot read that many.
 const MOST_VARIABLES: usize = 100;

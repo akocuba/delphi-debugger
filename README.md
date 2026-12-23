@@ -48,8 +48,8 @@ Klient MCP uruchamia serwer z argumentami:
 
 ### Zasady, które warto znać
 
-- **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się, gdy klient zamknie wejście debuggera. Klient, który zabija proces debuggera, kończy też program.
-- **Awaria debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
+- **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się, gdy klient zamknie wejście debuggera, nagle zniknie albo zabije uruchomiony przez siebie proces. Dlatego debugger ma dwa procesy: jeden czeka, drugi pracuje poza zasięgiem klienta ([dlaczego](docs/adr/0005-debugger-poza-procesem-klienta.md)). Gdy Windows na to nie pozwala, `attach` ostrzega, że program może zginąć razem z klientem.
+- **Awaria pracującego procesu debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
 - **Gdy Windows odmówi jednej operacji**, debugger ponawia ją sam. Dopóki się nie uda, `status` mówi, że program może stać, i podaje powód. Jeśli po zniknięciu klienta nie da się odłączyć, debugger kończy pracę, a Windows zamyka program.
 - **Stos mówi, czego nie wie.** Procedury bibliotek często nie zostawiają śladu, po którym widać, kto je wywołał. Debugger szuka wtedy pasującego wywołania w pamięci stosu. Znalezione ma dopisek „prawdopodobne”, a miejsce, w którym coś mogło zniknąć, jest oznaczone jako luka. Za luką wywołania i zmienne mogą być nieprawdziwe, bo stary adres albo przypadkowa liczba na stosie wygląda czasem jak prawdziwe wywołanie. Bez znaku może zniknąć procedura, którą wywołał Windows i która sama wywołała Windows. Zwykle nie ma ona własnej ramki. Gdy kod Windows przypadkiem trzyma w rejestrze adres starej ramki, bez znaku może też pojawić się wywołanie, które już się skończyło.
 - **Błąd z okienkiem też zostaje na liście.** Zanim program pokaże komunikat, procedura z błędem zniknie ze stosu. Dlatego debugger zapisuje pięć ostatnich wyjątków w chwili zgłoszenia: klasę, tekst i najbliższą naszą linię. Podaje je `status` w każdej chwili, a `pause`, `wait` i `step` po zatrzymaniu lub końcu programu.
@@ -87,7 +87,7 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 | [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów, klas i wyjątków. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
 | [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs), [koniec kroku](crates/session/src/step.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
-| [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie |
+| [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie, [praca poza procesem klienta](crates/server/src/apart.rs) |
 | [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |
 | [`sample-program`](crates/sample-program/src/lib.rs) | jak wygląda procedura Delphi w kodzie maszynowym | program Win32, który debugują testy |
 

@@ -10,7 +10,7 @@ mod build;
 mod memory;
 mod sample;
 
-pub use build::sample_exe;
+pub use build::{sample_client, sample_exe};
 pub use memory::MemoryPieces;
 pub use sample::{SAMPLE_CLASS, SAMPLE_FILE, SampleLines, add_debug_info};
 

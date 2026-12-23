@@ -34,3 +34,9 @@ pub fn sample_exe() -> &'static Path {
         })
     })
 }
+
+/// Runs a command in a job that Windows kills together with this program.
+pub fn sample_client() -> PathBuf {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    target.join("i686-pc-windows-msvc/debug/sample-client.exe")
+}

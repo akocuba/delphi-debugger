@@ -40,8 +40,8 @@ JAK WYŁĄCZYĆ
    się podłączył, działa dalej. Program uruchomiony przez debugger się zamknie.
 2. W VS Code naciśnij Ctrl+Shift+P, wybierz MCP: List Servers,
    potem delphi-debugger i Stop Server.
-Nie kończ debuggera w Menedżerze zadań. Jeśli sesja trwa, zamknie to też
-badany program.
+Nie kończ debuggera w Menedżerze zadań. Jeśli sesja trwa, może to
+zamknąć też badany program.
 
 Naciśnij Enter, aby zamknąć okno."#
     )
