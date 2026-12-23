@@ -211,6 +211,38 @@ fn finds_a_caller_hidden_by_a_library_without_frames() {
     assert_eq!(stack.end, StackEnd::Complete);
 }
 
+/// `Sort` has no frame, so the word where one would lead further is any number.
+#[test]
+fn a_random_number_is_not_taken_for_the_last_frame() {
+    // Zeros in another piece of memory, and between two words of the stack.
+    for number in [TOP + 0x8000, TOP + 0x102] {
+        let mut scene = Scene::new();
+        scene.memory.put(TOP + 0x8000, &[0; 0x100]);
+        let back_to_sort = scene.call(SORT, None);
+        let back_to_count = scene.call(COUNT, Some(start_of(SORT)));
+        let back_to_close = scene.call(CLOSE, Some(start_of(COUNT)));
+        let compare = scene.push(number);
+        scene.push(back_to_sort);
+        scene.push(back_to_count);
+        scene.push(33);
+        let count = scene.push(0);
+        scene.push(back_to_close);
+        let close = scene.push(0);
+        scene.push(0);
+        scene.memory.put_word(count, close);
+        let (session, _) = scene.look(start_of(COMPARE) + 3, compare);
+        let stack = session.stack(None).unwrap();
+        let expected = [
+            "Sale.Compare:11",
+            "Lists.Sort",
+            "|Sale.Count:31?",
+            "Sale.Close:41",
+        ];
+        assert_eq!(draw(&stack), expected, "{number:x}");
+        assert_eq!(stack.end, StackEnd::Complete);
+    }
+}
+
 #[test]
 fn an_old_address_is_not_taken_for_a_caller() {
     let (session, _) = stand_in_compare(|scene| {

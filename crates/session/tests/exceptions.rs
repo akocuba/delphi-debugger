@@ -214,6 +214,7 @@ fn the_main_block_behind_windows_is_not_an_own_line() {
         let mut raised = raise_at(instruction);
         if instruction == SYSTEM {
             raised.arguments[5] = STACK - 0x40;
+            raised.arguments[6] = STACK - 0x50;
         }
         let state = play(&mut session, &log, &raised);
         assert_eq!(is_at_exception(&state), is_own, "{file} {instruction:x}");

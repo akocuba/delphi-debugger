@@ -19,6 +19,8 @@ const SEARCH_LIMIT: u32 = 0x1_0000;
 /// The longest call instruction.
 const CALL_LENGTH: u32 = 7;
 const PAGE: u32 = 4096;
+/// No thread has a larger stack.
+const LARGEST_STACK: u32 = 0x100_0000;
 /// The main block of a program is there.
 const MAIN_FILE: &str = ".dpr";
 
@@ -205,7 +207,9 @@ impl Walker<'_> {
             let mut is_lost = false;
             while !current.owns_frame {
                 // Such procedures may use the frame register for something else.
-                let known = Some(frame).filter(|frame| self.is_frame(*frame));
+                // A random number may lead to zeros, which look like the last frame.
+                let known = Some(frame)
+                    .filter(|frame| self.is_on_stack(from, *frame) && self.is_frame(*frame));
                 let Some(found) = self.find_caller(&current, from, known) else {
                     if known.is_none() {
                         return Some(StackEnd::Broken(frame));
@@ -237,7 +241,7 @@ impl Walker<'_> {
             caller.call.slot = Some(offset(frame, 4));
             caller.call.follows_gap = is_lost || !self.can_lead_to(kind, &current);
             let goes_on = next > frame;
-            if goes_on {
+            if goes_on && self.is_on_stack(frame, next) {
                 caller.own_frame(self, next);
             }
             current = caller;
@@ -471,9 +475,24 @@ impl Walker<'_> {
                 return None;
             };
             let kind = self.read_call(*back)?;
-            let is_older = older > at && self.is_frame(*older);
+            let is_older = self.is_on_stack(*at, *older) && self.is_frame(*older);
             (is_older && self.can_lead_to(kind, owner)).then_some((*at, kind != CallKind::Indirect))
         })
+    }
+
+    /// Whether a frame above `from` may be there. A stack is one piece of memory.
+    fn is_on_stack(&self, from: Address, frame: Address) -> bool {
+        let is_near = frame
+            .0
+            .checked_sub(from.0)
+            .is_some_and(|distance| distance < LARGEST_STACK);
+        let pages = from.0 / PAGE..=frame.0 / PAGE;
+        is_near
+            && frame.0.is_multiple_of(4)
+            && pages.skip(1).all(|page| {
+                let mut byte = [0];
+                self.memory.read(Address(page * PAGE), &mut byte).is_ok()
+            })
     }
 
     /// Whether a frame may be here: the address of an older frame and a return
