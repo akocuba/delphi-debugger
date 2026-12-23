@@ -48,6 +48,9 @@ dependencies = [
 [[package]]
 name = "sample-program"
 version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "serde"

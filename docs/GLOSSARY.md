@@ -1,0 +1,81 @@
+# Debugger Delphi
+
+Język debuggera, który pozwala agentowi obserwować program Delphi. W nawiasie nazwa używana w kodzie.
+
+## Program i sesja
+
+**Program** (`Debuggee`):
+Działająca aplikacja Delphi, którą obserwujemy. Uruchamia ją debugger albo już działa.
+_Unikaj_: proces docelowy, aplikacja, target
+
+**Sesja** (`Session`):
+Obserwacja jednego **Programu** od uruchomienia lub **Podłączenia** do **Zamknięcia**, **Odłączenia** lub samodzielnego końca.
+_Unikaj_: połączenie, debugowanie
+
+**Podłączenie** (`Attach`):
+Początek **Sesji** z **Programem**, który już działa.
+_Unikaj_: dołączenie, przejęcie
+
+**Zamknięcie** (`Close`):
+Koniec **Sesji**, w którym debugger natychmiast kończy **Program**.
+_Unikaj_: stop, zatrzymanie
+
+**Odłączenie** (`Detach`):
+Koniec **Sesji**, po którym **Program** działa dalej bez debuggera.
+_Unikaj_: rozłączenie
+
+## Zatrzymywanie
+
+**Zatrzymanie** (`Stopped`):
+Chwila, w której wszystkie wątki **Programu** stoją i można czytać zmienne. Ma numer i powód.
+_Unikaj_: pauza jako nazwa stanu, koniec
+
+**Breakpoint** (`Breakpoint`):
+Życzenie agenta, by **Program** stanął w podanej linii.
+_Unikaj_: punkt przerwania, pułapka
+
+**Pułapka** (`trap`):
+Zmieniony bajt kodu, który realizuje **Breakpoint** lub krok. Jeden **Breakpoint** może mieć kilka **Pułapek**.
+_Unikaj_: breakpoint, 0xCC w rozmowie z użytkownikiem
+
+**Zapis zatrzymania** (`snapshot`):
+Stos i zmienne zachowane, gdy nikt nie zapytał o **Zatrzymanie** i **Program** wznowiono.
+_Unikaj_: log, zrzut pamięci
+
+**Pauza** (`Pause`):
+Powód **Zatrzymania**, gdy agent zatrzymał działający **Program** bez **Breakpointu**.
+_Unikaj_: wstrzymanie
+
+## Czytanie
+
+**Symbole** (`Symbols`):
+Wiedza z pliku exe: linie, procedury, zmienne i typy.
+_Unikaj_: mapa, debug info
+
+**Wejście do procedury** (`prologue`):
+Kilka pierwszych instrukcji, zanim powstanie **Ramka**. Zmienne są wtedy nieczytelne.
+_Unikaj_: prolog
+
+**Ramka** (`Frame`):
+Miejsce na parametry i zmienne jednego wywołania procedury.
+_Unikaj_: poziom, rekord aktywacji
+
+**Luka** (`gap`):
+Miejsce na stosie, w którym mogło zniknąć co najmniej jedno wywołanie. Zawsze widoczna dla agenta.
+_Unikaj_: błąd stosu
+
+**Miejsce** (`Place`):
+Adres i typ danych w pamięci **Programu**. Z **Miejsca** powstaje wartość.
+_Unikaj_: wskaźnik, referencja
+
+**Ścieżka** (`path`):
+Nazwy pól i numery elementów prowadzące do **Miejsca**, np. `Self.FTimer.FInterval`. Nie jest wyrażeniem Pascala.
+_Unikaj_: wyrażenie
+
+**Zmienna tymczasowa** (`temporary`):
+Zmienna dodana przez kompilator, z nazwą od `$`, np. `$1`. Nie ma jej w źródle.
+_Unikaj_: zmienna ukryta
+
+**Nieznane** (`Unknown`):
+Wartość, której nie da się wiarygodnie odczytać, zawsze z powodem. Nie oznacza zera ani `nil`.
+_Unikaj_: błąd, puste

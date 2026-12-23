@@ -1,0 +1,17 @@
+[licenses]
+# Only licenses required by the current dependency tree. Review every addition.
+allow = ["MIT"]
+
+[licenses.private]
+# The unpublished workspace crates.
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Workspace crates refer to each other by path, without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

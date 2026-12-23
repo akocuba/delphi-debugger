@@ -91,14 +91,19 @@ struct Server {
     sources: Sources,
     opened: Option<Opened>,
     waiting: Option<Waiting>,
-    last_request: Instant,
-    /// When the program stopped at a breakpoint, if it stands there.
-    stopped_at: Option<Instant>,
-    /// Whether the current stop has already been reported.
-    reported: bool,
+    /// The current stop at a breakpoint.
+    stop: Option<Watch>,
     /// What the program showed before it went on by itself.
     missed: Option<String>,
     numbers: Numbers,
+}
+
+struct Watch {
+    since: Instant,
+    /// Any call counts. After it the program stands until the agent resumes it.
+    noticed: bool,
+    /// Whether `wait` has already told about this stop.
+    reported: bool,
 }
 
 struct Waiting {
@@ -122,9 +127,7 @@ impl Server {
             options,
             opened: None,
             waiting: None,
-            last_request: Instant::now(),
-            stopped_at: None,
-            reported: false,
+            stop: None,
             missed: None,
             numbers: Numbers::default(),
         }
@@ -157,8 +160,10 @@ impl Server {
                 tool,
                 arguments,
             } => {
+                if let Some(stop) = &mut self.stop {
+                    stop.noticed = true;
+                }
                 let result = self.call(&id, &tool, &arguments).transpose();
-                self.last_request = Instant::now();
                 let answer = result.map(|result| protocol::answer_call(&id, &result));
                 answer.into_iter().collect()
             }
@@ -221,7 +226,7 @@ impl Server {
 
     fn open(&mut self, opened: Opened) {
         self.opened = Some(opened);
-        self.stopped_at = None;
+        self.stop = None;
         self.missed = None;
     }
 
@@ -248,7 +253,7 @@ impl Server {
     fn resume(&mut self) -> Result<String, String> {
         let resumed = self.require_session()?.resume();
         resumed.map_err(|refused| text::describe_refusal(&refused))?;
-        self.stopped_at = None;
+        self.stop = None;
         Ok("Program działa.".to_owned())
     }
 
@@ -283,7 +288,7 @@ impl Server {
     fn end(&mut self, how: End) -> Result<String, String> {
         let ended = self.require_session()?.end(how);
         ended.map_err(|refused| text::describe_refusal(&refused))?;
-        self.stopped_at = None;
+        self.stop = None;
         Ok(self.describe_state())
     }
 
@@ -310,8 +315,11 @@ impl Server {
         let state = session.turn(TURN);
         let state = state.map_err(|refused| text::describe_refusal(&refused))?;
         if matches!(state, State::Stopped(_)) {
-            self.stopped_at = Some(Instant::now());
-            self.reported = false;
+            self.stop = Some(Watch {
+                since: Instant::now(),
+                noticed: false,
+                reported: false,
+            });
             self.numbers.stops += 1;
         }
         Ok(())
@@ -325,30 +333,29 @@ impl Server {
         let waiting = self.waiting.take()?;
         let mut answer = self.missed.take().unwrap_or_default();
         answer.push_str(&self.describe_state());
-        if let Some(since) = self.stopped_at {
+        if let Some(stop) = &mut self.stop {
+            let stood = stop.since.elapsed();
             answer.push_str(&format!(
                 " Od zatrzymania minęło {}.",
-                text::describe_time(since.elapsed())
+                text::describe_time(stood)
             ));
-            if !self.reported {
-                self.reported = true;
-                let longest = self.numbers.longest_until_wait.max(since.elapsed());
-                self.numbers.longest_until_wait = longest;
+            if !stop.reported {
+                self.numbers.longest_until_wait = self.numbers.longest_until_wait.max(stood);
             }
+            stop.noticed = true;
+            stop.reported = true;
         }
-        // The time the client spent waiting does not count as absence.
-        self.last_request = Instant::now();
         Some(protocol::answer_call(&waiting.id, &Ok(answer)))
     }
 
-    /// Lets the program go when nobody asks about it, for example because the
-    /// agent is clicking in a program that cannot answer.
+    /// Lets the program go when nobody noticed that it stands, for example
+    /// because the agent is still clicking and the click cannot finish.
     fn resume_unattended(&mut self) {
-        let Some(since) = self.stopped_at else { return };
-        let quiet_since = since.max(self.last_request);
-        if quiet_since.elapsed() < self.options.unattended {
+        let limit = self.options.unattended;
+        let forgotten = |stop: &&mut Watch| !stop.noticed && stop.since.elapsed() >= limit;
+        let Some(stop) = self.stop.as_mut().filter(forgotten) else {
             return;
-        }
+        };
         let Some(session) = self.opened.as_mut().map(|opened| &mut opened.session) else {
             return;
         };
@@ -359,17 +366,18 @@ impl Server {
         };
         let silenced = session.silence_breakpoints();
         if silenced.and_then(|()| session.resume()).is_err() {
-            // Try again after the same time.
-            self.last_request = Instant::now();
+            // The agent will see the state and the reason in its next call.
+            stop.noticed = true;
             return;
         }
-        self.stopped_at = None;
+        let stood = stop.since.elapsed();
+        self.stop = None;
         self.numbers.resumed_unattended += 1;
         self.missed = Some(format!(
             "Program stał {} bez żadnego pytania i został wznowiony. Zapis z tego zatrzymania \
              obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{place}\n{variables}\n\
              Breakpointy znów działają.\n\n",
-            text::describe_time(since.elapsed())
+            text::describe_time(stood)
         ));
     }
 

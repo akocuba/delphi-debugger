@@ -1,0 +1,122 @@
+# Debugger Delphi dla agentów
+
+Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii i przeczytać zmienne. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
+
+**Stan: etap 1.** Działa uruchomienie, podłączenie, breakpointy oraz zmienne bieżącej procedury i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Stos wywołań, kroki, pauza i dalsze typy są w planie.
+
+## Czego nie widzi
+
+- JavaScriptu ani stron w webview. Widzi kod Delphi jednego procesu, bez procesów potomnych.
+- Programów 64-bitowych i programów bez informacji TD32.
+- Kodu w osobnych pakietach BPL i bibliotekach DLL.
+
+## Użycie
+
+Program musi być zbudowany w Delphi z włączonym *Project Options, Linking, Debug information* i wyłączoną optymalizacją. Czy plik się nadaje, sprawdza polecenie, które go nie uruchamia:
+
+```powershell
+delphi-debugger.exe check-exe C:\Projekt\Program.exe
+```
+
+Raport zawiera tylko tak, nie i liczby, bez nazw z programu.
+
+Klient MCP uruchamia serwer z argumentami:
+
+| Argument | Znaczenie |
+|---|---|
+| `--program PLIK.exe` | program, który agent może uruchomić lub do którego może się podłączyć. Można powtórzyć |
+| `--sources KATALOG` | źródła, tylko do ostrzeżenia, że plik jest nowszy niż program |
+| `--unattended-seconds 60` | jak długo program może stać, gdy nikt o to nie zapytał |
+
+### Narzędzia
+
+| Narzędzie | Działanie |
+|---|---|
+| `start` | uruchamia program i zatrzymuje przed pierwszą instrukcją |
+| `attach` | podłącza się do działającego programu, także bez okna |
+| `set_breakpoint`, `remove_breakpoint` | breakpoint w linii pliku źródłowego |
+| `continue` | wznawia i od razu wraca |
+| `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
+| `variables` | zmienne bieżącej procedury i jej modułu |
+| `status` | stan, breakpointy i liczby do raportu |
+| `end` | kończy sesję |
+
+### Zasady, które warto znać
+
+- **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się po zamknięciu klienta.
+- **Awaria debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
+- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje bieżącą procedurę ze zmiennymi i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania.
+- **Program na innym koncie, np. usługa**, wymaga debuggera uruchomionego jako administrator.
+
+## Architektura
+
+```mermaid
+flowchart TD
+  server["server: rozmowa z agentem"] --> session["session: zasady debugowania"]
+  server --> process["process: Windows"]
+  server --> symbols["symbols: plik exe"]
+  process -->|"spełnia Debuggee"| session
+  session --> values["values: dane Delphi"]
+  session --> symbols
+  values --> symbols
+```
+
+Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mówi, czego potrzebuje od programu (interfejs `Debuggee`), a `process` to spełnia. Każdy moduł jest osobnym pakietem, więc niedozwolona zależność się nie skompiluje.
+
+| Moduł | Wie | Ukrywa |
+|---|---|---|
+| [`symbols`](crates/symbols/src/lib.rs) | co plik exe mówi o swoich źródłach | format TD32. Sprawdza cały plik raz, późniejsze pytania nie kończą się błędem formatu |
+| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów i klas. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
+| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia |
+| [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
+| [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie |
+| [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |
+| [`sample-program`](crates/sample-program/src/lib.rs) | jak wygląda procedura Delphi w kodzie maszynowym | program Win32, który debugują testy |
+
+### Jedna droga przez moduły
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant V as server
+  participant S as session
+  participant Y as symbols / values
+  participant P as process
+  A->>V: set_breakpoint, linia 12
+  V->>S: set_breakpoint
+  S->>Y: find_line
+  Y-->>S: adres
+  S->>P: insert_trap
+  A->>V: wait
+  P-->>S: TrapHit
+  S-->>V: zatrzymany
+  V-->>A: procedura i linia
+  A->>V: variables
+  S->>Y: scope_at, show
+  Y->>P: read
+  V-->>A: Count = 21
+```
+
+Najtrudniejsze miejsce to `resume` w [`program.rs`](crates/process/src/program.rs). Pod breakpointem leży oryginalna instrukcja. Żeby ją wykonać, trzeba na chwilę zdjąć pułapkę, a wtedy inny wątek mógłby przejść bez zatrzymania. Dlatego pozostałe wątki stoją przez tę jedną instrukcję.
+
+`Debuggee` nie ma zapisu pamięci ani rejestrów. Zakaz zmieniania programu wynika więc z interfejsu, nie z uwagi programisty.
+
+Pojęcia: [GLOSSARY.md](docs/GLOSSARY.md). Decyzje i odrzucone warianty: [docs/adr](docs/adr).
+
+## Rozwój
+
+Potrzebne są Windows, Rust z narzędziami MSVC i Python 3. Wersję Rusta i cel Win32 dobiera `rust-toolchain.toml`.
+
+```powershell
+python tools/check.py
+```
+
+To samo polecenie działa w CI. Sprawdza format, Clippy, granice modułów, `unsafe`, tę tabelę modułów i testy, a na końcu podaje liczbę testów wykonanych i pominiętych. `--deny` dodaje kontrolę licencji i podatności.
+
+Testy nie potrzebują Delphi. Debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
+
+```powershell
+$env:DELPHI_TEST_FILES = "C:\folder"; cargo test -p symbols --test delphi -- --ignored
+```
+
+Pliki do przeniesienia na inny komputer tworzy `python tools/package.py`.

@@ -19,5 +19,5 @@ panic = "deny"
 todo = "deny"
 
 [profile.release]
-# A trap must never be left behind by an arithmetic mistake that release builds hide.
+# A wrong address must stop the debugger, not be used silently.
 overflow-checks = true

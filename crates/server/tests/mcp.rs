@@ -217,6 +217,9 @@ fn an_unattended_program_goes_on_and_leaves_a_record() {
     // Asking armed the breakpoint again.
     running.go();
     assert_contains(&client.call_ok("wait", json!({})), &["Zatrzymanie 2"]);
+    // A stop somebody asked about lasts as long as needed.
+    std::thread::sleep(Duration::from_millis(1500));
+    client.call_ok("variables", json!({}));
     let status = client.call_ok("status", json!({}));
     assert_contains(&status, &["Samoczynne wznowienia: 1", "Zatrzymania: 2"]);
     client.leave();

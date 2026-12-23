@@ -4,5 +4,28 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[dependencies]
+[[bin]]
+name = "sample-program"
+path = "src/main.rs"
 
+[[bin]]
+name = "sample-window"
+path = "src/window.rs"
+
+[dependencies.windows-sys]
+version = "0.101.0"
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+
+# Builds code by hand, so the workspace ban on `unsafe` cannot apply.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
