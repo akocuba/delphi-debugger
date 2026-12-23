@@ -136,6 +136,26 @@ fn leaves_the_program_running_after_a_failed_goodbye() {
 }
 
 #[test]
+fn asking_after_a_failed_goodbye_brings_no_breakpoints_back() {
+    let mut scene = Scene::new();
+    plan(Call::Detach, 0, u32::MAX);
+    assert!(scene.call("end").is_err());
+    plan(Call::Detach, 0, 0);
+    let status = scene.call("status").unwrap();
+    assert!(
+        status.contains("Breakpointy są teraz wyłączone"),
+        "{status}"
+    );
+    scene.go();
+    for _ in 0..20 {
+        scene.server.advance();
+    }
+    assert!(scene.server.is_program_running());
+    scene.call("end").unwrap();
+    scene.finish();
+}
+
+#[test]
 fn a_lasting_failure_without_a_client_ends_the_program() {
     let mut sample = Scene::new();
     sample.server.close();

@@ -131,6 +131,8 @@ struct Server {
     resuming: bool,
     /// Why the last attempt to move the program failed.
     problem: Option<String>,
+    /// `end` failed. Asking for the state must not bring breakpoints back.
+    leaving: bool,
     numbers: Numbers,
 }
 
@@ -145,7 +147,8 @@ struct Watch {
 struct Missed {
     record: String,
     since: Instant,
-    stood: Duration,
+    /// Unknown until Windows lets the program go.
+    stood: Option<Duration>,
 }
 
 struct Waiting {
@@ -182,6 +185,7 @@ impl Server {
             lasted: None,
             resuming: false,
             problem: None,
+            leaving: false,
             numbers: Numbers::default(),
         }
     }
@@ -267,10 +271,12 @@ impl Server {
         let request = tools::read_request(tool, arguments)?;
         // Leaving and asking must work even when Windows refuses the traps.
         match request {
-            Request::End(_) => {}
-            // The answer tells whether it worked.
-            Request::Status => drop(self.arm_breakpoints()),
-            _ => self.arm_breakpoints()?,
+            // `status` tries it by itself and tells the result.
+            Request::End(_) | Request::Status => {}
+            _ => {
+                self.leaving = false;
+                self.arm_breakpoints()?;
+            }
         }
         match request {
             Request::Start { program } => self.start(program.as_deref()),
@@ -362,6 +368,9 @@ impl Server {
             Ok(()) => {
                 self.stop = None;
                 self.problem = None;
+                if let Some(missed) = &mut self.missed {
+                    missed.stood.get_or_insert(missed.since.elapsed());
+                }
                 Ok(())
             }
             Err(refused) if self.resuming => {
@@ -409,7 +418,8 @@ impl Server {
             self.resuming = false;
         }
         self.problem = ended.err().map(|refused| text::describe_refusal(&refused));
-        if self.problem.is_some() {
+        self.leaving = self.problem.is_some();
+        if self.leaving {
             return Err("Sesja jeszcze trwa, spróbuj ponownie.".to_owned());
         }
         self.missed = None;
@@ -500,14 +510,14 @@ impl Server {
         let _ = session.silence_breakpoints();
         let resumed = session.resume();
         let since = stop.since;
-        // After an error the program is let go as soon as Windows allows.
-        let _ = self.note_resumed(resumed);
         self.numbers.resumed_unattended += 1;
         self.missed = Some(Missed {
             record: format!("{place}\n{variables}"),
             since,
-            stood: since.elapsed(),
+            stood: None,
         });
+        // After an error the program is let go as soon as Windows allows.
+        let _ = self.note_resumed(resumed);
     }
 
     /// Told when the agent asks, because meanwhile things may have changed.
@@ -516,15 +526,17 @@ impl Server {
             true => "powinien ruszyć, ale Windows na razie odmawia",
             false => "został wznowiony",
         };
-        let is_silenced = self.session().is_some_and(Session::is_silenced);
-        let breakpoints = match is_silenced {
-            true => "Breakpointy są jeszcze wyłączone.",
-            false => "Breakpointy znów działają.",
+        let session = self.session();
+        let is_over = session.is_none_or(|session| matches!(session.state(), State::Ended(_)));
+        let breakpoints = match session.is_some_and(Session::is_silenced) {
+            _ if is_over => "",
+            true => "Breakpointy są jeszcze wyłączone.\n",
+            false => "Breakpointy znów działają.\n",
         };
         format!(
             "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania \
-             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{}\n{breakpoints}\n",
-            text::describe_time(missed.stood),
+             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{}\n{breakpoints}",
+            text::describe_time(missed.stood.unwrap_or_else(|| missed.since.elapsed())),
             missed.record
         )
     }
@@ -576,7 +588,11 @@ impl Server {
         }
     }
 
-    fn describe_status(&self) -> String {
+    fn describe_status(&mut self) -> String {
+        let refused = match self.leaving {
+            true => None,
+            false => self.arm_breakpoints().err(),
+        };
         let mut parts = vec![self.describe_state()];
         parts.extend(
             self.missed
@@ -590,6 +606,10 @@ impl Server {
             });
             let breakpoints = session.breakpoints().iter();
             parts.extend(breakpoints.map(text::describe_breakpoint));
+            if session.is_silenced() && self.is_program_running() {
+                let reason = refused.unwrap_or_default();
+                parts.push(format!("Breakpointy są teraz wyłączone. {reason}"));
+            }
             parts.push(format!(
                 "Pominięte rekordy TD32: {}",
                 session.symbols().skipped_records()

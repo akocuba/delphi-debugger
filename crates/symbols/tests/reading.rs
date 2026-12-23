@@ -143,6 +143,23 @@ fn knows_where_the_frame_exists() {
 }
 
 #[test]
+fn a_frame_behind_the_last_instruction_is_no_frame() {
+    let mut info = describe_basket();
+    info.procedure(&Procedure {
+        name: "@Basket@Empty$qqrv",
+        section: CODE,
+        distance: 0x60,
+        length: 8,
+        frame_start: 8,
+        frame_end: 8,
+        locals: &[],
+        registers: &[],
+    });
+    let symbols = Symbols::read(build(&info)).unwrap();
+    assert!(!symbols.scope_at(Rva(0x1060)).unwrap().frame_ready);
+}
+
+#[test]
 fn skips_records_of_an_unknown_kind() {
     let mut info = describe_basket();
     info.symbol(0x7777, &[1, 2, 3]);

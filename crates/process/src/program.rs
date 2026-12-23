@@ -410,7 +410,11 @@ impl WindowsProgram {
     /// Answers one event of a running program. Returns what the session needs.
     fn handle(&mut self, event: &DebugEvent) -> Result<Option<Event>, DebuggeeError> {
         match event.kind {
-            EventKind::ProcessExited { code } => return Ok(Some(Event::Exited { code })),
+            EventKind::ProcessExited { code } => {
+                // Tried again, because Windows keeps the program until then.
+                let _ = self.answer();
+                return Ok(Some(Event::Exited { code }));
+            }
             EventKind::Exception {
                 code: TRAP_REACHED,
                 at,
@@ -469,8 +473,9 @@ impl WindowsProgram {
     fn is_event_on_its_way(&self) -> bool {
         !self.stepping.is_empty()
             || self.threads.values().any(|thread| {
+                // A thread that is just ending cannot be suspended.
                 if !win32::suspend(thread) {
-                    return false;
+                    return true;
                 }
                 let context = win32::read_context(thread);
                 win32::unsuspend(thread);
@@ -516,7 +521,7 @@ impl Debuggee for WindowsProgram {
         // The program may have ended while a trap was being passed.
         if let Some(code) = self.exit_code {
             // Windows keeps the program until the answer.
-            self.answer()?;
+            let _ = self.answer();
             return Ok(Some(Event::Exited { code }));
         }
         // Still owed after an earlier error.
@@ -623,6 +628,7 @@ impl Debuggee for WindowsProgram {
             // next round.
             let _ = self.drain();
             if self.exit_code.is_some() {
+                let _ = self.answer();
                 return Ok(self.exit_code);
             }
             let is_late = Instant::now() >= deadline;

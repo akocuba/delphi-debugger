@@ -158,10 +158,12 @@ fn never_lets_a_program_go_with_a_step_flag() {
     let thread = program.owed.as_ref().unwrap().thread;
     program.set_step_flag(thread, true).unwrap();
     plan(Call::WriteContext, 0, FOREVER);
-    assert!(program.cancel_step(thread).is_err());
-    plan(Call::WriteContext, 0, 1);
+    // Held, or it would finish the step and lose the flag by itself.
+    assert!(win32::suspend(program.thread(thread).unwrap()));
+    assert!(program.detach().is_err());
+    plan(Call::WriteContext, 0, 0);
+    win32::unsuspend(program.thread(thread).unwrap());
     assert_eq!(program.detach(), Ok(None));
-    assert!(is_over());
     sample.finish();
 }
 
