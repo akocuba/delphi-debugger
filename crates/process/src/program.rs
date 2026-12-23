@@ -78,7 +78,7 @@ impl WindowsProgram {
 
     /// Takes over a running program. It keeps running.
     pub fn attach(id: u32, expected: ExeIdentity) -> Result<Self, AttachError> {
-        let process = win32::open_process(id, true).map_err(|error| match error.code {
+        let process = open_for_debugging(id).map_err(|error| match error.code {
             ACCESS_DENIED => AttachError::AccessDenied,
             NO_SUCH_PROCESS => AttachError::NotRunning,
             _ => AttachError::Debuggee(error),
@@ -449,6 +449,17 @@ impl Debuggee for WindowsProgram {
             None => win32::detach(self.id),
         }
     }
+}
+
+/// The special right is used only for a program that is out of reach otherwise.
+fn open_for_debugging(id: u32) -> Result<Handle, DebuggeeError> {
+    win32::open_process(id, true).or_else(|error| {
+        if error.code != ACCESS_DENIED {
+            return Err(error);
+        }
+        win32::enable_debug_right()?;
+        win32::open_process(id, true)
+    })
 }
 
 /// Reads from memory what [`session::Symbols::identity`] reads from the file.

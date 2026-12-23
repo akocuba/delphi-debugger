@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 pub use debuggee::{Debuggee, DebuggeeError, Event, ThreadId};
-pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols};
+pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{Address, Memory, Reason, Unreadable, Value};
 
 use symbols::{Rva, Storage, VariableInfo};

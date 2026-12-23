@@ -1,0 +1,274 @@
+//! Tools offered to the agent and their arguments.
+
+use serde_json::{Map, Value, json};
+use session::End;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Start {
+        program: Option<String>,
+    },
+    Attach {
+        program: Option<String>,
+        id: Option<u32>,
+    },
+    Status,
+    SetBreakpoint {
+        file: String,
+        line: u32,
+    },
+    RemoveBreakpoint {
+        id: u32,
+    },
+    Continue,
+    Wait {
+        seconds: u32,
+    },
+    Variables {
+        name: Option<String>,
+    },
+    End(End),
+}
+
+const DEFAULT_WAIT: u32 = 10;
+/// Clients give up on calls that take much longer.
+const LONGEST_WAIT: u32 = 30;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// Name, JSON type, description, whether it is required.
+    arguments: &'static [(&'static str, &'static str, &'static str, bool)],
+    only_reads: bool,
+}
+
+const PROGRAM: (&str, &str, &str, bool) = (
+    "program",
+    "string",
+    "Nazwa pliku exe z konfiguracji. Zbędna, gdy jest tylko jeden program.",
+    false,
+);
+
+const TOOLS: [Tool; 9] = [
+    Tool {
+        name: "start",
+        description: "Uruchamia program i zatrzymuje go przed pierwszą instrukcją. Ustaw breakpointy i wywołaj continue.",
+        arguments: &[PROGRAM],
+        only_reads: false,
+    },
+    Tool {
+        name: "attach",
+        description: "Podłącza się do działającego programu, także bez okna. Program działa dalej. Gdy z tego samego pliku działa kilka procesów, odmowa wymienia je i oznacza pomocnicze.",
+        arguments: &[
+            PROGRAM,
+            (
+                "process_id",
+                "integer",
+                "Numer procesu, gdy program działa kilka razy.",
+                false,
+            ),
+        ],
+        only_reads: false,
+    },
+    Tool {
+        name: "status",
+        description: "Pokazuje stan programu, breakpointy i liczby do raportu.",
+        arguments: &[],
+        only_reads: true,
+    },
+    Tool {
+        name: "set_breakpoint",
+        description: "Ustawia breakpoint w linii pliku źródłowego Delphi, także w działającym programie.",
+        arguments: &[
+            ("file", "string", "Nazwa pliku, np. Unit1.pas.", true),
+            ("line", "integer", "Numer linii od 1.", true),
+        ],
+        only_reads: false,
+    },
+    Tool {
+        name: "remove_breakpoint",
+        description: "Usuwa breakpoint.",
+        arguments: &[("id", "integer", "Numer z set_breakpoint lub status.", true)],
+        only_reads: false,
+    },
+    Tool {
+        name: "continue",
+        description: "Wznawia program i od razu wraca. Potem wykonaj czynność w programie i wywołaj wait.",
+        arguments: &[],
+        only_reads: false,
+    },
+    Tool {
+        name: "wait",
+        description: "Czeka na zatrzymanie lub koniec programu. Oddaje też zatrzymanie, które nastąpiło wcześniej.",
+        arguments: &[(
+            "seconds",
+            "integer",
+            "Najdłuższe czekanie, od 0 do 30, domyślnie 10.",
+            false,
+        )],
+        only_reads: true,
+    },
+    Tool {
+        name: "variables",
+        description: "Pokazuje zmienne lokalne bieżącej procedury i zmienne jej modułu.",
+        arguments: &[(
+            "name",
+            "string",
+            "Tylko zmienna o tej nazwie. Bez nazwy: wszystkie.",
+            false,
+        )],
+        only_reads: true,
+    },
+    Tool {
+        name: "end",
+        description: "Kończy sesję. Domyślnie zamyka program uruchomiony przez start, a od podłączonego się odłącza.",
+        arguments: &[(
+            "how",
+            "string",
+            "as_found (domyślnie), close (zamknij program) albo detach (zostaw działający).",
+            false,
+        )],
+        only_reads: false,
+    },
+];
+
+pub fn exists(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
+
+pub fn describe() -> Vec<Value> {
+    TOOLS.iter().map(describe_tool).collect()
+}
+
+fn describe_tool(tool: &Tool) -> Value {
+    let properties: Map<_, _> = tool
+        .arguments
+        .iter()
+        .map(|(name, kind, description, _)| {
+            let property = json!({ "type": kind, "description": description });
+            ((*name).to_owned(), property)
+        })
+        .collect();
+    let required = tool.arguments.iter().filter(|argument| argument.3);
+    let required: Vec<_> = required.map(|argument| argument.0).collect();
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": tool.only_reads, "openWorldHint": false },
+    })
+}
+
+pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
+    let known = TOOLS.iter().find(|known| known.name == tool);
+    let known = known.ok_or("Nieznane narzędzie.")?;
+    if let Some(arguments) = arguments.as_object() {
+        for name in arguments.keys() {
+            if known.arguments.iter().all(|argument| argument.0 != name) {
+                return Err(format!("Narzędzie {tool} nie ma argumentu {name}."));
+            }
+        }
+    }
+    let text = |name| read_text(arguments, name);
+    let number = |name| read_number(arguments, name);
+    Ok(match tool {
+        "start" => Request::Start {
+            program: text("program")?,
+        },
+        "attach" => Request::Attach {
+            program: text("program")?,
+            id: number("process_id")?,
+        },
+        "set_breakpoint" => Request::SetBreakpoint {
+            file: text("file")?.ok_or("Podaj file.")?,
+            line: number("line")?.ok_or("Podaj line.")?,
+        },
+        "remove_breakpoint" => Request::RemoveBreakpoint {
+            id: number("id")?.ok_or("Podaj id.")?,
+        },
+        "continue" => Request::Continue,
+        "wait" => Request::Wait {
+            seconds: number("seconds")?.unwrap_or(DEFAULT_WAIT).min(LONGEST_WAIT),
+        },
+        "variables" => Request::Variables {
+            name: text("name")?,
+        },
+        "end" => Request::End(match text("how")?.as_deref() {
+            None | Some("as_found") => End::AsFound,
+            Some("close") => End::Close,
+            Some("detach") => End::Detach,
+            Some(_) => return Err("how to as_found, close albo detach.".to_owned()),
+        }),
+        _ => Request::Status,
+    })
+}
+
+fn read_text(arguments: &Value, name: &str) -> Result<Option<String>, String> {
+    match &arguments[name] {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text.clone())),
+        _ => Err(format!("{name} musi być tekstem.")),
+    }
+}
+
+fn read_number(arguments: &Value, name: &str) -> Result<Option<u32>, String> {
+    match &arguments[name] {
+        Value::Null => Ok(None),
+        value => {
+            let number = value.as_u64().and_then(|number| u32::try_from(number).ok());
+            let number = number.ok_or(format!("{name} musi być liczbą całkowitą od 0."));
+            number.map(Some)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_arguments() {
+        let request = read_request("set_breakpoint", &json!({ "file": "A.pas", "line": 5 }));
+        let file = "A.pas".to_owned();
+        assert_eq!(request, Ok(Request::SetBreakpoint { file, line: 5 }));
+        let longest = Request::Wait { seconds: 30 };
+        assert_eq!(
+            read_request("wait", &json!({ "seconds": 500 })),
+            Ok(longest)
+        );
+        let default = Request::Wait { seconds: 10 };
+        assert_eq!(read_request("wait", &Value::Null), Ok(default));
+    }
+
+    #[test]
+    fn refuses_wrong_arguments() {
+        for (tool, arguments) in [
+            ("set_breakpoint", json!({ "file": "A.pas" })),
+            ("set_breakpoint", json!({ "file": "A.pas", "line": "5" })),
+            ("set_breakpoint", json!({ "file": "A.pas", "line": -5 })),
+            ("continue", json!({ "steps": 1 })),
+            ("end", json!({ "how": "kill" })),
+        ] {
+            assert!(
+                read_request(tool, &arguments).is_err(),
+                "{tool} {arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_offered_tool_can_be_called() {
+        let arguments = json!({ "file": "A.pas", "line": 1, "id": 1 });
+        for tool in &TOOLS {
+            let own = tool.arguments.iter().map(|argument| argument.0);
+            let own = own.map(|name| (name.to_owned(), arguments[name].clone()));
+            let request = read_request(tool.name, &Value::Object(own.collect())).unwrap();
+            assert_eq!(request == Request::Status, tool.name == "status");
+        }
+    }
+}

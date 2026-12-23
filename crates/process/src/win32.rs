@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
 use windows_sys::Win32::System::ProcessStatus as modules;
@@ -48,6 +49,7 @@ pub enum EventKind {
 
 pub struct ListedProcess {
     pub id: u32,
+    pub parent: u32,
     pub file_name: String,
 }
 
@@ -115,6 +117,39 @@ pub fn open_process(id: u32, for_debugging: bool) -> Result<Handle, DebuggeeErro
     // SAFETY: no pointers are passed.
     let handle = unsafe { threading::OpenProcess(rights, 0, id) };
     own(handle, "open the program")
+}
+
+/// Uses the right of an administrator to debug programs of other accounts, such
+/// as services. Windows leaves it off even in an elevated program. Has no
+/// effect for anybody who was not given this right.
+pub fn enable_debug_right() -> Result<(), DebuggeeError> {
+    let operation = "use the right to debug other accounts";
+    let mut token = null_mut();
+    // SAFETY: no pointers are passed.
+    let this_process = unsafe { threading::GetCurrentProcess() };
+    // SAFETY: the handle always means this process, `token` is a valid place
+    // for the result.
+    let opened = unsafe {
+        threading::OpenProcessToken(this_process, security::TOKEN_ADJUST_PRIVILEGES, &mut token)
+    };
+    check(opened, operation)?;
+    let token = own(token, operation)?;
+    let mut wanted = security::TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        ..Default::default()
+    };
+    wanted.Privileges[0].Attributes = security::SE_PRIVILEGE_ENABLED;
+    let name = to_wide("SeDebugPrivilege".as_ref());
+    // SAFETY: the name ends with zero and the identifier is a valid place.
+    let found = unsafe {
+        security::LookupPrivilegeValueW(null(), name.as_ptr(), &mut wanted.Privileges[0].Luid)
+    };
+    check(found, operation)?;
+    // SAFETY: `wanted` holds as many entries as it says, no old state is asked
+    // for.
+    let adjusted =
+        unsafe { security::AdjustTokenPrivileges(token.0, 0, &wanted, 0, null_mut(), null_mut()) };
+    check(adjusted, operation)
 }
 
 pub fn open_thread(id: u32) -> Result<Handle, DebuggeeError> {
@@ -345,6 +380,7 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
         let name = entry.szExeFile.iter().take_while(|unit| **unit != 0);
         found.push(ListedProcess {
             id: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
             file_name: String::from_utf16_lossy(&name.copied().collect::<Vec<_>>()),
         });
         // SAFETY: `entry` is valid and carries its own size.

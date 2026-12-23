@@ -4,12 +4,14 @@
 //!
 //! Without arguments it calls the procedure three times and exits with 7.
 //! `go` does the same once for every line on its input. `threads` calls the
-//! procedure 2000 times in each of four threads after the first line.
+//! procedure 2000 times in each of four threads after the first line. `helper`
+//! starts a second copy of itself, the way browser engines do, and then works
+//! like `go`.
 #![windows_subsystem = "windows"]
 
 use std::arch::{asm, global_asm};
 use std::io::{BufRead, Write};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 const SUCCESS: u8 = 7;
 const WRONG_RESULT: u8 = 1;
@@ -94,6 +96,7 @@ fn main() -> ExitCode {
             announce();
             std::io::stdin().lock().lines().all(|_| compute(21) == 42)
         }
+        "helper" => run_with_helper(),
         "threads" => {
             announce();
             let _ = std::io::stdin().lock().lines().next();
@@ -117,4 +120,22 @@ fn compute_in_threads() -> bool {
     threads
         .into_iter()
         .all(|thread| thread.join().unwrap_or(false))
+}
+
+fn run_with_helper() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let helper = Command::new(exe)
+        .arg("go")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn();
+    let Ok(mut helper) = helper else {
+        return false;
+    };
+    announce();
+    let correct = std::io::stdin().lock().lines().all(|_| compute(21) == 42);
+    // Waiting closes the input of the helper, which ends it.
+    correct && helper.wait().is_ok()
 }

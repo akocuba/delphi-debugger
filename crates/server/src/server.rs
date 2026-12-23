@@ -1,0 +1,436 @@
+//! The conversation with the agent and the program at the same time.
+//!
+//! One thread reads requests. The other owns the session, because Windows ties
+//! debugging to a thread, and alternates between requests and events.
+
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
+
+use process::WindowsProgram;
+use serde_json::Value;
+use session::{End, Origin, Session, State, StopReason};
+
+use crate::options::{self, Options};
+use crate::protocol::{self, Incoming};
+use crate::sources::Sources;
+use crate::target::{self, Opened};
+use crate::text;
+use crate::tools::{self, Request};
+
+/// The longest delay of an answer while the program runs.
+const TURN: Duration = Duration::from_millis(20);
+const IDLE: Duration = Duration::from_millis(200);
+
+/// Serves requests until the client closes the input.
+pub fn serve(options: Options) -> std::io::Result<()> {
+    let mut server = Server::new(options);
+    let result = converse(&mut server);
+    // Also after an error, or Windows would close a program somebody works in.
+    server.close();
+    result
+}
+
+fn converse(server: &mut Server) -> std::io::Result<()> {
+    let lines = read_lines();
+    loop {
+        match receive(&lines, server.is_program_running()) {
+            Ok(Some(line)) => {
+                for answer in server.handle_line(&line) {
+                    send(&answer)?;
+                }
+            }
+            Ok(None) => {}
+            Err(Disconnected) => return Ok(()),
+        }
+        for answer in server.advance() {
+            send(&answer)?;
+        }
+    }
+}
+
+struct Disconnected;
+
+fn read_lines() -> Receiver<String> {
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if !line.trim().is_empty() && sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// While the program runs, waiting happens in its events instead.
+fn receive(lines: &Receiver<String>, running: bool) -> Result<Option<String>, Disconnected> {
+    if running {
+        return match lines.try_recv() {
+            Ok(line) => Ok(Some(line)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Disconnected),
+        };
+    }
+    match lines.recv_timeout(IDLE) {
+        Ok(line) => Ok(Some(line)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(Disconnected),
+    }
+}
+
+fn send(answer: &Value) -> std::io::Result<()> {
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{answer}")?;
+    output.flush()
+}
+
+struct Server {
+    options: Options,
+    sources: Sources,
+    opened: Option<Opened>,
+    waiting: Option<Waiting>,
+    last_request: Instant,
+    /// When the program stopped at a breakpoint, if it stands there.
+    stopped_at: Option<Instant>,
+    /// Whether the current stop has already been reported.
+    reported: bool,
+    /// What the program showed before it went on by itself.
+    missed: Option<String>,
+    numbers: Numbers,
+}
+
+struct Waiting {
+    id: Value,
+    deadline: Instant,
+}
+
+/// Numbers for a report that says nothing about the debugged program.
+#[derive(Default)]
+struct Numbers {
+    stops: u32,
+    resumed_unattended: u32,
+    longest_until_wait: Duration,
+}
+
+impl Server {
+    fn new(options: Options) -> Self {
+        let sources = options.sources.as_deref().map(Sources::list);
+        Self {
+            sources: sources.unwrap_or_default(),
+            options,
+            opened: None,
+            waiting: None,
+            last_request: Instant::now(),
+            stopped_at: None,
+            reported: false,
+            missed: None,
+            numbers: Numbers::default(),
+        }
+    }
+
+    fn is_program_running(&self) -> bool {
+        self.session()
+            .is_some_and(|session| matches!(session.state(), State::Running | State::Closing))
+    }
+
+    fn session(&self) -> Option<&Session<WindowsProgram>> {
+        self.opened.as_ref().map(|opened| &opened.session)
+    }
+
+    fn require_session(&mut self) -> Result<&mut Session<WindowsProgram>, String> {
+        let session = self.opened.as_mut().map(|opened| &mut opened.session);
+        session.ok_or_else(|| "Nie ma sesji. Użyj start albo attach.".to_owned())
+    }
+
+    fn handle_line(&mut self, line: &str) -> Vec<Value> {
+        match protocol::read_message(line) {
+            Incoming::Answer(answer) => vec![answer],
+            Incoming::Nothing => Vec::new(),
+            Incoming::Cancelled(id) => {
+                self.waiting.take_if(|waiting| waiting.id == id);
+                Vec::new()
+            }
+            Incoming::Call {
+                id,
+                tool,
+                arguments,
+            } => {
+                let result = self.call(&id, &tool, &arguments).transpose();
+                self.last_request = Instant::now();
+                let answer = result.map(|result| protocol::answer_call(&id, &result));
+                answer.into_iter().collect()
+            }
+        }
+    }
+
+    /// Returns nothing when the answer comes later.
+    fn call(
+        &mut self,
+        id: &Value,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Option<String>, String> {
+        let request = tools::read_request(tool, arguments)?;
+        self.arm_breakpoints()?;
+        match request {
+            Request::Start { program } => self.start(program.as_deref()),
+            Request::Attach { program, id } => self.attach(program.as_deref(), id),
+            Request::Status => Ok(self.describe_status()),
+            Request::SetBreakpoint { file, line } => self.set_breakpoint(&file, line),
+            Request::RemoveBreakpoint { id } => self.remove_breakpoint(id),
+            Request::Continue => self.resume(),
+            Request::Wait { seconds } => return self.wait(id, seconds).map(|()| None),
+            Request::Variables { name } => self.show_variables(name.as_deref()),
+            Request::End(how) => self.end(how),
+        }
+        .map(Some)
+    }
+
+    fn start(&mut self, program: Option<&str>) -> Result<String, String> {
+        self.require_no_session()?;
+        let exe = target::choose_program(&self.options.programs, program)?;
+        let opened = target::start(exe)?;
+        self.open(opened);
+        Ok(
+            "Program jest uruchomiony i stoi przed pierwszą instrukcją. \
+            Ustaw breakpointy i wywołaj continue."
+                .to_owned(),
+        )
+    }
+
+    fn attach(&mut self, program: Option<&str>, id: Option<u32>) -> Result<String, String> {
+        self.require_no_session()?;
+        let exe = target::choose_program(&self.options.programs, program)?;
+        let opened = target::attach(exe, id)?;
+        self.open(opened);
+        Ok(
+            "Debugger jest podłączony, program działa dalej. Ustaw breakpointy. \
+            Gdyby debugger padł, Windows zamknie też program."
+                .to_owned(),
+        )
+    }
+
+    fn require_no_session(&self) -> Result<(), String> {
+        match self.session().map(Session::state) {
+            None | Some(State::Ended(_)) => Ok(()),
+            Some(_) => Err("Sesja już trwa. Najpierw ją zakończ przez end.".to_owned()),
+        }
+    }
+
+    fn open(&mut self, opened: Opened) {
+        self.opened = Some(opened);
+        self.stopped_at = None;
+        self.missed = None;
+    }
+
+    fn set_breakpoint(&mut self, file: &str, line: u32) -> Result<String, String> {
+        let session = self.require_session()?;
+        let breakpoint = session.set_breakpoint(file, line);
+        let breakpoint = breakpoint.map_err(|refused| text::describe_refusal(&refused))?;
+        let mut answer = text::describe_breakpoint(breakpoint);
+        let built_at = session.symbols().identity().linked_at;
+        if self.sources.is_newer(file, built_at) {
+            answer.push_str(
+                "\nUwaga: plik źródłowy jest nowszy niż program. Numery linii mogą nie pasować.",
+            );
+        }
+        Ok(answer)
+    }
+
+    fn remove_breakpoint(&mut self, id: u32) -> Result<String, String> {
+        let removed = self.require_session()?.remove_breakpoint(id);
+        removed.map_err(|refused| text::describe_refusal(&refused))?;
+        Ok(format!("Breakpoint {id} jest usunięty."))
+    }
+
+    fn resume(&mut self) -> Result<String, String> {
+        let resumed = self.require_session()?.resume();
+        resumed.map_err(|refused| text::describe_refusal(&refused))?;
+        self.stopped_at = None;
+        Ok("Program działa.".to_owned())
+    }
+
+    fn wait(&mut self, id: &Value, seconds: u32) -> Result<(), String> {
+        self.require_session()?;
+        if self.waiting.is_some() {
+            return Err("Poprzednie wait jeszcze trwa.".to_owned());
+        }
+        self.waiting = Some(Waiting {
+            id: id.clone(),
+            deadline: Instant::now() + Duration::from_secs(u64::from(seconds)),
+        });
+        Ok(())
+    }
+
+    fn show_variables(&mut self, name: Option<&str>) -> Result<String, String> {
+        let session = self.require_session()?;
+        let variables = session.variables();
+        let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
+        let Some(name) = name else {
+            let place = text::describe_place(session.place().as_ref());
+            return Ok(format!("{place}\n{}", text::describe_variables(&variables)));
+        };
+        // A local variable hides one of the unit, as in Pascal.
+        let mut all = variables.locals.iter().chain(&variables.globals);
+        let found = all.find(|variable| variable.name.eq_ignore_ascii_case(name));
+        found
+            .map(text::describe_variable)
+            .ok_or_else(|| format!("Nie ma tu zmiennej {name}."))
+    }
+
+    fn end(&mut self, how: End) -> Result<String, String> {
+        let ended = self.require_session()?.end(how);
+        ended.map_err(|refused| text::describe_refusal(&refused))?;
+        self.stopped_at = None;
+        Ok(self.describe_state())
+    }
+
+    /// Moves the program and pending answers forward by one step.
+    fn advance(&mut self) -> Vec<Value> {
+        let mut answers = Vec::new();
+        if let Err(problem) = self.take_turn() {
+            // The same error may return at once.
+            std::thread::sleep(TURN);
+            if let Some(waiting) = self.waiting.take() {
+                answers.push(protocol::answer_call(&waiting.id, &Err(problem)));
+            }
+        }
+        answers.extend(self.answer_wait());
+        self.resume_unattended();
+        answers
+    }
+
+    fn take_turn(&mut self) -> Result<(), String> {
+        if !self.is_program_running() {
+            return Ok(());
+        }
+        let session = self.require_session()?;
+        let state = session.turn(TURN);
+        let state = state.map_err(|refused| text::describe_refusal(&refused))?;
+        if matches!(state, State::Stopped(_)) {
+            self.stopped_at = Some(Instant::now());
+            self.reported = false;
+            self.numbers.stops += 1;
+        }
+        Ok(())
+    }
+
+    fn answer_wait(&mut self) -> Option<Value> {
+        let due = self.waiting.as_ref()?.deadline <= Instant::now();
+        if !due && self.missed.is_none() && self.is_program_running() {
+            return None;
+        }
+        let waiting = self.waiting.take()?;
+        let mut answer = self.missed.take().unwrap_or_default();
+        answer.push_str(&self.describe_state());
+        if let Some(since) = self.stopped_at {
+            answer.push_str(&format!(
+                " Od zatrzymania minęło {}.",
+                text::describe_time(since.elapsed())
+            ));
+            if !self.reported {
+                self.reported = true;
+                let longest = self.numbers.longest_until_wait.max(since.elapsed());
+                self.numbers.longest_until_wait = longest;
+            }
+        }
+        // The time the client spent waiting does not count as absence.
+        self.last_request = Instant::now();
+        Some(protocol::answer_call(&waiting.id, &Ok(answer)))
+    }
+
+    /// Lets the program go when nobody asks about it, for example because the
+    /// agent is clicking in a program that cannot answer.
+    fn resume_unattended(&mut self) {
+        let Some(since) = self.stopped_at else { return };
+        let quiet_since = since.max(self.last_request);
+        if quiet_since.elapsed() < self.options.unattended {
+            return;
+        }
+        let Some(session) = self.opened.as_mut().map(|opened| &mut opened.session) else {
+            return;
+        };
+        let place = text::describe_place(session.place().as_ref());
+        let variables = match session.variables() {
+            Ok(variables) => text::describe_variables(&variables),
+            Err(refused) => text::describe_refusal(&refused),
+        };
+        let silenced = session.silence_breakpoints();
+        if silenced.and_then(|()| session.resume()).is_err() {
+            // Try again after the same time.
+            self.last_request = Instant::now();
+            return;
+        }
+        self.stopped_at = None;
+        self.numbers.resumed_unattended += 1;
+        self.missed = Some(format!(
+            "Program stał {} bez żadnego pytania i został wznowiony. Zapis z tego zatrzymania \
+             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{place}\n{variables}\n\
+             Breakpointy znów działają.\n\n",
+            text::describe_time(since.elapsed())
+        ));
+    }
+
+    /// Any call shows that somebody is there again.
+    fn arm_breakpoints(&mut self) -> Result<(), String> {
+        let Some(opened) = &mut self.opened else {
+            return Ok(());
+        };
+        let armed = opened.session.arm_breakpoints();
+        armed.map_err(|refused| text::describe_refusal(&refused))
+    }
+
+    fn describe_state(&self) -> String {
+        let Some(session) = self.session() else {
+            return "Nie ma sesji.".to_owned();
+        };
+        match session.state() {
+            State::Running => "Program działa.".to_owned(),
+            State::Closing => "Program jest zamykany, ale jeszcze nie zniknął.".to_owned(),
+            State::Ended(ending) => text::describe_ending(*ending),
+            State::Stopped(stop) => match stop.reason {
+                StopReason::Start => "Program stoi przed pierwszą instrukcją.".to_owned(),
+                StopReason::Breakpoint { id, .. } => format!(
+                    "Zatrzymanie {} na breakpoincie {id}: {}.",
+                    stop.number,
+                    text::describe_place(session.place().as_ref())
+                ),
+            },
+        }
+    }
+
+    fn describe_status(&self) -> String {
+        let mut parts = vec![self.describe_state()];
+        parts.extend(self.missed.clone());
+        if let Some(session) = self.session() {
+            parts.push(match session.origin() {
+                Origin::Launched => "Program uruchomił debugger, end go zamknie.".to_owned(),
+                Origin::Attached => "Debugger się podłączył, end tylko go odłączy.".to_owned(),
+            });
+            let breakpoints = session.breakpoints().iter();
+            parts.extend(breakpoints.map(text::describe_breakpoint));
+        }
+        let numbers = &self.numbers;
+        parts.push(format!(
+            "\nDo raportu (bez nazw z programu):\n{}\nZatrzymania: {}\nSamoczynne wznowienia: {}\n\
+             Najdłuższy czas od zatrzymania do odpowiedzi wait: {}\nLimit bez pytania: {}",
+            options::describe_version(),
+            numbers.stops,
+            numbers.resumed_unattended,
+            text::describe_time(numbers.longest_until_wait),
+            text::describe_time(self.options.unattended),
+        ));
+        parts.join("\n")
+    }
+
+    /// The client is gone. Leaves the program the way it was found.
+    fn close(&mut self) {
+        if let Some(opened) = &mut self.opened
+            && let Err(refused) = opened.session.end(End::AsFound)
+        {
+            eprintln!("{}", text::describe_refusal(&refused));
+        }
+    }
+}
