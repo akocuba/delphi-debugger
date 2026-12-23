@@ -380,6 +380,25 @@ fn a_refused_pause_leaves_the_program_running() {
     sample.finish();
 }
 
+/// The others were already suspended when the last one refused.
+#[test]
+fn a_pause_refused_halfway_lets_every_thread_go() {
+    let sample = Sample::new("noise");
+    let (mut program, _) = attach(&sample);
+    let started = Instant::now();
+    // The thread that makes noise is known only after its first event.
+    while program.threads.len() < 2 {
+        let _ = program.next_event(QUIET).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "one thread");
+    }
+    plan(Call::Suspend, 1, FOREVER);
+    assert_eq!(program.pause().unwrap_err().code, 1);
+    plan(Call::Suspend, 0, 0);
+    assert!(program.held.is_empty());
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
 #[test]
 fn detaches_from_a_pause_after_any_single_failure() {
     for call in [Call::Unsuspend, Call::ReadContext, Call::Detach] {
@@ -523,16 +542,31 @@ fn others_stand_while_one_thread_steps() {
     let (mut program, at) = attach(&sample);
     program.insert_trap(at).unwrap();
     sample.go();
+    let mut moved = Vec::new();
     for _ in 0..200 {
         wait_for_hit(&mut program);
         let thread = program.owed.as_ref().unwrap().thread;
         for _ in 0..3 {
+            let place = |program: &WindowsProgram, id| {
+                let found = program.registers(id).ok()?.instruction.0;
+                // One that has just passed the trap is moved back to it.
+                Some(if found == at.0 + 1 { at.0 } else { found })
+            };
+            let others = program.threads().into_iter().filter(|id| id.0 != thread);
+            let before: Vec<_> = others.map(|id| (id, place(&program, id))).collect();
             step(&mut program);
+            for (id, before) in before {
+                // A thread that has ended has no place.
+                if let (Some(before), Some(after)) = (before, place(&program, id)) {
+                    moved.extend((before != after).then_some((before, after)));
+                }
+            }
             assert_eq!(program.owed.as_ref().unwrap().thread, thread);
             assert!(program.held.is_empty());
         }
         program.resume().unwrap();
     }
+    assert_eq!(moved, [], "at {at:?}");
     let detached = program.detach();
     assert!(matches!(detached, Ok(None | Some(7))), "{detached:?}");
 }

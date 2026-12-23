@@ -25,7 +25,9 @@ pub struct Log {
     pub threads: Vec<ThreadId>,
     pub broken_trap: Option<Address>,
     pub ignores_terminate: bool,
+    pub is_killed: bool,
     pub refused_resumes: u32,
+    pub refused_pauses: u32,
     pub detached: Result<Option<u32>, DebuggeeError>,
 }
 
@@ -50,7 +52,9 @@ impl Default for Log {
             threads: vec![ThreadId(7), ThreadId(8)],
             broken_trap: None,
             ignores_terminate: false,
+            is_killed: false,
             refused_resumes: 0,
+            refused_pauses: 0,
             detached: Ok(None),
         }
     }
@@ -82,6 +86,13 @@ impl Debuggee for Script {
     fn pause(&mut self) -> Result<Option<Event>, DebuggeeError> {
         let mut log = self.log.borrow_mut();
         log.calls.push("pause");
+        if log.refused_pauses > 0 {
+            log.refused_pauses -= 1;
+            return Err(DebuggeeError {
+                operation: "pause",
+                code: 5,
+            });
+        }
         Ok(log.events.pop_front())
     }
 
@@ -138,6 +149,10 @@ impl Debuggee for Script {
     fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
         assert!(self.log.borrow_mut().traps.remove(&at), "no such trap");
         Ok(())
+    }
+
+    fn is_killed(&self) -> bool {
+        self.log.borrow().is_killed
     }
 
     fn terminate(&mut self) -> Result<(), DebuggeeError> {

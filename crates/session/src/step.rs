@@ -45,6 +45,7 @@ pub enum StepProgress {
     Lost,
 }
 
+#[derive(Clone)]
 pub(crate) struct Step {
     how: How,
     pub thread: ThreadId,
@@ -53,10 +54,13 @@ pub(crate) struct Step {
     line: CodePlace,
     procedure: Rva,
     goal: Goal,
+    /// It has run an instruction, so it may come by a breakpoint again.
+    has_moved: bool,
     missed_library: bool,
 }
 
 /// What the step does next.
+#[derive(Clone)]
 enum Goal {
     /// The program stands and runs one instruction at a time.
     Walk,
@@ -117,26 +121,46 @@ impl<D: Debuggee> Session<D> {
         self.arm_breakpoints()?;
         let (registers, is_return) = self.find_thread(thread)?;
         let at = self.to_rva(registers.instruction, is_return);
-        let line = self.symbols.locate(at).ok_or(Refused::NoSource)?;
-        let procedure = self.symbols.describe_procedure(at);
-        let procedure = procedure.ok_or(Refused::NoSource)?.start;
-        self.step = Some(Step {
+        let (Some(line), Some(procedure)) =
+            (self.symbols.locate(at), self.symbols.describe_procedure(at))
+        else {
+            return self.repeat_step(how);
+        };
+        self.begin_step(Step {
             how,
             thread,
             start: (registers.instruction, is_return),
             line,
-            procedure,
+            procedure: procedure.start,
             goal: Goal::Walk,
+            has_moved: false,
             missed_library: false,
         });
-        self.unstopped_step = None;
-        self.resuming = false;
-        self.problem = None;
-        self.state = State::Running;
         if how == How::Out {
             // The rest of the procedure still belongs to the step.
             let callers = self.walker().find_callers(registers, is_return);
             self.run_to_callers(callers);
+        }
+        Ok(())
+    }
+
+    fn begin_step(&mut self, step: Step) {
+        self.step = Some(step);
+        self.refused_step = None;
+        self.unstopped_step = None;
+        self.resuming = false;
+        self.problem = None;
+        self.state = State::Running;
+    }
+
+    /// Goes on with a step that Windows refused after it had left own code.
+    fn repeat_step(&mut self, how: How) -> Result<(), Refused> {
+        let refused = self.refused_step.take_if(|step| step.how == how);
+        let mut step = refused.ok_or(Refused::CannotStep)?;
+        let goal = std::mem::replace(&mut step.goal, Goal::Walk);
+        self.begin_step(step);
+        if !matches!(goal, Goal::Walk) {
+            self.run_to(goal);
         }
         Ok(())
     }
@@ -163,7 +187,9 @@ impl<D: Debuggee> Session<D> {
             };
             let at = self.to_rva(registers.instruction, false);
             let procedure = self.symbols.describe_procedure(at);
-            if procedure.is_none_or(|procedure| procedure.start != step.procedure) {
+            if step.has_moved && self.has_breakpoint(registers.instruction) {
+                self.finish_step(registers.instruction, false, None);
+            } else if procedure.is_none_or(|procedure| procedure.start != step.procedure) {
                 self.leave_procedure(registers);
             } else if self
                 .symbols
@@ -172,10 +198,14 @@ impl<D: Debuggee> Session<D> {
             {
                 let note = step.missed_library.then_some(StepNote::NotEntered);
                 self.finish_step(registers.instruction, false, note);
-            } else if let Some(call) = self.measure_call(registers.instruction) {
-                self.pass_call(registers, &call)?;
             } else {
-                self.run_instruction()?;
+                match self.classify(registers.instruction) {
+                    Kind::Skipped(call) => self.pass_call(registers, &call)?,
+                    Kind::Return => self.pass_return()?,
+                    Kind::Other => {
+                        self.run_instruction()?;
+                    }
+                }
             }
             if Instant::now() >= deadline {
                 break;
@@ -187,7 +217,12 @@ impl<D: Debuggee> Session<D> {
     /// Returns whether the thread stands behind the instruction.
     fn run_instruction(&mut self) -> Result<bool, DebuggeeError> {
         match self.debuggee.step() {
-            Ok(Stepped::Done) => return Ok(true),
+            Ok(Stepped::Done) => {
+                if let Some(step) = &mut self.step {
+                    step.has_moved = true;
+                }
+                return Ok(true);
+            }
             Ok(Stepped::Event(event)) => self.handle_event(event)?,
             Ok(Stepped::Running) => self.lose_step(StepProgress::Lost),
             Err(error) => self.refuse_step(error),
@@ -199,7 +234,7 @@ impl<D: Debuggee> Session<D> {
     fn pass_call(&mut self, from: Registers, call: &Skipped) -> Result<(), DebuggeeError> {
         let back = Goal::Return {
             at: Address(from.instruction.0.wrapping_add(call.length)),
-            stack: from.stack,
+            stack: Address(from.stack.0.wrapping_sub(call.pushes)),
         };
         let enters = self.step.as_ref().is_some_and(|step| step.how == How::Into);
         if !(enters && call.is_call) {
@@ -216,7 +251,7 @@ impl<D: Debuggee> Session<D> {
         let inside = match self.debuggee.registers(step.thread) {
             Ok(registers) => registers.instruction,
             Err(error) => {
-                self.refuse_step(error);
+                self.refuse_goal(error, back);
                 return Ok(());
             }
         };
@@ -231,6 +266,25 @@ impl<D: Debuggee> Session<D> {
                 step.missed_library = true;
                 self.run_to(back);
             }
+        }
+        Ok(())
+    }
+
+    /// A recursive procedure returns into itself. Behind `finally` the same
+    /// instruction only jumps inside the procedure.
+    fn pass_return(&mut self) -> Result<(), DebuggeeError> {
+        if !self.run_instruction()? {
+            return Ok(());
+        }
+        let Some(thread) = self.step.as_ref().map(|step| step.thread) else {
+            return Ok(());
+        };
+        match self.debuggee.registers(thread) {
+            Ok(registers) if self.walker().follows_call(registers.instruction) => {
+                self.leave_procedure(registers);
+            }
+            Ok(_) => {}
+            Err(error) => self.refuse_step(error),
         }
         Ok(())
     }
@@ -263,12 +317,19 @@ impl<D: Debuggee> Session<D> {
     fn run_to(&mut self, goal: Goal) {
         let started = self.insert_traps(&goal.traps()).and_then(|()| {
             if let Some(step) = &mut self.step {
-                step.goal = goal;
+                step.goal = goal.clone();
             }
             self.debuggee.resume()
         });
         if let Err(error) = started {
-            self.refuse_step(error);
+            self.refuse_goal(error, goal);
+        }
+    }
+
+    fn refuse_goal(&mut self, error: DebuggeeError, goal: Goal) {
+        self.refuse_step(error);
+        if let Some(step) = &mut self.refused_step {
+            step.goal = goal;
         }
     }
 
@@ -354,6 +415,7 @@ impl<D: Debuggee> Session<D> {
             return;
         };
         let (thread, start) = (step.thread, step.start);
+        let refused = Some(step.clone());
         let registers = self.debuggee.registers(thread);
         let at = registers.map_or(start.0, |registers| registers.instruction);
         self.stop(StopReason::Step {
@@ -362,6 +424,7 @@ impl<D: Debuggee> Session<D> {
             is_return: start == (at, true),
             note: Some(StepNote::Refused(error)),
         });
+        self.refused_step = refused;
     }
 
     /// Ends the step while the program runs on.
@@ -385,11 +448,20 @@ impl<D: Debuggee> Session<D> {
         }
     }
 
-    fn measure_call(&self, at: Address) -> Option<Skipped> {
+    fn classify(&self, at: Address) -> Kind {
         let mut code = [0; 7];
-        self.debuggee.read(at, &mut code).ok()?;
-        measure(code)
+        match self.debuggee.read(at, &mut code) {
+            Ok(()) => classify(code),
+            Err(_) => Kind::Other,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Skipped(Skipped),
+    Return,
+    Other,
 }
 
 /// An instruction that is not worth following.
@@ -397,20 +469,30 @@ impl<D: Debuggee> Session<D> {
 struct Skipped {
     length: u32,
     is_call: bool,
+    /// How much it leaves on the stack.
+    pushes: u32,
 }
 
-/// Recognizes calls and copying of whole blocks, which the processor would
-/// report once for every element.
-fn measure(code: [u8; 7]) -> Option<Skipped> {
+/// Skips calls, copying of whole blocks, which the processor would report once
+/// for every element, and `pushfd`, which would save the flag of the step.
+fn classify(code: [u8; 7]) -> Kind {
     let [first, second, third, ..] = code;
     match (first, second) {
-        (0xe8, _) => Some(Skipped {
+        (0xc2 | 0xc3, _) => Kind::Return,
+        (0xe8, _) => Kind::Skipped(Skipped {
             length: 5,
             is_call: true,
+            pushes: 0,
         }),
-        (0xf2 | 0xf3, 0xa4..=0xa7 | 0xaa..=0xaf) => Some(Skipped {
+        (0x9c, _) => Kind::Skipped(Skipped {
+            length: 1,
+            is_call: false,
+            pushes: 4,
+        }),
+        (0xf2 | 0xf3, 0xa4..=0xa7 | 0xaa..=0xaf) => Kind::Skipped(Skipped {
             length: 2,
             is_call: false,
+            pushes: 0,
         }),
         (0xff, target) if target & 0x38 == 0x10 => {
             let (mode, register) = (target >> 6, target & 7);
@@ -422,12 +504,13 @@ fn measure(code: [u8; 7]) -> Option<Skipped> {
                 0 if base == 5 => 4,
                 _ => 0,
             };
-            Some(Skipped {
+            Kind::Skipped(Skipped {
                 length: 2 + u32::from(has_index) + distance,
                 is_call: true,
+                pushes: 0,
             })
         }
-        _ => None,
+        _ => Kind::Other,
     }
 }
 
@@ -454,16 +537,18 @@ mod tests {
         ] {
             let mut bytes = [0x90; 7];
             bytes[..code.len()].copy_from_slice(&code);
-            let is_call = true;
-            assert_eq!(
-                measure(bytes),
-                Some(Skipped { length, is_call }),
-                "{code:x?}"
-            );
+            let call = Skipped {
+                length,
+                is_call: true,
+                pushes: 0,
+            };
+            assert_eq!(classify(bytes), Kind::Skipped(call), "{code:x?}");
         }
-        assert_eq!(measure([0xff, 0x30, 0, 0, 0, 0, 0]), None, "push [eax]");
-        assert_eq!(measure([0xf3, 0x0f, 0x10, 0, 0, 0, 0]), None, "movss");
-        let copy = measure([0xf3, 0xa5, 0, 0, 0, 0, 0]);
-        assert!(copy.is_some_and(|copy| copy.length == 2 && !copy.is_call));
+        let push = [0xff, 0x30, 0, 0, 0, 0, 0];
+        assert_eq!(classify(push), Kind::Other, "push [eax]");
+        let movss = [0xf3, 0x0f, 0x10, 0, 0, 0, 0];
+        assert_eq!(classify(movss), Kind::Other, "movss");
+        let copy = classify([0xf3, 0xa5, 0, 0, 0, 0, 0]);
+        assert!(matches!(copy, Kind::Skipped(copy) if copy.length == 2 && !copy.is_call));
     }
 }

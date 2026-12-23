@@ -86,6 +86,10 @@ pub trait Debuggee: Memory {
 
     fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError>;
 
+    /// Whether somebody has ended the program while it was stopped. It stays
+    /// until [`Debuggee::resume`].
+    fn is_killed(&self) -> bool;
+
     /// Ends the program. [`Event::Exited`] follows.
     fn terminate(&mut self) -> Result<(), DebuggeeError>;
 

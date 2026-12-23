@@ -22,9 +22,9 @@ use crate::tools::{self, Request};
 /// The longest delay of an answer while the program runs.
 const TURN: Duration = Duration::from_millis(20);
 const IDLE: Duration = Duration::from_millis(200);
-/// Each attempt already repeats what fails for a few seconds.
 /// How long an answer may wait for the end of a step.
 const STEP_WAIT: Duration = Duration::from_secs(5);
+/// Each attempt already repeats what fails for a few seconds.
 const CLOSE_ATTEMPTS: u32 = 3;
 /// How long the client may still read answers after closing the input.
 const LAST_ANSWERS: Duration = Duration::from_secs(3);
@@ -153,6 +153,8 @@ struct Waiting {
     deadline: Instant,
     /// Set when a step waits: how many exceptions there were before it.
     step: Option<u32>,
+    /// A pause has come between and has its own answer.
+    is_older_than_pause: bool,
 }
 
 /// Numbers for a report that says nothing about the debugged program.
@@ -235,17 +237,33 @@ impl Server {
         if self.opened.is_none() {
             return result;
         }
-        let is_told = result.is_ok() && !matches!(tool, "set_breakpoint" | "remove_breakpoint");
+        let is_told = match tool {
+            "set_breakpoint" | "remove_breakpoint" => false,
+            // Only the first answer after a stop needs it.
+            "stack" | "variables" => self.stop.as_ref().is_none_or(|stop| stop.noticed),
+            _ => true,
+        };
+        let is_told = is_told && result.is_ok();
         let mut addition = String::new();
         if !is_told {
             addition = format!("\n{}", self.describe_state());
         }
-        if self.missed.is_some() && tool != "status" {
-            addition.push_str("\nProgram wcześniej stał i sam ruszył. Zapis odda wait.");
+        if tool != "status" {
+            addition.push_str(self.mention_missed());
         }
         match result {
             Ok(text) => Ok(text + &addition),
             Err(text) => Err(text + &addition),
+        }
+    }
+
+    fn mention_missed(&self) -> &'static str {
+        match &self.missed {
+            None => "",
+            Some(Missed { stood: None, .. }) => {
+                "\nProgram miał sam ruszyć, ale Windows odmówił. Zapis odda wait."
+            }
+            Some(_) => "\nProgram wcześniej stał i sam ruszył. Zapis odda wait.",
         }
     }
 
@@ -379,7 +397,12 @@ impl Server {
         if was_running {
             self.note_stop();
         }
+        self.note_end();
         paused.map_err(|refused| text::describe_refusal(&refused))?;
+        // Its answer comes after ours, but nobody has asked about this stop.
+        if let Some(waiting) = &mut self.waiting {
+            waiting.is_older_than_pause = was_running;
+        }
         let mut parts = vec![self.describe_state()];
         if let Some(session) = self.session()
             && matches!(session.state(), State::Stopped(stop) if stop.reason == StopReason::Pause)
@@ -435,6 +458,7 @@ impl Server {
             id: id.clone(),
             deadline: Instant::now() + Duration::from_secs(u64::from(seconds)),
             step: None,
+            is_older_than_pause: false,
         });
         Ok(())
     }
@@ -456,6 +480,7 @@ impl Server {
             id: id.clone(),
             deadline: Instant::now() + STEP_WAIT,
             step: Some(before),
+            is_older_than_pause: false,
         });
         Ok(())
     }
@@ -505,6 +530,10 @@ impl Server {
                 // The same error may return at once.
                 std::thread::sleep(TURN);
             }
+        } else if let Some(opened) = &mut self.opened {
+            // The session keeps the reason and tries again.
+            let _ = opened.session.notice_kill();
+            self.note_running();
         }
         self.note_end();
         let answer = self.answer_wait();
@@ -533,12 +562,15 @@ impl Server {
         let progress = self.session().and_then(Session::step_progress);
         let is_over = matches!(progress, Some(StepProgress::NoCaller | StepProgress::Lost));
         let is_step = self.waiting.as_ref()?.step.is_some();
-        if !due && self.missed.is_none() && self.is_program_running() && !(is_step && is_over) {
+        let is_missed = !is_step && self.missed.is_some();
+        if !due && !is_missed && self.is_program_running() && !(is_step && is_over) {
             return None;
         }
         let waiting = self.waiting.take()?;
         let mut answer = String::new();
-        if let Some(missed) = self.missed.take() {
+        let missed = self.missed.take_if(|_| !is_step);
+        let was_missed = missed.is_some();
+        if let Some(missed) = missed {
             self.numbers.count_wait(missed.since.elapsed());
             answer = self.describe_missed(&missed);
             answer.push('\n');
@@ -555,15 +587,16 @@ impl Server {
             if !(is_step || stop.reported) {
                 self.numbers.count_wait(stood);
             }
-            stop.noticed = true;
+            stop.noticed |= !waiting.is_older_than_pause;
             stop.reported = true;
         }
         let exceptions = match waiting.step {
             Some(before) => self.describe_step_exceptions(before),
-            None if self.is_program_running() => None,
+            None if self.is_program_running() && !was_missed => None,
             None => self.describe_exceptions(),
         };
         answer.extend(exceptions.map(|exceptions| format!("\n{exceptions}")));
+        answer.push_str(self.mention_missed());
         Some(protocol::answer_call(&waiting.id, &Ok(answer)))
     }
 
@@ -572,13 +605,17 @@ impl Server {
     fn resume_unattended(&mut self) {
         let limit = self.options.unattended;
         let forgotten = |stop: &&mut Watch| !stop.noticed && stop.since.elapsed() >= limit;
-        let Some(stop) = self.stop.as_mut().filter(forgotten) else {
+        if self.stop.as_mut().filter(forgotten).is_none() {
+            return;
+        }
+        let reason = self.describe_state();
+        let Some(stop) = &self.stop else {
             return;
         };
         let Some(session) = self.opened.as_mut().map(|opened| &mut opened.session) else {
             return;
         };
-        let record = write_record(session);
+        let record = format!("{reason}\n{}", write_record(session));
         let _ = session.resume_silently();
         let since = stop.since;
         self.numbers.resumed_unattended += 1;
@@ -593,9 +630,11 @@ impl Server {
     /// Told when the agent asks, because meanwhile things may have changed.
     fn describe_missed(&self, missed: &Missed) -> String {
         let session = self.session();
-        let outcome = match session.is_some_and(Session::is_resuming) {
-            true => "powinien ruszyć, ale Windows na razie odmawia",
-            false => "został wznowiony",
+        let is_resuming = session.is_some_and(Session::is_resuming);
+        let outcome = match missed.stood {
+            Some(_) => "został wznowiony",
+            None if is_resuming => "powinien ruszyć, ale Windows na razie odmawia",
+            None => "miał sam ruszyć, ale Windows odmówił, więc stał dalej",
         };
         let is_over = session.is_none_or(|session| matches!(session.state(), State::Ended(_)));
         let breakpoints = match session.is_some_and(Session::is_silenced) {
@@ -693,7 +732,17 @@ impl Server {
     fn describe_step_exceptions(&self, before: u32) -> Option<String> {
         let session = self.session()?;
         let during = session.exception_count().saturating_sub(before);
-        text::describe_step_exceptions(session.exceptions(), during)
+        let latest = text::describe_step_exceptions(session.exceptions(), during);
+        if self.is_program_running() {
+            return latest;
+        }
+        // A stop shows all that are kept.
+        let Some(latest) = latest else {
+            return self.describe_exceptions();
+        };
+        let earlier = session.exceptions().skip(during as usize);
+        let earlier = text::describe_earlier_exceptions(earlier);
+        Some(latest + &earlier.unwrap_or_default())
     }
 
     fn describe_status(&mut self) -> String {

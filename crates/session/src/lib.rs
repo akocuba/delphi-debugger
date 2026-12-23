@@ -164,6 +164,8 @@ pub struct Session<D> {
     step: Option<Step>,
     /// How the last step ended if it has not stopped the program.
     unstopped_step: Option<StepProgress>,
+    /// What the last stop is about, if Windows refused to go on with a step.
+    refused_step: Option<Step>,
     /// The program should run but Windows refused to let it.
     resuming: bool,
     /// Why the last attempt to move the program failed.
@@ -206,6 +208,7 @@ impl<D: Debuggee> Session<D> {
             stops_on_exceptions: false,
             step: None,
             unstopped_step: None,
+            refused_step: None,
             resuming: false,
             problem: None,
         }
@@ -350,6 +353,7 @@ impl<D: Debuggee> Session<D> {
         }
         self.stops_on_exceptions = stop_on_exceptions;
         self.unstopped_step = None;
+        self.refused_step = None;
         self.let_go()
     }
 
@@ -390,13 +394,13 @@ impl<D: Debuggee> Session<D> {
             self.resuming = false;
             self.problem = None;
         }
-        let is_walking = self.step.as_ref().is_some_and(Step::is_walking);
-        self.forget_step();
-        if is_walking {
-            self.stop(StopReason::Pause);
-        }
+        // Only a stop gives up the step, a refused pause does not.
         for _ in 0..MOST_EVENTS_BEFORE_PAUSE {
             if self.state != State::Running {
+                break;
+            }
+            if self.step.as_ref().is_some_and(Step::is_walking) {
+                self.stop(StopReason::Pause);
                 break;
             }
             match self.debuggee.pause()? {
@@ -427,6 +431,15 @@ impl<D: Debuggee> Session<D> {
         Ok(&self.state)
     }
 
+    /// Lets a stopped program go when somebody has killed it. Only then can it
+    /// disappear, and [`Session::turn`] finds the end.
+    pub fn notice_kill(&mut self) -> Result<(), Refused> {
+        match matches!(self.state, State::Stopped(_)) && self.debuggee.is_killed() {
+            true => self.let_go(),
+            false => Ok(()),
+        }
+    }
+
     /// The own line nearest to the current stop.
     pub fn place(&self) -> Option<Nearest> {
         let State::Stopped(stop) = &self.state else {
@@ -435,9 +448,12 @@ impl<D: Debuggee> Session<D> {
         match stop.reason {
             StopReason::Start => None,
             StopReason::Breakpoint { at, .. } => self.locate(at, false),
-            StopReason::Step { at, is_return, .. } => self.locate(at, is_return),
             StopReason::Exception => self.exceptions.latest()?.place.clone(),
-            StopReason::Pause => {
+            StopReason::Step { at, is_return, .. } if self.locate(at, is_return).is_some() => {
+                self.locate(at, is_return)
+            }
+            // A refused step may stand in a library.
+            StopReason::Step { .. } | StopReason::Pause => {
                 let (registers, is_return) = self.find_stop().ok()?;
                 self.find_nearest(registers, is_return)
             }
@@ -734,6 +750,7 @@ impl<D: Debuggee> Session<D> {
     fn stop(&mut self, reason: StopReason) {
         self.forget_step();
         self.unstopped_step = None;
+        self.refused_step = None;
         self.stops += 1;
         self.state = State::Stopped(Stop {
             number: self.stops,
@@ -757,6 +774,10 @@ impl<D: Debuggee> Session<D> {
             }
             None => self.handle_step_trap(thread, at),
         }
+    }
+
+    fn has_breakpoint(&self, at: Address) -> bool {
+        self.breakpoints.iter().any(|b| b.places.contains(&at))
     }
 
     /// Returns the first breakpoint at this address.

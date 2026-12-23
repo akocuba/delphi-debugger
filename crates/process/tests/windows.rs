@@ -255,6 +255,28 @@ fn a_program_killed_at_a_breakpoint_is_not_reported_as_running() {
     }
 }
 
+#[test]
+fn a_program_killed_while_it_is_stopped_ends_the_session() {
+    for is_paused in [true, false] {
+        let mut running = Running::new("go");
+        let mut session = running.attach();
+        if is_paused {
+            session.pause().unwrap();
+        } else {
+            let line = u32::from(SampleLines::DOUBLE_COUNT);
+            session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+            running.go();
+            assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        }
+        session.notice_kill().unwrap();
+        assert!(matches!(session.state(), State::Stopped(_)));
+        running.child.kill().unwrap();
+        session.notice_kill().unwrap();
+        let ended = State::Ended(Ending::Exited { code: 1 });
+        assert_eq!(wait_for_change(&mut session), ended);
+    }
+}
+
 /// The debugger must not swallow an exception that belongs to the program.
 #[test]
 fn an_exception_of_the_program_stays_its_own() {
@@ -540,6 +562,25 @@ fn steps_into_a_procedure_and_out_again() {
         assert_eq!(step(&mut session, How::Out), None);
         assert_eq!(line(&session), SampleLines::DEEPER);
         assert_eq!(value(&session, "Depth"), Value::Integer(depth));
+    }
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// Every `end` leads one call further out, not past all of them.
+#[test]
+fn steps_from_the_end_of_a_recursive_call_to_the_line_of_the_call() {
+    let mut running = Running::new("descend");
+    let mut session = stand_at(&mut running, SampleLines::DESCEND_END);
+    for depth in [1, 2, 3] {
+        assert_eq!(step(&mut session, How::Over), None);
+        assert_eq!(line(&session), SampleLines::DEEPER);
+        assert_eq!(value(&session, "Depth"), Value::Integer(depth));
+        for expected in [SampleLines::COUNT_LEVEL, SampleLines::DESCEND_END] {
+            assert_eq!(step(&mut session, How::Over), None);
+            assert_eq!(line(&session), expected);
+            assert_eq!(value(&session, "Depth"), Value::Integer(depth));
+        }
     }
     session.end(End::AsFound).unwrap();
     assert_eq!(running.finish(), 7);

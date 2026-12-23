@@ -430,3 +430,25 @@ fn endless_recursion_has_a_limit() {
     let stack = session.stack(None).unwrap();
     assert_eq!((stack.calls.len(), stack.end), (1000, StackEnd::TooDeep));
 }
+
+/// It has given back its frame, and the register belongs to the caller.
+#[test]
+fn a_library_just_before_its_return_hides_no_caller() {
+    let mut scene = Scene::new();
+    let ret = start_of(LOOP) + 0x1f;
+    scene.memory.put(ret, &[0xc3]);
+    let back_to_count = scene.call(COUNT, None);
+    let back_to_close = scene.call(CLOSE, Some(start_of(COUNT)));
+    scene.push(back_to_count);
+    let count = scene.push(0);
+    scene.push(back_to_close);
+    let close = scene.push(0);
+    scene.push(0);
+    scene.memory.put_word(count, close);
+    let (session, _) = scene.look(ret, count);
+    let stack = session.stack(None).unwrap();
+    assert_eq!(
+        draw(&stack),
+        ["Forms.Run", "|Sale.Count:31?", "Sale.Close:41"]
+    );
+}

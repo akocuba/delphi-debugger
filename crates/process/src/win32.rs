@@ -393,6 +393,14 @@ pub fn has_exited(process: &Handle) -> bool {
     unsafe { threading::WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
 }
 
+/// The exit code of a program that has not ended.
+const STILL_ACTIVE: u32 = 259;
+
+/// Also true for a killed program that still waits for its debugger.
+pub fn has_exit_code(process: &Handle) -> bool {
+    read_exit_code(process).is_ok_and(|code| code != STILL_ACTIVE)
+}
+
 pub fn read_exit_code(process: &Handle) -> Result<u32, DebuggeeError> {
     let mut code = 0;
     // SAFETY: `code` is a valid place for the answer.

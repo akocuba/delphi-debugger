@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
 use process::faults::{Call, plan};
 use serde_json::json;
+use session::{Address, Debuggee, Memory, Symbols};
 
 use super::*;
 
@@ -20,8 +21,12 @@ struct Scene {
 
 impl Scene {
     fn new() -> Self {
+        Self::at("go", SampleLines::DOUBLE_COUNT)
+    }
+
+    fn at(mode: &str, line: u16) -> Self {
         let mut sample = Command::new(sample_exe())
-            .arg("go")
+            .arg(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -36,7 +41,7 @@ impl Scene {
         });
         let attach = json!({ "process_id": sample.id() });
         server.call(&json!(1), "attach", &attach).unwrap();
-        let line = json!({ "file": SAMPLE_FILE, "line": SampleLines::DOUBLE_COUNT });
+        let line = json!({ "file": SAMPLE_FILE, "line": line });
         server.call(&json!(2), "set_breakpoint", &line).unwrap();
         Self { server, sample }
     }
@@ -255,5 +260,198 @@ fn a_stop_after_a_step_that_nobody_noticed_ends_too() {
     let status = scene.call("status").unwrap();
     assert!(status.contains("Sample.pas:12"), "{status}");
     scene.stop();
+    scene.finish();
+}
+
+/// Sends a call the way a client does, with everything an answer adds.
+fn ask(scene: &mut Scene, tool: &str, arguments: &Value) -> String {
+    let params = json!({ "name": tool, "arguments": arguments });
+    let call = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": params });
+    let answers = scene.server.handle_line(&call.to_string());
+    answers.iter().map(Value::to_string).collect()
+}
+
+#[test]
+fn nobody_reads_that_a_standing_program_has_gone_on() {
+    let mut scene = Scene::new();
+    scene.stop();
+    plan(Call::ContinueEvent, 0, u32::MAX);
+    scene.advance_until("resuming", |server| server.missed.is_some());
+    let stack = ask(&mut scene, "stack", &json!({}));
+    assert!(stack.contains("miał sam ruszyć"), "{stack}");
+    ask(&mut scene, "pause", &json!({}));
+    plan(Call::ContinueEvent, 0, 0);
+    ask(&mut scene, "wait", &json!({}));
+    let wait = scene.answer();
+    for part in ["ale Windows odmówił, więc stał dalej", "Zatrzymanie 1"] {
+        assert!(wait.contains(part), "{wait}");
+    }
+    assert!(!wait.contains("został wznowiony"), "{wait}");
+    scene.finish();
+}
+
+/// The step was asked before the pause, so its answer notices nothing.
+#[test]
+fn a_pause_in_a_waiting_step_keeps_its_promise() {
+    let mut scene = Scene::at("rest", SampleLines::WAIT);
+    scene.stop();
+    scene.call("step").unwrap();
+    for _ in 0..5 {
+        assert!(scene.server.advance().is_empty());
+    }
+    let pause = ask(&mut scene, "pause", &json!({}));
+    assert!(pause.contains("program ruszy sam"), "{pause}");
+    assert!(scene.answer().contains("na pauzie"));
+    scene.advance_until("running", Server::is_program_running);
+    scene.finish();
+}
+
+#[test]
+fn the_record_tells_why_the_program_stood() {
+    let mut scene = Scene::at("raise", SampleLines::FAIL_END);
+    scene.call("pause").unwrap();
+    let options = json!({ "stop_on_exception": true });
+    ask(&mut scene, "continue", &options);
+    scene.go();
+    scene.advance_until("running again", |server| server.missed.is_some());
+    ask(&mut scene, "wait", &json!({}));
+    let wait = scene.answer();
+    for part in ["na wyjątku ESampleError", "Ostatnie wyjątki", "Reason = 5"] {
+        assert!(wait.contains(part), "{part}: {wait}");
+    }
+    scene.finish();
+}
+
+#[test]
+fn a_stop_after_a_step_shows_all_kept_exceptions() {
+    let mut scene = Scene::at("raise", SampleLines::RAISE);
+    scene.stop();
+    ask(&mut scene, "continue", &json!({}));
+    scene.stop();
+    scene.call("step").unwrap();
+    let step = scene.answer();
+    for part in [
+        "podczas kroku, od najnowszego (1 z 1)",
+        "Wcześniejsze wyjątki",
+    ] {
+        assert!(step.contains(part), "{step}");
+    }
+    ask(
+        &mut scene,
+        "set_breakpoint",
+        &json!({ "file": SAMPLE_FILE, "line": 11 }),
+    );
+    ask(&mut scene, "continue", &json!({}));
+    scene.advance_until("stopped", |server| server.stop.is_some());
+    scene.call("step").unwrap();
+    let step = scene.answer();
+    assert!(
+        step.contains("Ostatnie wyjątki, od najnowszego (2 z 2"),
+        "{step}"
+    );
+    scene.finish();
+}
+
+/// Only `wait` returns the record, a step waits for its own end.
+#[test]
+fn an_old_record_does_not_shorten_a_step() {
+    let mut scene = Scene::at("rest", SampleLines::WAIT);
+    scene.stop();
+    scene.advance_until("running", |server| server.missed.is_some());
+    ask(&mut scene, "status", &json!({}));
+    scene.go();
+    scene.stop();
+    scene.call("step").unwrap();
+    for _ in 0..5 {
+        assert!(scene.server.advance().is_empty(), "it has not ended");
+    }
+    scene.go();
+    let step = scene.answer();
+    for part in ["Sample.pas:62", "Zapis odda wait"] {
+        assert!(step.contains(part), "{step}");
+    }
+    ask(&mut scene, "wait", &json!({}));
+    assert!(scene.answer().contains("Zapis z tego zatrzymania"));
+    scene.finish();
+}
+
+#[test]
+fn the_first_look_at_a_new_stop_says_that_the_program_stands() {
+    let mut scene = Scene::new();
+    scene.stop();
+    for tool in ["variables", "stack"] {
+        let first = ask(&mut scene, tool, &json!({}));
+        assert!(first.contains("Zatrzymanie 1 na breakpoincie"), "{first}");
+        let second = ask(&mut scene, tool, &json!({}));
+        assert!(!second.contains("Zatrzymanie 1"), "{second}");
+        scene.server.stop.as_mut().unwrap().noticed = false;
+    }
+    scene.finish();
+}
+
+#[test]
+fn a_killed_program_does_not_seem_to_stand() {
+    let mut scene = Scene::new();
+    scene.call("pause").unwrap();
+    // No limit lets it go.
+    scene.server.stop.as_mut().unwrap().noticed = true;
+    scene.sample.kill().unwrap();
+    scene.advance_until("over", |server| server.lasted.is_some());
+    let status = ask(&mut scene, "status", &json!({}));
+    assert!(
+        status.contains("Program zakończył się z kodem 1"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_program_that_ends_just_before_a_pause_has_a_length() {
+    let mut scene = Scene::new();
+    std::thread::sleep(Duration::from_millis(150));
+    scene.sample.kill().unwrap();
+    let pause = scene.call("pause").unwrap();
+    assert!(pause.contains("zakończył się z kodem 1"), "{pause}");
+    assert!(!pause.contains("trwała 0,0 s"), "{pause}");
+}
+
+/// All procedures of the sample that a step can change.
+fn read_code(sample: &Child) -> Vec<u8> {
+    let symbols = Symbols::read(std::fs::read(sample_exe()).unwrap()).unwrap();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    let place = symbols.find_line(SAMPLE_FILE, line).unwrap()[0].at;
+    let mut program = WindowsProgram::attach(sample.id(), symbols.identity()).unwrap();
+    let mut code = vec![0; 0x200];
+    let at = Address(program.base().0 + place.0);
+    program.read(at, &mut code).unwrap();
+    program.detach().unwrap();
+    code
+}
+
+#[test]
+fn a_trap_that_outlives_its_step_stops_nothing_and_disappears() {
+    let mut scene = Scene::at("rest", SampleLines::WAIT);
+    scene.stop();
+    ask(&mut scene, "remove_breakpoint", &json!({ "id": 1 }));
+    scene.call("step").unwrap();
+    // The trap is behind the call now.
+    assert!(scene.server.advance().is_empty());
+    plan(Call::WriteCode, 0, 1);
+    scene.go();
+    assert!(scene.answer().contains("Sample.pas:62"));
+    assert!(process::faults::is_over(), "nothing was refused");
+    ask(&mut scene, "continue", &json!({}));
+    // The next round comes by the same place.
+    scene.go();
+    scene.go();
+    for _ in 0..20 {
+        scene.server.advance();
+        let state = scene.server.describe_state();
+        assert!(scene.server.stop.is_none(), "{state}");
+    }
+    scene.server.close();
+    // Windows loads every copy of the program at the same address.
+    let mut untouched = Scene::new();
+    untouched.server.close();
+    assert_eq!(read_code(&scene.sample), read_code(&untouched.sample));
     scene.finish();
 }

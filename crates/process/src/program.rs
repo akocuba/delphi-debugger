@@ -851,6 +851,10 @@ impl Debuggee for WindowsProgram {
         Ok(())
     }
 
+    fn is_killed(&self) -> bool {
+        win32::has_exit_code(&self.process)
+    }
+
     fn terminate(&mut self) -> Result<(), DebuggeeError> {
         if self.exit_code.is_none() {
             win32::terminate(&self.process)?;

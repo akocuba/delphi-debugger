@@ -80,7 +80,7 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "status",
-        description: "Pokazuje stan programu, breakpointy i liczby do raportu.",
+        description: "Pokazuje stan programu, breakpointy, liczby do raportu i pięć ostatnich wyjątków z tekstem i miejscem w kodzie. Zacznij od niego, gdy program pokazał okno z błędem.",
         arguments: &[],
         only_reads: true,
     },
@@ -112,7 +112,7 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "pause",
-        description: "Zatrzymuje działający program tam, gdzie jest. Pokazuje stos głównego wątku i inne wątki z naszym kodem. Przydatne, gdy program wisi albo pokazuje okno z błędem.",
+        description: "Zatrzymuje działający program tam, gdzie jest. Pokazuje stos głównego wątku i inne wątki z naszym kodem. Przydatne, gdy program wisi. Po oknie z błędem najpierw wywołaj status.",
         arguments: &[],
         only_reads: false,
     },
@@ -162,7 +162,7 @@ const TOOLS: [Tool; 12] = [
             (
                 "frame",
                 "integer",
-                "Numer procedury ze stack. Domyślnie 1, najbliższa procedura ze źródłem.",
+                "Numer procedury ze stack bez argumentu thread, bo zmienne są tylko z wątku, który stoi w zatrzymaniu. Domyślnie 1, najbliższa procedura ze źródłem.",
                 false,
             ),
         ],

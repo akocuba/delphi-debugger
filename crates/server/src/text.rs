@@ -180,7 +180,8 @@ pub fn describe_step_progress(progress: StepProgress) -> String {
              Wywołaj wait albo pause."
         }
         StepProgress::NoCaller => {
-            "Krok jest zakończony, program działa dalej. Bieżącej procedury nie wywołał nasz kod."
+            "Krok jest zakończony, program działa dalej. Na stosie nie znaleziono naszej \
+             procedury, która wywołała bieżącą."
         }
         StepProgress::Lost => {
             "Krok się nie dokończył, program działa dalej. Wątek się skończył albo nie dało się \
@@ -229,6 +230,14 @@ pub fn describe_step_exceptions<'a>(
             rows.join("\n")
         )
     })
+}
+
+/// With a leading line break. Nothing when all were raised during the step.
+pub fn describe_earlier_exceptions<'a>(
+    exceptions: impl Iterator<Item = &'a Exception>,
+) -> Option<String> {
+    let rows: Vec<_> = exceptions.map(describe_exception).collect();
+    (!rows.is_empty()).then(|| format!("\nWcześniejsze wyjątki:\n{}", rows.join("\n")))
 }
 
 fn describe_exception(exception: &Exception) -> String {
@@ -291,7 +300,8 @@ pub fn describe_stack(stack: &Stack) -> String {
     let mut is_in_gap = false;
     for calls in stack.calls.chunk_by(|a, b| can_share_row(&a.code, &b.code)) {
         let has_gap = calls.iter().any(|call| call.follows_gap);
-        if has_gap && !is_in_gap {
+        let signs = calls.iter().map(|call| (call.follows_gap, call.is_certain));
+        if needs_gap_row(signs, is_in_gap) {
             rows.push("   — luka: mogło tu zniknąć wywołanie".to_owned());
         }
         is_in_gap = has_gap;
@@ -320,6 +330,14 @@ pub fn describe_stack(stack: &Stack) -> String {
     rows.join("\n")
 }
 
+/// Whether a row of calls, each with `follows_gap` and `is_certain`, has to show
+/// a gap. One sign is enough for several probable calls. A certain call behind
+/// them would look as if it had called them.
+fn needs_gap_row(calls: impl IntoIterator<Item = (bool, bool)>, is_in_gap: bool) -> bool {
+    let mut gaps = calls.into_iter().filter(|(follows_gap, _)| *follows_gap);
+    gaps.any(|(_, is_certain)| is_certain || !is_in_gap)
+}
+
 fn limit_rows(rows: &mut Vec<String>) {
     let hidden = rows.len().saturating_sub(MOST_ROWS);
     rows.truncate(MOST_ROWS);
@@ -340,10 +358,18 @@ fn describe_foreign_calls(calls: &[Call]) -> String {
         Some(Code::Library(name)) => Some(name.clone()),
         _ => None,
     };
+    let doubt = match calls.iter().filter(|call| !call.is_certain).count() {
+        0 => "",
+        doubtful if doubtful == calls.len() => " (prawdopodobne)",
+        _ => " (część prawdopodobna)",
+    };
     match (name(calls.first()), name(calls.last())) {
-        (Some(only), Some(_)) if calls.len() == 1 => format!("{only}, biblioteka"),
+        (Some(only), Some(_)) if calls.len() == 1 => format!("{only}, biblioteka{doubt}"),
         (Some(first), Some(last)) => {
-            format!("procedury bibliotek: {}, od {first} do {last}", calls.len())
+            format!(
+                "procedury bibliotek: {}, od {first} do {last}{doubt}",
+                calls.len()
+            )
         }
         _ => "Windows lub inna biblioteka DLL".to_owned(),
     }
@@ -444,7 +470,7 @@ fn describe_reason(reason: Reason) -> String {
         Reason::UnsupportedType(ty) => {
             format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
         }
-        Reason::NoFrame => "w tym miejscu procedura nie ma zmiennych na stosie".to_owned(),
+        Reason::NoFrame => "nie wiadomo, gdzie na stosie są teraz zmienne tej procedury".to_owned(),
         Reason::InRegister => "zmienna w rejestrze, wyłącz optymalizację".to_owned(),
     }
 }
@@ -565,6 +591,19 @@ mod tests {
         assert!(text.contains("dalsze wątki: 1."), "{text}");
         assert!(text.contains("bez naszego kodu: 1."), "{text}");
         assert_eq!(describe_threads(&[]), "Inne wątki bez naszego kodu: 0.");
+    }
+
+    #[test]
+    fn no_gap_disappears_behind_another() {
+        let certain = (true, true);
+        let probable = (true, false);
+        let plain = (false, true);
+        assert!(!needs_gap_row([plain], false));
+        assert!(needs_gap_row([plain, probable], false));
+        // One row is enough for probable calls next to each other.
+        assert!(!needs_gap_row([probable], true));
+        assert!(needs_gap_row([certain], true));
+        assert!(needs_gap_row([probable, certain], true));
     }
 
     #[test]

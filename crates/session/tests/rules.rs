@@ -281,3 +281,19 @@ fn a_program_that_will_not_close_is_reported_as_closing() {
     let state = play(&mut session, &log, Event::Exited { code: 1 });
     assert_eq!(state, State::Ended(Ending::Exited { code: 1 }));
 }
+
+#[test]
+fn a_program_killed_while_it_is_stopped_ends_the_session() {
+    let (mut session, log) = open(Origin::Attached);
+    session.set_breakpoint("Basket.pas", 21).unwrap();
+    let stopped = play(&mut session, &log, hit(LINE_21));
+    assert!(matches!(stopped, State::Stopped(_)));
+    log.borrow_mut().calls.clear();
+    session.notice_kill().unwrap();
+    assert!(log.borrow().calls.is_empty(), "it only stands");
+    log.borrow_mut().is_killed = true;
+    session.notice_kill().unwrap();
+    log.borrow_mut().events.push_back(Event::Exited { code: 5 });
+    let ended = State::Ended(Ending::Exited { code: 5 });
+    assert_eq!(*session.turn(Duration::ZERO).unwrap(), ended);
+}

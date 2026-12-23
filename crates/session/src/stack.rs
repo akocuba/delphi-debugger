@@ -96,6 +96,7 @@ struct Found {
 }
 
 /// Where a thread may come back to own code.
+#[derive(Clone)]
 pub(crate) struct Callers {
     /// Ordered by their place on the stack. At most the last one is certain.
     pub own: Vec<Return>,
@@ -105,6 +106,7 @@ pub(crate) struct Callers {
     pub has_gap: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Return {
     /// The address behind the call.
     pub at: Address,
@@ -167,7 +169,10 @@ impl Walker<'_> {
         let mut frame = start.frame;
         let mut from = start.stack;
         let mut current = self.describe(start.instruction, is_return);
-        current.own_frame(self, frame);
+        // Just before its return a procedure has given its frame back.
+        if is_return || !self.is_at_return(start) {
+            current.own_frame(self, frame);
+        }
         loop {
             if visit(&current.call).is_break() {
                 return None;
@@ -227,7 +232,8 @@ impl Walker<'_> {
     }
 
     /// Finds everything in own code that this place may return to. An address
-    /// too many does no harm, because the thread never comes back there.
+    /// too many does no harm, because the thread never comes back there. Any
+    /// code address on a stack is the beginning of an instruction.
     pub fn find_callers(&self, start: Registers, is_return: bool) -> Callers {
         let mut calls: Vec<Call> = Vec::new();
         let mut owners = Vec::new();
@@ -256,7 +262,10 @@ impl Walker<'_> {
         };
         let mut own: Vec<Return> = Vec::new();
         let to = nearest_end.map_or(from, |slot| offset(slot, 4));
-        for (slot, at) in self.read_words(from, to) {
+        // What the walk has found counts at any distance.
+        let known = owners.iter().map(|(slot, _)| *slot);
+        let known = known.filter_map(|slot| Some((slot, self.read(slot)?)));
+        for (slot, at) in self.read_words(from, to).into_iter().chain(known) {
             let is_certain = certain == Some(slot);
             let code = self.describe(at, true).call.code;
             let is_own = matches!(&code, Code::Own(place) if is_certain || !is_main(place));
@@ -288,6 +297,15 @@ impl Walker<'_> {
 
     pub fn follows_call(&self, at: Address) -> bool {
         self.read_call(at).is_some()
+    }
+
+    fn is_at_return(&self, now: Registers) -> bool {
+        let mut code = [0];
+        self.memory.read(now.instruction, &mut code).is_ok()
+            && matches!(code, [0xc2 | 0xc3])
+            && self
+                .read(now.stack)
+                .is_some_and(|back| self.follows_call(back))
     }
 
     fn describe(&self, at: Address, is_return: bool) -> Step {

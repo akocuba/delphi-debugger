@@ -51,7 +51,8 @@ fn call(from: u32, to: u32) -> [u8; 5] {
     [0xe8, a, b, c, d]
 }
 
-/// Calls in the code: `Compare` calls itself in line 11 and `Old` in line 12,
+/// Calls in the code: `Compare` calls itself in line 11 and `Sort` in line 12,
+/// and has `pushfd` and a return in line 11,
 /// `Sort` calls `Compare` through a register. The others call as named.
 fn read_code() -> Vec<u8> {
     let mut code = vec![0x90; 0x100];
@@ -65,6 +66,9 @@ fn read_code() -> Vec<u8> {
         }
     }
     put(at(COMPARE, 4), &call(at(COMPARE, 4), at(COMPARE, 0)));
+    put(at(COMPARE, 0xb), &[0x9c]);
+    put(at(COMPARE, 0xe), &[0xc3]);
+    put(at(COMPARE, 0x1f), &[0xc3]);
     put(at(COMPARE, 0x10), &call(at(COMPARE, 0x10), at(SORT, 0)));
     put(at(SORT, 4), &[0xff, 0xd3]);
     put(at(COUNT, 8), &call(at(COUNT, 8), at(SORT, 0)));
@@ -126,7 +130,7 @@ impl Scene {
         memory.put(CODE, &read_code());
         memory.put(SYSTEM, &[0x90; 0x100]);
         memory.put(SYSTEM + 0x1e, &[0xff, 0xd3]);
-        memory.put(TOP, &[0; 0x1000]);
+        memory.put(TOP, &[0; 0x1_2000]);
         for (place, word) in words {
             memory.put_word(*place, *word);
         }
@@ -156,6 +160,8 @@ impl Scene {
         Self::new(
             "Sale.pas",
             &[
+                // The next call of line 12 leaves this.
+                (STACK - 4, at(COMPARE, 0x15)),
                 (FRAME, FRAME + 0x40),
                 (FRAME + 4, at(SORT, 6)),
                 (FRAME + 0x10, at(OLD, 13)),
@@ -533,13 +539,12 @@ fn a_step_begins_only_at_a_known_line() {
 fn a_pause_and_an_end_give_up_the_step() {
     let mut scene = Scene::in_compare(12);
     scene.session.step(How::Out).unwrap();
-    // Its own trap was faster than the pause. Nobody asks for it any more.
+    // Another thread was faster than the pause.
     let late = Event::TrapHit {
-        thread: OWN,
+        thread: OTHER,
         at: Address(at(COUNT, 13)),
     };
     scene.log.borrow_mut().events.push_back(late);
-    scene.log.borrow_mut().registers = registers(at(COUNT, 13), FRAME + 0x24, FRAME);
     let state = scene.session.pause().unwrap();
     assert!(matches!(state, State::Stopped(stop) if stop.reason == StopReason::Pause));
     assert!(scene.has_no_traps() && scene.session.step_progress().is_none());
@@ -547,6 +552,166 @@ fn a_pause_and_an_end_give_up_the_step() {
     scene.session.step(How::Out).unwrap();
     scene.session.end(End::Detach).unwrap();
     assert!(scene.has_no_traps() && scene.session.step_progress().is_none());
+}
+
+#[test]
+fn a_step_that_was_faster_than_the_pause_is_shown() {
+    let mut scene = Scene::in_compare(12);
+    scene.session.step(How::Out).unwrap();
+    let hit = Event::TrapHit {
+        thread: OWN,
+        at: Address(at(COUNT, 13)),
+    };
+    scene.log.borrow_mut().events.push_back(hit);
+    scene.log.borrow_mut().registers = registers(at(COUNT, 13), FRAME + 0x24, FRAME);
+    scene.session.pause().unwrap();
+    assert_eq!((scene.line(), scene.note()), (31, None));
+    // Back from a call the step goes on, so here the pause is first.
+    let mut scene = Scene::in_compare(11);
+    scene.session.step(How::Over).unwrap();
+    scene.lead(&[(at(COMPARE, 4), STACK)]);
+    scene.turn();
+    let back = Event::TrapHit {
+        thread: OWN,
+        at: Address(at(COMPARE, 9)),
+    };
+    scene.log.borrow_mut().events.push_back(back);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 9), STACK, FRAME);
+    let state = scene.session.pause().unwrap();
+    assert!(matches!(state, State::Stopped(stop) if stop.reason == StopReason::Pause));
+    assert_eq!(scene.log.borrow().calls, ["step", "resume", "pause"]);
+    assert!(scene.has_no_traps());
+}
+
+#[test]
+fn a_refused_pause_does_not_give_up_the_step() {
+    let mut scene = Scene::in_compare(12);
+    scene.session.step(How::Out).unwrap();
+    scene.log.borrow_mut().refused_pauses = 1;
+    assert!(scene.session.pause().is_err());
+    assert!(scene.session.step_progress().is_some());
+    scene.hit(OWN, at(COUNT, 13), FRAME + 0x24);
+    assert_eq!((scene.line(), scene.note()), (31, None));
+}
+
+/// The last instruction leads into the same procedure, one call further out.
+#[test]
+fn the_end_of_a_recursive_call_leads_to_the_line_of_the_call() {
+    for how in [How::Over, How::Into] {
+        let words = [(FRAME, FRAME + 0x40), (FRAME + 4, at(COMPARE, 9))];
+        let mut scene = Scene::new("Sale.pas", &words, 12);
+        scene.lead(&[(at(COMPARE, 0x1f), FRAME + 4), (at(COMPARE, 9), FRAME + 8)]);
+        scene.log.borrow_mut().registers = registers(at(COMPARE, 0x16), STACK, FRAME);
+        scene.session.step(how).unwrap();
+        scene.turn();
+        assert_eq!((scene.line(), scene.note()), (11, None), "{how:?}");
+        let is_return = matches!(scene.session.state(), State::Stopped(stop)
+            if matches!(stop.reason, StopReason::Step { is_return: true, .. }));
+        assert!(is_return, "{how:?}");
+    }
+}
+
+/// `finally` ends with a return that only jumps.
+#[test]
+fn a_return_inside_the_procedure_does_not_end_the_step() {
+    let mut scene = Scene::in_compare(11);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 0xe), STACK, FRAME);
+    scene.session.step(How::Over).unwrap();
+    scene.lead(&[(at(COMPARE, 0xd), STACK), (at(COMPARE, 0x10), STACK)]);
+    scene.turn();
+    assert_eq!((scene.line(), scene.note()), (12, None));
+}
+
+/// The flag of a single instruction must not get into the flags it saves.
+#[test]
+fn the_flags_are_saved_while_the_program_runs() {
+    let mut scene = Scene::in_compare(11);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 0xb), STACK, FRAME);
+    scene.session.step(How::Over).unwrap();
+    scene.turn();
+    assert_eq!(scene.log.borrow().calls, ["resume"]);
+    scene.lead(&[(at(COMPARE, 0x10), STACK - 4)]);
+    scene.hit(OWN, at(COMPARE, 0xc), STACK - 4);
+    scene.turn();
+    assert_eq!(scene.line(), 12);
+}
+
+#[test]
+fn a_breakpoint_in_the_line_of_the_step_stops_every_round() {
+    let mut scene = Scene::in_compare(12);
+    scene.session.set_breakpoint("Sale.pas", 12).unwrap();
+    for hits in 1..3 {
+        scene.session.step(How::Over).unwrap();
+        // Behind the call the line begins again.
+        scene.turn();
+        scene.lead(&[(at(COMPARE, 0x10), STACK)]);
+        scene.hit(OWN, at(COMPARE, 0x15), STACK);
+        scene.turn();
+        assert!(matches!(scene.session.state(), State::Stopped(stop)
+            if matches!(stop.reason, StopReason::Breakpoint { .. })));
+        assert_eq!(scene.session.breakpoints()[0].hits, hits);
+    }
+}
+
+/// Behind a library with a large variable.
+#[test]
+fn out_finds_a_certain_caller_far_away() {
+    let far = FRAME + 0x1_1000;
+    let words = [
+        (FRAME, far),
+        (FRAME + 4, at(HANDLER, 10)),
+        (far + 4, at(COUNT, 13)),
+    ];
+    let mut scene = Scene::new("Sale.pas", &words, 12);
+    scene.session.step(How::Out).unwrap();
+    assert!(matches!(
+        scene.session.step_progress(),
+        Some(StepProgress::Going {
+            is_uncertain: false
+        })
+    ));
+    scene.hit(OWN, at(COUNT, 13), far + 8);
+    assert_eq!(scene.line(), 31);
+}
+
+/// Windows refuses when the thread is already in the library.
+#[test]
+fn a_step_refused_in_a_library_can_be_repeated() {
+    let back = Address(at(COMPARE, 0x15));
+    for is_trap_refused in [true, false] {
+        let mut scene = Scene::in_compare(12);
+        scene.session.step(How::Into).unwrap();
+        match is_trap_refused {
+            true => scene.log.borrow_mut().broken_trap = Some(back),
+            false => scene.log.borrow_mut().refused_resumes = 1,
+        }
+        scene.lead(&[(at(SORT, 0), STACK - 4)]);
+        scene.turn();
+        assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+        assert_eq!(scene.line(), 12);
+        assert!(scene.has_no_traps());
+        // Another kind of step cannot begin in a library.
+        assert_eq!(scene.session.step(How::Over), Err(Refused::CannotStep));
+        scene.log.borrow_mut().broken_trap = None;
+        scene.session.step(How::Into).unwrap();
+        assert_eq!(*scene.session.state(), State::Running);
+        scene.lead(&[(at(COMPARE, 4), STACK)]);
+        scene.hit(OWN, back.0, STACK);
+        scene.turn();
+        assert_eq!(scene.note(), Some(StepNote::NotEntered));
+    }
+    // Also on the way back to the caller.
+    let mut scene = Scene::in_compare(12);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 0x1f), FRAME + 4, FRAME + 0x40);
+    scene.session.step(How::Over).unwrap();
+    scene.log.borrow_mut().refused_resumes = 1;
+    let sort = registers(at(SORT, 6), FRAME + 8, FRAME + 0x40);
+    scene.log.borrow_mut().places.push_back(sort);
+    scene.turn();
+    assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+    scene.session.step(How::Over).unwrap();
+    scene.hit(OWN, at(COUNT, 13), FRAME + 0x24);
+    assert_eq!((scene.line(), scene.note()), (31, None));
 }
 
 /// The program already stands between two instructions.
