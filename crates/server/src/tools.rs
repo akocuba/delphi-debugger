@@ -114,7 +114,7 @@ const TOOLS: [Tool; 9] = [
         arguments: &[(
             "name",
             "string",
-            "Tylko zmienna o tej nazwie. Bez nazwy: wszystkie.",
+            "Tylko zmienna o tej nazwie. Bez nazwy: do 100 zmiennych, najpierw lokalne.",
             false,
         )],
         only_reads: true,

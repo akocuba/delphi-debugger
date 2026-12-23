@@ -13,6 +13,8 @@ use symbols::SymbolsError;
 use crate::sources::Freshness;
 
 const ELEVATION_REQUIRED: u32 = 740;
+/// A unit may have thousands of variables, an agent cannot read that many.
+const MOST_VARIABLES: usize = 100;
 
 pub fn describe_symbols(error: SymbolsError) -> String {
     match error {
@@ -154,9 +156,11 @@ pub fn describe_ending(ending: Ending, lasted: Duration, hits: u32) -> String {
 
 pub fn describe_variables(variables: &Variables) -> String {
     let mut text = String::new();
+    let locals = variables.locals.len().min(MOST_VARIABLES);
+    let globals = variables.globals.len().min(MOST_VARIABLES - locals);
     for (title, list) in [
-        ("Zmienne lokalne", &variables.locals),
-        ("Zmienne modułu", &variables.globals),
+        ("Zmienne lokalne", &variables.locals[..locals]),
+        ("Zmienne modułu", &variables.globals[..globals]),
     ] {
         if !list.is_empty() {
             let lines: Vec<_> = list.iter().map(describe_variable).collect();
@@ -165,6 +169,14 @@ pub fn describe_variables(variables: &Variables) -> String {
     }
     if text.is_empty() {
         text.push_str("Brak zmiennych.\n");
+    }
+    let left = variables.locals.len() + variables.globals.len() - locals - globals;
+    if left > 0 {
+        let _ = writeln!(
+            text,
+            "Pokazano {MOST_VARIABLES} zmiennych, pominięto {left}. Podaj name, aby zobaczyć \
+             konkretną."
+        );
     }
     if variables.hidden_temporaries > 0 {
         let hidden = variables.hidden_temporaries;
@@ -267,6 +279,35 @@ fn describe_build(identity: ExeIdentity) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn name_variables(prefix: &str, count: usize) -> Vec<Named> {
+        let named = (1..=count).map(|number| Named {
+            name: format!("{prefix}{number}"),
+            value: Value::Integer(7),
+        });
+        named.collect()
+    }
+
+    #[test]
+    fn shows_at_most_a_hundred_variables_and_local_ones_first() {
+        let describe = |locals, globals| {
+            describe_variables(&Variables {
+                locals: name_variables("Local", locals),
+                globals: name_variables("Global", globals),
+                hidden_temporaries: 0,
+            })
+        };
+        let all = describe(2, 98);
+        assert_eq!(all.matches(" = 7").count(), 100);
+        assert!(!all.contains("pominięto"), "{all}");
+        let cut = describe(2, 99);
+        assert_eq!(cut.matches(" = 7").count(), 100);
+        assert!(cut.contains("Local2 = 7") && cut.contains("Global98 = 7"));
+        assert!(cut.contains("pominięto 1."), "{cut}");
+        let only_locals = describe(150, 5);
+        assert!(!only_locals.contains("Global"), "{only_locals}");
+        assert!(only_locals.contains("pominięto 55."), "{only_locals}");
+    }
 
     #[test]
     fn writes_dates() {
