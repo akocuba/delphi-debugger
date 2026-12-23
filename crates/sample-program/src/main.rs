@@ -4,9 +4,8 @@
 //! `go` does the same once for every line on its input. `go-zero`, `go-small` and
 //! `go-zeros` differ in what the library in between does with the register for
 //! frames. `threads` calls the procedure 2000 times in each of four threads after
-//! the first line. `helper`
-//! starts a second copy of itself, the way browser engines do, and then works
-//! like `go`. `misuse` closes a wrong handle before every call, which only a
+//! the first line. `helper` starts a second copy of itself, the way browser
+//! engines do, and then works like `go`. `misuse` closes a wrong handle before every call, which only a
 //! debugger turns into an exception. `crash` raises an exception that nobody
 //! handles. `raise` works like `go`, but raises and handles an exception before
 //! every call. `storm` does that all the time in another
@@ -14,7 +13,8 @@
 //! works like `go`, but sends debug messages and starts threads all the time.
 //! `descend` calls a procedure that calls itself before every call. `rest`
 //! needs a second line, for which it waits inside a procedure. `storm-rest`
-//! does both. `spin` spends many rounds in one line of a procedure that calls
+//! does both. `overwrite` writes over a register kept on the stack and repairs it
+//! before every call. `spin` spends many rounds in one line of a procedure that calls
 //! itself. `spin-wait` waits there for another thread, which needs a second line.
 #![windows_subsystem = "windows"]
 
@@ -23,7 +23,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use sample_program::{
-    DELPHI_EXCEPTION, compute, descend, fail, make_ready, rest, spin, use_register,
+    DELPHI_EXCEPTION, compute, descend, fail, make_ready, overwrite, rest, spin, use_register,
 };
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -89,6 +89,13 @@ fn main() -> ExitCode {
             announce();
             std::io::stdin().lock().lines().all(|_| {
                 descend(3);
+                compute(21) == 42
+            })
+        }
+        "overwrite" => {
+            announce();
+            std::io::stdin().lock().lines().all(|_| {
+                overwrite();
                 compute(21) == 42
             })
         }

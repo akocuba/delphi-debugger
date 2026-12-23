@@ -508,7 +508,7 @@ fn check_exe_reports_numbers_without_names() {
     let report = check(sample_exe());
     let expected = [
         "Informacje TD32: tak",
-        "Linie: 21",
+        "Linie: 35",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];

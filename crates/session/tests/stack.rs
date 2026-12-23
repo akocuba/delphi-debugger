@@ -11,8 +11,8 @@ use std::time::Duration;
 use fixtures::{DebugInfo, INTEGER, MemoryPieces, Procedure, build_empty_exe};
 use script::{BASE, Log, Script};
 use session::{
-    Address, Code, Event, Origin, Reason, Refused, Registers, Session, Stack, StackEnd, Symbols,
-    ThreadId, Value,
+    Address, Code, Event, How, Origin, Reason, Refused, Registers, Session, Stack, StackEnd,
+    StepProgress, Symbols, ThreadId, Value,
 };
 
 const CODE: u32 = BASE + 0x1000;
@@ -273,7 +273,7 @@ fn a_random_number_is_not_taken_for_the_last_frame() {
             "Sale.Compare:11",
             "Lists.Sort",
             "|Sale.Count:31?",
-            "Sale.Close:41",
+            "|Sale.Close:41?",
             "system",
         ];
         assert_eq!(draw(&stack), expected, "{number:x}");
@@ -336,6 +336,111 @@ fn finds_the_frame_of_a_caller_whose_saved_register_was_overwritten() {
     }
 }
 
+/// Like above, but `Count` has not yet used the place of an older call of
+/// itself, which `Old` made. The frame of that call is nearer.
+#[test]
+fn an_old_frame_behind_an_overwritten_register_is_only_probable() {
+    for number in [0, 5, 0x4141_4141] {
+        let mut scene = Scene::new();
+        let back_to_count = scene.call(COUNT, Some(start_of(COMPARE)));
+        let back_to_close = scene.call(CLOSE, Some(start_of(COUNT)));
+        let back_to_old = scene.call(OLD, Some(start_of(COUNT)));
+        let compare = scene.push(number);
+        scene.push(back_to_count);
+        scene.push(77);
+        scene.push(0);
+        let old = scene.push(0);
+        scene.push(back_to_old);
+        scene.push(33);
+        scene.push(0);
+        let count = scene.push(0);
+        scene.push(back_to_close);
+        let close = scene.push_last_frames();
+        scene.memory.put_word(count, close);
+        scene.memory.put_word(old, close);
+        let (mut session, log) = scene.look(start_of(COMPARE) + 3, compare);
+        let drawn = draw(&session.stack(None).unwrap());
+        // The way back to Count is certain, everything behind it is not.
+        assert_eq!(
+            drawn[..3],
+            ["Sale.Compare:11", "Sale.Count:31?", "|Sale.Old:51?"]
+        );
+        assert!(!session.variables(2).unwrap().is_certain);
+        assert!(!session.variables(3).unwrap().is_certain);
+        // The step waits in Count and has no doubt about it.
+        session.step(How::Out).unwrap();
+        assert!(log.borrow().traps.contains(&Address(back_to_count)));
+        let progress = StepProgress::Going {
+            is_uncertain: false,
+        };
+        assert_eq!(session.step_progress(), Some(progress));
+    }
+}
+
+/// `Sort` has used the register, and an old call of `Count` made by `Old` is
+/// nearer than the real one. Its frame leads to the one of `Close`.
+#[test]
+fn an_old_frame_behind_a_library_shows_no_certain_variables_of_another() {
+    let mut scene = Scene::new();
+    let back_to_sort = scene.call(SORT, Some(start_of(COMPARE)));
+    let back_to_count = scene.call(COUNT, Some(start_of(SORT)));
+    let back_to_close = scene.call(CLOSE, Some(start_of(COUNT)));
+    let back_to_old = scene.call(OLD, Some(start_of(COUNT)));
+    let compare = scene.push(0x4141_4141);
+    scene.push(back_to_sort);
+    scene.push(0);
+    scene.push(back_to_count);
+    scene.push(77);
+    scene.push(0);
+    let old = scene.push(0);
+    scene.push(back_to_old);
+    scene.push(33);
+    scene.push(0);
+    let count = scene.push(0);
+    scene.push(back_to_close);
+    scene.push(44);
+    scene.push(0);
+    let close = scene.push_last_frames();
+    scene.memory.put_word(count, close);
+    scene.memory.put_word(old, close);
+    let (mut session, log) = scene.look(start_of(COMPARE) + 3, compare);
+    let drawn = draw(&session.stack(None).unwrap());
+    let expected = [
+        "Sale.Compare:11",
+        "Lists.Sort",
+        "|Sale.Count:31?",
+        "|Sale.Old:51?",
+        "system",
+    ];
+    assert_eq!(drawn, expected);
+    // 44 belongs to Close.
+    let old = session.variables(3).unwrap();
+    assert_eq!(
+        (&old.locals[0].value, old.is_certain),
+        (&Value::Integer(44), false)
+    );
+    session.step(How::Out).unwrap();
+    assert!(log.borrow().traps.contains(&Address(back_to_count)));
+}
+
+/// Windows has called `Compare` and keeps its own number in the register. Above
+/// lies an older call of `Compare`, which will not come back any more.
+#[test]
+fn a_step_out_doubts_a_caller_found_through_a_number_of_windows() {
+    let mut scene = Scene::new();
+    let back_to_count = scene.call(COUNT, Some(start_of(COMPARE)));
+    scene.push(BACK_TO_SYSTEM);
+    let number = scene.push(5);
+    scene.push(back_to_count);
+    scene.push_last_frames();
+    let (mut session, _) = scene.look(start_of(COMPARE), number);
+    let drawn = draw(&session.stack(None).unwrap());
+    assert_eq!(drawn[..2], ["Sale.Compare:10", "|Sale.Count:31?"]);
+    session.step(How::Out).unwrap();
+    let progress = StepProgress::Going { is_uncertain: true };
+    assert_eq!(session.step_progress(), Some(progress));
+}
+
 /// Something has written over the frame of `Compare`.
 #[test]
 fn a_stack_overwritten_with_zeros_does_not_look_complete() {
@@ -383,34 +488,76 @@ struct Truth {
     item: Option<i32>,
 }
 
+/// Where the thread stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Line,
+    /// Before the procedure has a frame.
+    Beginning,
+    /// It has given its frame back.
+    Return,
+    Library,
+    FramedWindows,
+    Windows,
+}
+
 struct Layout {
     scene: Scene,
-    /// Of `Compare`, where the thread stands.
+    start: Start,
+    instruction: u32,
     frame: u32,
+    /// Old frames lie on the stack, or something has written over the register
+    /// that the first procedure keeps for its caller.
+    is_misleading: bool,
     truth: Vec<Truth>,
+    /// Where each call but the first comes back to.
+    returns: Vec<u32>,
     /// A number in the register is by chance an address behind bytes that look
     /// like a call. Nothing tells it from a way back.
     has_false_return: bool,
+    /// Below code of Windows without a frame, a number in the register leads by
+    /// chance to an old frame or to one further out. Nothing tells it from the
+    /// frame of that code, see the README.
+    has_false_frame: bool,
     story: String,
 }
 
 /// Builds a stack of known calls. Procedures without a frame leave any number in
 /// the frame register.
-fn build_random_stack(dice: &mut Dice) -> Layout {
+fn build_random_stack(dice: &mut Dice, is_misleading: bool) -> Layout {
     let mut scene = Scene::new();
     let mut truth = Vec::new();
+    let mut returns = Vec::new();
     let mut story = String::new();
+    let start = match dice.roll(8) {
+        0 => Start::Beginning,
+        1 => Start::Return,
+        2 => Start::Library,
+        3 => Start::FramedWindows,
+        4 => Start::Windows,
+        _ => Start::Line,
+    };
+    let (first, instruction) = match start {
+        Start::Line => (COMPARE, start_of(COMPARE) + 3),
+        Start::Beginning => (COMPARE, start_of(COMPARE)),
+        Start::Return => (COMPARE, start_of(COMPARE) + 0x1f),
+        Start::Library => (SORT, start_of(SORT) + 9),
+        Start::FramedWindows | Start::Windows => (WINDOWS, SYSTEM + 0x20),
+    };
+    let is_overwritten = is_misleading && dice.roll(2) == 0;
     // Places that hold the frame register, with the number a procedure without
-    // a frame has put there.
-    let mut saved: Vec<(u32, Option<u32>)> = Vec::new();
+    // a frame has put there. The first one is the register itself.
+    let mut saved: Vec<(u32, Option<u32>)> = vec![(0, None)];
     let mut frames = Vec::new();
-    let mut start = 0;
+    let mut old_returns = Vec::new();
+    let mut has_frameless_windows = false;
+    let mut numbers = Vec::new();
     let mut made: Vec<Made> = Vec::new();
-    let mut callee = COMPARE;
+    let mut callee = first;
     let depth = 2 + dice.roll(5);
     for level in 0..=depth {
         let procedure = match (level, dice.roll(6)) {
-            (0, _) => COMPARE,
+            (0, _) => first,
             // Windows calls an own procedure with a frame.
             (level, _) if level == depth => CLOSE,
             (_, 0) => COUNT,
@@ -419,50 +566,41 @@ fn build_random_stack(dice: &mut Dice) -> Layout {
             (_, 3) => WINDOWS,
             _ => SORT,
         };
+        let is_bare = level == 0 && matches!(start, Start::Beginning | Start::Return);
         // Not every procedure of Windows has a frame either.
         let has_frame = match procedure {
             SORT => false,
+            WINDOWS if level == 0 => start == Start::FramedWindows,
             WINDOWS => dice.roll(2) == 0,
-            _ => true,
+            _ => !is_bare,
         };
-        if procedure == WINDOWS {
-            scene.push(BACK_TO_SYSTEM);
-        } else if level > 0 {
-            // The code of a procedure has room for two such calls and an indirect
-            // one.
-            let direct = (dice.roll(3) > 0).then(|| match callee {
-                WINDOWS => start_of(IMPORT),
-                _ => start_of(callee),
-            });
-            let find = |target| made.iter().find(|call| call.0 == (procedure, target));
-            let is_direct = |call: &&Made| call.0.0 == procedure && call.0.1.is_some();
-            let has_room = made.iter().filter(is_direct).count() < 2;
-            let target = direct.filter(|_| find(direct).is_some() || has_room);
-            let back = match find(target) {
-                Some(call) => call.1,
-                None => {
-                    let back = scene.call(procedure, target);
-                    made.push(((procedure, target), back));
-                    back
-                }
+        has_frameless_windows |= procedure == WINDOWS && !has_frame;
+        if level > 0 {
+            let back = match procedure {
+                WINDOWS => BACK_TO_SYSTEM,
+                _ => pick_call(&mut scene, dice, &mut made, procedure, callee),
             };
             scene.push(back);
+            returns.push(back);
         }
-        for _ in 0..dice.roll(4) {
-            let word = [0, 0, 5, 0x1234_5678][dice.roll(4) as usize];
-            scene.push(word);
+        let words = if is_bare { 0 } else { dice.roll(4) };
+        for _ in 0..words {
+            if is_misleading && dice.roll(4) == 0 {
+                // What an older call has left.
+                let next = scene.slot + 4 * dice.roll(24);
+                scene.push([0, 5, next, next][dice.roll(4) as usize]);
+                old_returns.push(scene.push(0));
+            } else {
+                scene.push([0, 0, 5, 0x1234_5678][dice.roll(4) as usize]);
+            }
         }
-        let item = i32::try_from(1000 + level).unwrap();
         if has_frame {
             scene.push(1000 + level);
             scene.push(0);
             let frame = scene.push(0);
             frames.push(frame);
             saved.push((frame, None));
-            if level == 0 {
-                start = frame;
-            }
-        } else if dice.roll(3) > 0 {
+        } else if !is_bare && dice.roll(3) > 0 {
             // It keeps the register for its caller and uses it for itself.
             let number = match dice.roll(6) {
                 0 => 0,
@@ -472,30 +610,30 @@ fn build_random_stack(dice: &mut Dice) -> Layout {
                 4 => TOP + 0x8000 + 4 * dice.roll(0x40),
                 _ => CODE + 4 * dice.roll(0x40),
             };
-            if let Some(last) = saved.last_mut() {
-                last.1 = Some(number);
-            }
+            saved.last_mut().unwrap().1 = Some(number);
+            numbers.push(number);
             let place = scene.push(0);
             saved.push((place, None));
         }
         story += &format!(" {procedure}");
+        let name = match procedure {
+            COMPARE => "Sale.Compare",
+            SORT => "Lists.Sort",
+            COUNT => "Sale.Count",
+            CLOSE => "Sale.Close",
+            OLD => "Sale.Old",
+            LOOP => "Forms.Run",
+            _ => "system",
+        };
+        let has_item = has_frame && name.starts_with("Sale.");
         truth.push(Truth {
-            name: [
-                "Sale.Compare",
-                "Lists.Sort",
-                "Sale.Count",
-                "Sale.Close",
-                "Sale.Old",
-                "",
-                "Forms.Run",
-                "system",
-            ][procedure as usize]
-                .to_owned(),
-            item: (has_frame && procedure != LOOP && procedure != WINDOWS).then_some(item),
+            name: name.to_owned(),
+            item: has_item.then_some(i32::try_from(1000 + level).unwrap()),
         });
         callee = procedure;
     }
     scene.push(BACK_TO_SYSTEM);
+    returns.push(BACK_TO_SYSTEM);
     let last = scene.push(0);
     scene.push(0);
     frames.push(last);
@@ -503,29 +641,86 @@ fn build_random_stack(dice: &mut Dice) -> Layout {
         name: "system".to_owned(),
         item: None,
     });
+    let pick_return = |dice: &mut Dice| made[dice.roll(9) as usize % made.len()].1;
     // The stack of another thread is full of zeros and of the same addresses.
     for place in 0..0x40 {
         let word = match place % 2 {
             0 => 0,
-            _ => made[dice.roll(9) as usize % made.len()].1,
+            _ => pick_return(dice),
         };
         scene.memory.put_word(TOP + 0x8000 + 4 * place, word);
     }
+    for place in old_returns {
+        let back = pick_return(dice);
+        scene.memory.put_word(place, back);
+        story += &format!(" old [{place:x}]={back:x}");
+    }
+    let mut frame = 0;
     let mut has_false_return = false;
-    for (place, number) in saved {
-        has_false_return |= number.is_some_and(|number| scene.looks_like_a_return(number));
+    for (index, (place, number)) in saved.into_iter().enumerate() {
         let real = *frames.iter().find(|frame| **frame > place).unwrap();
-        let number = number.unwrap_or(real);
-        scene.memory.put_word(place, number);
+        let mut number = number.unwrap_or(real);
+        if index == 1 && start == Start::Line && is_overwritten {
+            number = [0, 5, 0x4141_4141][dice.roll(3) as usize];
+        }
+        has_false_return |= scene.looks_like_a_return(number);
+        match place {
+            0 => frame = number,
+            _ => scene.memory.put_word(place, number),
+        }
         story += &format!(" [{place:x}]={number:x}/{real:x}");
     }
+    if start == Start::Return {
+        scene.memory.put(instruction, &[0xc3]);
+    }
+    // A way back behind the word that the number leads to makes a frame of it.
+    let is_false_frame = |number: &u32| {
+        let is_on_stack = (TOP..TOP + 0x1000).contains(number);
+        let back = scene.memory.get(number.wrapping_add(4), 4);
+        is_on_stack
+            && back.is_some_and(|back| {
+                let back = u32::from_le_bytes(back.try_into().unwrap());
+                back == BACK_TO_SYSTEM || scene.looks_like_a_return(back)
+            })
+    };
+    let has_false_frame = has_frameless_windows && numbers.iter().any(is_false_frame);
     Layout {
         scene,
-        frame: start,
+        start,
+        instruction,
+        frame,
+        is_misleading,
         truth,
+        returns,
         has_false_return,
+        has_false_frame,
         story,
     }
+}
+
+/// Returns the address behind a call that leads to `callee`, directly or not.
+fn pick_call(
+    scene: &mut Scene,
+    dice: &mut Dice,
+    made: &mut Vec<Made>,
+    caller: u32,
+    callee: u32,
+) -> u32 {
+    let direct = (dice.roll(3) > 0).then(|| match callee {
+        WINDOWS => start_of(IMPORT),
+        _ => start_of(callee),
+    });
+    let find = |target| made.iter().find(|call| call.0 == (caller, target));
+    let is_direct = |call: &&Made| call.0.0 == caller && call.0.1.is_some();
+    // The code of a procedure has room for two such calls and an indirect one.
+    let has_room = made.iter().filter(is_direct).count() < 2;
+    let target = direct.filter(|_| find(direct).is_some() || has_room);
+    if let Some(call) = find(target) {
+        return call.1;
+    }
+    let back = scene.call(caller, target);
+    made.push(((caller, target), back));
+    back
 }
 
 /// Answers show calls inside Windows as one. The stack does not tell when a
@@ -584,51 +779,110 @@ fn find_lie(session: &Session<Script>, stack: &Stack, truth: &[Truth]) -> Option
     (!is_whole).then_some(stack.calls.len())
 }
 
-/// Whether every shown variable is of a call of the same procedure.
-fn has_own_variables(session: &Session<Script>, stack: &Stack, truth: &[Truth]) -> bool {
-    let own = stack.calls.iter().filter_map(|call| match &call.code {
-        Code::Own(place) => Some(&place.procedure),
-        _ => None,
-    });
-    own.enumerate().all(|(index, name)| {
-        let variables = session.variables(index + 1).unwrap();
-        let Value::Integer(value) = variables.locals[0].value else {
-            return true;
+/// Finds the first shown variable that belongs to another procedure and is not
+/// even called probable.
+fn find_foreign_variable(
+    session: &Session<Script>,
+    stack: &Stack,
+    truth: &[Truth],
+    counts_probable: bool,
+) -> Option<usize> {
+    let mut frame = 0;
+    stack.calls.iter().position(|call| {
+        let Code::Own(place) = &call.code else {
+            return false;
         };
-        let is_true = |call: &Truth| call.item == Some(value) && call.name == *name;
-        truth.iter().any(is_true)
+        frame += 1;
+        let variables = session.variables(frame).unwrap();
+        let Value::Integer(value) = variables.locals[0].value else {
+            return false;
+        };
+        let is_true = |call: &Truth| call.item == Some(value) && call.name == place.procedure;
+        (variables.is_certain || counts_probable) && !truth.iter().any(is_true)
     })
 }
 
-/// The rule for every stack: it is complete or shows where it may not be.
+fn is_behind_gap(stack: &Stack, index: usize) -> bool {
+    let mut calls = stack.calls.iter().take(index + 1);
+    calls.any(|call| call.follows_gap)
+}
+
+/// Reads a number from the environment to run more rounds or other ones.
+fn read_number(name: &str, usual: u64) -> u64 {
+    std::env::var(name).map_or(usual, |number| number.parse().unwrap())
+}
+
+/// The rule for every stack: it is complete or shows where it may not be. What
+/// is false stands behind a sign. Old frames may mislead further than numbers
+/// in the register, so they have weaker conditions of their own.
 #[test]
 fn a_random_stack_is_complete_or_says_so() {
-    const ROUNDS: u32 = 500;
     // Only these have shown a frame of an older call and two ways back in a row.
-    const RARE: [u32; 2] = [8132, 17216];
-    let (mut complete, mut misled) = (0, 0);
-    for round in (0..ROUNDS).chain(RARE) {
-        let mut dice = Dice((u64::from(round) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let layout = build_random_stack(&mut dice);
+    const RARE: [u64; 2] = [13592, 27948];
+    let rounds = read_number("ROUNDS", 500);
+    let seed = read_number("SEED", 0);
+    let (mut plain, mut complete, mut misled, mut unmarked) = (0, 0, 0, 0);
+    for round in (seed..seed + rounds).chain(RARE) {
+        let mut dice = Dice((round + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let layout = build_random_stack(&mut dice, round % 2 == 1);
         let truth = &layout.truth;
-        let (session, _) = layout.scene.look(start_of(COMPARE) + 3, layout.frame);
+        let (mut session, log) = layout.scene.look(layout.instruction, layout.frame);
         let stack = session.stack(None).unwrap();
         let shown = draw(&stack);
         let story = format!("{round}: {shown:?} {:?}, true:{}", stack.end, layout.story);
-        assert!(has_own_variables(&session, &stack, truth), "{story}");
-        let Some(lie) = find_lie(&session, &stack, truth) else {
-            complete += u32::from(stack.end == StackEnd::Complete && shown.len() == truth.len());
-            continue;
+        let lie = find_lie(&session, &stack, truth);
+        let is_marked = |index: usize| {
+            let mut before = stack.calls.iter().take(index + 1);
+            before.any(|call| call.follows_gap || !call.is_certain)
         };
-        // Here a call that does not exist may appear, but only behind a gap.
-        assert!(layout.has_false_return, "{story}");
-        let mut before = stack.calls.iter().take(lie + 1);
-        assert!(before.any(|call| call.follows_gap), "{story}");
-        misled += 1;
+        // A certain variable of another procedure needs a gap before it, and
+        // without old frames there is none at all.
+        let foreign = find_foreign_variable(&session, &stack, truth, !layout.is_misleading);
+        let is_foreign_honest =
+            foreign.is_none_or(|index| layout.is_misleading && is_behind_gap(&stack, index));
+        if !(lie.is_none_or(is_marked) && is_foreign_honest) {
+            assert!(layout.has_false_frame, "{story}");
+            unmarked += 1;
+            continue;
+        }
+        if layout.is_misleading {
+            continue;
+        }
+        plain += 1;
+        if let Some(lie) = lie {
+            // Here a call that does not exist may appear, but only behind a gap.
+            assert!(layout.has_false_return, "{story}");
+            assert!(is_behind_gap(&stack, lie), "{story}");
+            misled += 1;
+        } else {
+            complete += u64::from(stack.end == StackEnd::Complete && shown.len() == truth.len());
+        }
+        if matches!(layout.start, Start::Line | Start::Beginning | Start::Return) {
+            // A step out does not wait in an own caller further out only.
+            session.step(How::Out).unwrap();
+            let traps = log.borrow().traps.clone();
+            let callers = truth.iter().skip(1).zip(&layout.returns);
+            let mut own = callers.filter(|(call, _)| call.name.starts_with("Sale."));
+            let mut waits = own
+                .by_ref()
+                .map(|(_, back)| traps.contains(&Address(*back)));
+            let nearest = waits.next().unwrap();
+            assert!(nearest || !waits.any(|waits| waits), "{story}");
+        }
     }
+    assert!(
+        unmarked * 1000 <= rounds,
+        "{unmarked} of {rounds} give no sign"
+    );
     // Always saying that something is missing would not help.
-    assert!(complete * 4 > ROUNDS * 3, "only {complete} are complete");
-    assert!(misled * 100 <= ROUNDS, "{misled} show a false call");
+    assert!(
+        complete * 3 > plain * 2,
+        "only {complete} of {plain} are complete"
+    );
+    assert!(
+        misled * 100 <= plain,
+        "{misled} of {plain} show a false call"
+    );
 }
 
 #[test]
@@ -782,7 +1036,7 @@ fn finds_a_frame_when_the_register_was_used_for_something_else() {
     let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(
         drawn,
-        ["Lists.Sort", "|Sale.Count:31?", "Sale.Close:41", "system"]
+        ["Lists.Sort", "|Sale.Count:31?", "|Sale.Close:41?", "system"]
     );
     let count = session.variables(1).unwrap();
     assert_eq!(count.locals[0].value, Value::Integer(33));
@@ -805,7 +1059,7 @@ fn an_unproven_frame_shows_no_variables() {
     scene.memory.put_word(count, close);
     let (session, _) = scene.look(start_of(SORT) + 9, message);
     let drawn = draw(&session.stack(None).unwrap());
-    let expected = ["Lists.Sort", "|Sale.Count:31?", "|Sale.Close:41", "system"];
+    let expected = ["Lists.Sort", "|Sale.Count:31?", "|Sale.Close:41?", "system"];
     assert_eq!(drawn, expected);
     let count = session.variables(1).unwrap();
     assert_eq!(count.place.procedure, "Sale.Count");

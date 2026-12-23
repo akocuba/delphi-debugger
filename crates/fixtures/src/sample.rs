@@ -7,7 +7,7 @@ use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
 
 const MARK: &[u8] = b"DELPHI-DBG-TEST:";
 /// The length of the table behind the mark.
-const WORDS: usize = 29;
+const WORDS: usize = 47;
 pub const SAMPLE_FILE: &str = "Sample.pas";
 pub const SAMPLE_CLASS: &str = "@Sample@TSample";
 
@@ -44,6 +44,18 @@ impl SampleLines {
     pub const LOOP: u16 = 71;
     pub const LOOP_LEVEL: u16 = 72;
     pub const SPIN_END: u16 = 73;
+    /// `begin` of `Sample.TSample.Outer`, which calls `Older` and then `Keep`.
+    pub const OUTER: u16 = 80;
+    /// `begin` of `Sample.TSample.Older`, which calls `Keep` too.
+    pub const OLDER: u16 = 85;
+    pub const OLDER_CALL: u16 = 86;
+    /// `begin` of `Sample.TSample.Keep`, which calls `Smash` the second time.
+    pub const KEEP: u16 = 90;
+    pub const KEEP_CALL: u16 = 91;
+    /// `begin` of `Sample.TSample.Smash`, which writes over the kept register.
+    pub const SMASH: u16 = 95;
+    pub const SMASHED: u16 = 97;
+    pub const SMASH_END: u16 = 98;
 }
 
 /// Returns the sample with debug information, or `None` if it has no table.
@@ -61,6 +73,12 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     let [rest, line61, line62, rest_length] = [word(20)?, word(21)?, word(22)?, word(23)?];
     let [spin, line71, line72, line73, spin_length] =
         [word(24)?, word(25)?, word(26)?, word(27)?, word(28)?];
+    let [outer, line81, line82, line83, outer_length] =
+        [word(29)?, word(30)?, word(31)?, word(32)?, word(33)?];
+    let [older, line86, line87, older_length] = [word(34)?, word(35)?, word(36)?, word(37)?];
+    let [keep, line91, line92, keep_length] = [word(38)?, word(39)?, word(40)?, word(41)?];
+    let [smash, line96, line97, line98, smash_length] =
+        [word(42)?, word(43)?, word(44)?, word(45)?, word(46)?];
     let code = u32::try_from(mark + MARK.len() + 4 * WORDS).ok()?;
     let sections = read_sections(sample)?;
     let find = |matches: &dyn Fn(&Section) -> bool| {
@@ -162,6 +180,46 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         locals: &[("Depth", -4, INTEGER), ("Rounds", -8, INTEGER)],
         registers: &[],
     });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Outer$qqrv",
+        section: text,
+        distance: start + outer,
+        length: outer_length,
+        frame_start: line81,
+        frame_end: line83,
+        locals: &[("Item", -4, INTEGER)],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Older$qqrv",
+        section: text,
+        distance: start + older,
+        length: older_length,
+        frame_start: line86,
+        frame_end: line87,
+        locals: &[],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Keep$qqrv",
+        section: text,
+        distance: start + keep,
+        length: keep_length,
+        frame_start: line91,
+        frame_end: line92,
+        locals: &[("Item", -4, INTEGER)],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Smash$qqrv",
+        section: text,
+        distance: start + smash,
+        length: smash_length,
+        frame_start: line96,
+        frame_end: line98,
+        locals: &[],
+        registers: &[],
+    });
     info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
     info.line(text, start, SampleLines::BEGIN);
     info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
@@ -184,6 +242,20 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     info.line(text, start + spin + line71, SampleLines::LOOP);
     info.line(text, start + spin + line72, SampleLines::LOOP_LEVEL);
     info.line(text, start + spin + line73, SampleLines::SPIN_END);
+    info.line(text, start + outer, SampleLines::OUTER);
+    info.line(text, start + outer + line81, SampleLines::OUTER + 1);
+    info.line(text, start + outer + line82, SampleLines::OUTER + 2);
+    info.line(text, start + outer + line83, SampleLines::OUTER + 3);
+    info.line(text, start + older, SampleLines::OLDER);
+    info.line(text, start + older + line86, SampleLines::OLDER + 1);
+    info.line(text, start + older + line87, SampleLines::OLDER + 2);
+    info.line(text, start + keep, SampleLines::KEEP);
+    info.line(text, start + keep + line91, SampleLines::KEEP + 1);
+    info.line(text, start + keep + line92, SampleLines::KEEP + 2);
+    info.line(text, start + smash, SampleLines::SMASH);
+    info.line(text, start + smash + line96, SampleLines::SMASH + 1);
+    info.line(text, start + smash + line97, SampleLines::SMASH + 2);
+    info.line(text, start + smash + line98, SampleLines::SMASH + 3);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

@@ -42,6 +42,24 @@ global_asm!(
     ".long 72f - _sample_spin",
     ".long 73f - _sample_spin",
     ".long 74f - _sample_spin",
+    ".long _sample_outer - _sample_compute",
+    ".long 81f - _sample_outer",
+    ".long 82f - _sample_outer",
+    ".long 83f - _sample_outer",
+    ".long 84f - _sample_outer",
+    ".long _sample_older - _sample_compute",
+    ".long 86f - _sample_older",
+    ".long 87f - _sample_older",
+    ".long 88f - _sample_older",
+    ".long _sample_keep - _sample_compute",
+    ".long 91f - _sample_keep",
+    ".long 92f - _sample_keep",
+    ".long 93f - _sample_keep",
+    ".long _sample_smash - _sample_compute",
+    ".long 96f - _sample_smash",
+    ".long 97f - _sample_smash",
+    ".long 98f - _sample_smash",
+    ".long 99f - _sample_smash",
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
@@ -185,6 +203,62 @@ global_asm!(
     "pop ebp",
     "ret",
     "74:",
+    ".globl _sample_outer",
+    "_sample_outer:", // line 80: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push 44",
+    "81:", // Older
+    "call _sample_older",
+    "82:", // Keep(33)
+    "mov edx, 33",
+    "call _sample_keep",
+    "83:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "84:",
+    "_sample_older:", // line 85: begin
+    "push ebp",
+    "mov ebp, esp",
+    "add esp, -16",
+    "86:", // Keep(77)
+    "mov edx, 77",
+    "call _sample_keep",
+    "87:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "88:",
+    "_sample_keep:", // line 90: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "add esp, -64", // an array that nothing has filled yet
+    "91:",          // if Item <> 77 then Smash
+    "cmp dword ptr [ebp-4], 77",
+    "je 92f",
+    "call _sample_smash",
+    "92:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "93:",
+    "_sample_smash:", // line 95: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push dword ptr [ebp]",
+    "96:", // Items[High(Items) + 1] := 5
+    "mov dword ptr [ebp], 5",
+    "97:", // Inc(Level)
+    "lock inc dword ptr [_sample_level]",
+    "98:", // end, repaired so that the program can go on
+    "mov ecx, [ebp-4]",
+    "mov [ebp], ecx",
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "99:",
     ".data",
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
@@ -248,6 +322,7 @@ unsafe extern "C" {
     fn sample_descend();
     fn sample_rest();
     fn sample_spin();
+    fn sample_outer();
     static sample_ready: AtomicU32;
     static sample_register: AtomicU32;
 }
@@ -307,6 +382,19 @@ pub fn spin(depth: i32, rounds: u32) {
             procedure = sym sample_spin,
             inlateout("edx") depth => _,
             inlateout("eax") rounds => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Calls a procedure twice. The second time the frame of the first call is still
+/// on the stack, and the register that was kept for the procedure is overwritten.
+pub fn overwrite() {
+    // SAFETY: as in [`compute`]. The register is repaired before it is used.
+    unsafe {
+        asm!(
+            "call {procedure}",
+            procedure = sym sample_outer,
             clobber_abi("C"),
         );
     }

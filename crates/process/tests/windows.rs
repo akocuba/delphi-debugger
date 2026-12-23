@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
 use process::{AttachError, WindowsProgram, find, find_name};
 use session::{
-    Address, Debuggee, End, Ending, ExeIdentity, How, Memory, Origin, Session, StackEnd, State,
-    StepNote, StepProgress, StopReason, Symbols, Value,
+    Address, Code, Debuggee, End, Ending, ExeIdentity, How, Memory, Origin, Session, StackEnd,
+    State, StepNote, StepProgress, StopReason, Symbols, Value,
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -806,7 +806,57 @@ fn finds_the_caller_behind_any_number_in_the_register() {
         step(&mut session, How::Out);
         assert_eq!(line(&session), SampleLines::APPLY, "{mode}");
         assert_eq!(value(&session, "Amount"), Value::Integer(21), "{mode}");
+        // The same from the end of the procedure.
+        session.end(End::AsFound).unwrap();
+        let mut session = stand_at(&mut running, SampleLines::END);
+        step(&mut session, How::Over);
+        assert_eq!(line(&session), SampleLines::APPLY, "{mode}");
         session.end(End::AsFound).unwrap();
         assert_eq!(running.finish(), 7);
     }
+}
+
+/// `Smash` has written over the register that it keeps for `Keep`. The frame of
+/// an older call of `Keep`, made by `Older`, is still on the stack.
+#[test]
+fn an_overwritten_register_and_an_old_frame_make_no_certain_caller() {
+    let mut running = Running::new("overwrite");
+    for how in [How::Out, How::Over] {
+        let mut session = stand_at(&mut running, SampleLines::SMASHED);
+        let calls = session.stack(None).unwrap().calls;
+        let own: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match &call.code {
+                Code::Own(place) => Some((place.line, call.is_certain, call.follows_gap)),
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        let expected = [
+            (u32::from(SampleLines::SMASHED), true, false),
+            (u32::from(SampleLines::KEEP_CALL), false, false),
+            // Has ended long ago.
+            (u32::from(SampleLines::OLDER_CALL), false, true),
+        ];
+        assert_eq!(own, expected);
+        let keep = session.variables(2).unwrap();
+        assert_eq!(
+            (&keep.locals[0].value, keep.is_certain),
+            (&Value::Integer(77), false)
+        );
+        if how == How::Over {
+            assert_eq!(step(&mut session, how), None);
+            assert_eq!(line(&session), SampleLines::SMASH_END);
+        }
+        session.step(how).unwrap();
+        let progress = StepProgress::Going {
+            is_uncertain: false,
+        };
+        assert_eq!(session.step_progress(), Some(progress));
+        wait_for_change(&mut session);
+        assert_eq!(line(&session), SampleLines::KEEP_CALL);
+        assert_eq!(value(&session, "Item"), Value::Integer(33));
+        session.end(End::AsFound).unwrap();
+    }
+    assert_eq!(running.finish(), 7);
 }

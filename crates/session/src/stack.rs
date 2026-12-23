@@ -36,6 +36,9 @@ pub struct Call {
     pub is_certain: bool,
     /// Something may be missing between the previous call and this one.
     pub follows_gap: bool,
+    /// Something led straight to it, even if that was only a probable frame.
+    /// Otherwise its address just lies on the stack.
+    pub(crate) is_linked: bool,
     /// Where its variables are, if that is known.
     pub(crate) frame: Option<Address>,
     /// An address inside the instruction that runs now or made the call.
@@ -95,12 +98,14 @@ struct Found {
     frame: Option<Address>,
     /// Whether that frame certainly belongs to the caller.
     is_proven: bool,
+    /// That frame may be the one of an older call.
+    is_guessed: bool,
 }
 
 /// Where a thread may come back to own code.
 #[derive(Clone)]
 pub(crate) struct Callers {
-    /// Ordered by their place on the stack. At most the last one is certain.
+    /// Ordered by their place on the stack.
     pub own: Vec<Return>,
     /// A library procedure further out. Back there, nothing in `own` is left.
     pub last: Option<Return>,
@@ -113,13 +118,14 @@ pub(crate) struct Return {
     /// The address behind the call.
     pub at: Address,
     pub slot: Address,
-    pub is_certain: bool,
+    /// See [`Call::is_linked`].
+    pub is_linked: bool,
 }
 
 /// Which of the callers a thread has come back to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Arrival {
-    Certain,
+    Linked,
     Probable,
     Last,
 }
@@ -133,7 +139,7 @@ impl Callers {
     pub fn arrive(&self, at: Address, stack: Address) -> Option<Arrival> {
         let is_here = |place: &&Return| place.at == at && stack > place.slot;
         match self.own.iter().find(is_here) {
-            Some(place) if place.is_certain => Some(Arrival::Certain),
+            Some(place) if place.is_linked => Some(Arrival::Linked),
             Some(_) => Some(Arrival::Probable),
             None => self.last.iter().find(is_here).map(|_| Arrival::Last),
         }
@@ -201,6 +207,9 @@ impl Walker<'_> {
         }
         // Something may be missing before the next call.
         let mut is_lost = false;
+        // The current frame was only found among the words on the stack, so it
+        // may be the one of an older call.
+        let mut is_guessed = false;
         loop {
             if visit(&current.call).is_break() {
                 return None;
@@ -217,6 +226,7 @@ impl Walker<'_> {
                     break;
                 };
                 from = offset(found.slot, 4);
+                is_guessed |= found.is_guessed;
                 is_lost = !found.is_proven;
                 current = found.caller;
                 frame = found.frame.unwrap_or(frame);
@@ -236,9 +246,11 @@ impl Walker<'_> {
             };
             let mut caller = self.describe(back, true);
             caller.call.slot = Some(offset(frame, 4));
-            caller.call.follows_gap = is_lost || !self.can_lead_to(kind, &current);
+            caller.call.is_certain = !is_guessed;
+            caller.call.follows_gap = is_lost || is_guessed || !self.can_lead_to(kind, &current);
             from = offset(frame, 8);
             is_lost = false;
+            is_guessed = false;
             frame = next;
             if self.is_on_stack(from, next) && self.is_frame(next) {
                 caller.own_frame(self, next);
@@ -246,12 +258,13 @@ impl Walker<'_> {
                 && let Some((found, is_proven)) = self.find_frame(&caller, from, None)
             {
                 // A procedure without a frame has used the register.
-                caller.call.is_certain = current.owns_frame;
+                caller.call.is_certain = false;
+                caller.call.is_linked = current.owns_frame;
+                is_guessed = true;
                 caller.own_frame(self, found);
                 frame = found;
                 if !is_proven {
                     caller.call.frame = None;
-                    is_lost = true;
                 }
             }
             current = caller;
@@ -269,20 +282,22 @@ impl Walker<'_> {
             let is_own = filter.accepts(call) && !calls.is_empty();
             calls.push(call.clone());
             if is_own {
-                owners.extend(call.slot.map(|slot| (slot, call.is_certain)));
+                owners.extend(
+                    call.slot
+                        .map(|slot| (slot, call.is_linked, call.is_certain)),
+                );
             }
             match (is_own && call.is_certain) || calls.len() >= MOST_CALLS {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             }
         });
-        let certain = owners.last().filter(|(_, is_certain)| *is_certain);
-        let certain = certain.map(|(slot, _)| *slot);
+        let has_certain = owners.last().is_some_and(|(.., is_certain)| *is_certain);
         // Behind Windows only what the walk has found counts.
         let system = calls.iter().skip(1).find(|call| call.code == Code::System);
         let system = system.and_then(|call| call.slot);
         let end = calls.last().and_then(|call| call.slot);
-        let nearest_end = owners.last().map(|(slot, _)| *slot).or(system).or(end);
+        let nearest_end = owners.last().map(|(slot, ..)| *slot).or(system).or(end);
         let from = match calls.first().and_then(|call| call.frame) {
             Some(frame) => offset(frame, 4),
             None => start.stack,
@@ -290,18 +305,20 @@ impl Walker<'_> {
         let mut own: Vec<Return> = Vec::new();
         let to = nearest_end.map_or(from, |slot| offset(slot, 4));
         // What the walk has found counts at any distance.
-        let known = owners.iter().map(|(slot, _)| *slot);
+        let known = owners.iter().map(|(slot, ..)| *slot);
         let known = known.filter_map(|slot| Some((slot, self.read(slot)?)));
         for (slot, at) in self.read_words(from, to).into_iter().chain(known) {
-            let is_certain = certain == Some(slot);
+            let is_linked = owners
+                .iter()
+                .any(|(own, is_linked, _)| *own == slot && *is_linked);
             let code = self.describe(at, true).call.code;
-            let is_own = matches!(&code, Code::Own(place) if is_certain || !is_main(place));
+            let is_own = matches!(&code, Code::Own(place) if is_linked || !is_main(place));
             // The lowest place on the stack is enough for each address.
             if is_own && self.follows_call(at) && own.iter().all(|known| known.at != at) {
                 own.push(Return {
                     at,
                     slot,
-                    is_certain,
+                    is_linked,
                 });
             }
         }
@@ -312,12 +329,12 @@ impl Walker<'_> {
             is_usable.then(|| Return {
                 at: self.to_address(Rva(call.at.0.wrapping_add(1))),
                 slot,
-                is_certain: true,
+                is_linked: true,
             })
         });
         Callers {
             own,
-            last: last.filter(|_| certain.is_none()),
+            last: last.filter(|_| !has_certain),
             has_gap: calls.iter().any(|call| call.follows_gap),
         }
     }
@@ -359,6 +376,7 @@ impl Walker<'_> {
                 code,
                 is_certain: true,
                 follows_gap: false,
+                is_linked: true,
                 frame: None,
                 at,
                 slot: None,
@@ -426,10 +444,12 @@ impl Walker<'_> {
     fn accept(&self, slot: Address, back: Address, frame: Option<Address>) -> Option<Found> {
         let mut caller = self.describe(back, true);
         caller.call.is_certain = false;
+        caller.call.is_linked = false;
         caller.call.follows_gap = true;
         caller.call.slot = Some(slot);
         let mut owned = frame;
         let mut is_frame_proven = true;
+        let mut is_guessed = false;
         if self.has_frame(&caller) {
             match frame {
                 Some(frame) if self.fits_frame(&caller, frame) => {
@@ -450,6 +470,7 @@ impl Walker<'_> {
                     }
                     owned = Some(frame);
                     is_frame_proven = is_proven;
+                    is_guessed = true;
                 }
             }
         }
@@ -458,6 +479,7 @@ impl Walker<'_> {
             caller,
             frame: owned,
             is_proven: is_frame_proven,
+            is_guessed,
         })
     }
 
@@ -517,10 +539,8 @@ impl Walker<'_> {
     /// calls of the program above them.
     fn is_last_frame(&self, from: Address) -> bool {
         self.memory.find_end(from).is_ok_and(|end| {
-            // Windows leaves only a few words above its last frame.
-            if end > offset(from, SEARCH_LIMIT) {
-                return false;
-            }
+            // Windows leaves only a few words above its last frame, so the limit
+            // of the search is no obstacle.
             let words = self.read_words(from, end);
             let is_read = words.len() == ((end.0 - from.0) / 4) as usize;
             let is_call = |back| self.is_in_program(back) && self.follows_call(back);

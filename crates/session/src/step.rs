@@ -146,11 +146,11 @@ impl ActiveStep {
     fn progress(&self) -> StepProgress {
         let is_uncertain = match &self.goal {
             Goal::Callers(callers) => {
-                !callers.own.is_empty() && callers.own.iter().all(|place| !place.is_certain)
+                !callers.own.is_empty() && callers.own.iter().all(|place| !place.is_linked)
             }
             Goal::AnyLine(line) => {
                 let callers = &line.callers;
-                let has_end = callers.last.is_some() || callers.own.iter().any(|c| c.is_certain);
+                let has_end = callers.last.is_some() || callers.own.iter().any(|c| c.is_linked);
                 line.places.is_empty() && !has_end
             }
             _ => false,
@@ -501,7 +501,7 @@ impl<D: Debuggee> Session<D> {
             }
             Goal::Callers(callers) => {
                 let arrival = callers.arrive(at, registers.stack);
-                let has_missed = arrival == Some(Arrival::Certain) && callers.has_gap;
+                let has_missed = arrival == Some(Arrival::Linked) && callers.has_gap;
                 let note = has_missed.then_some(StepNote::MissedCaller);
                 self.arrive(arrival, at, note)
             }
@@ -524,7 +524,7 @@ impl<D: Debuggee> Session<D> {
         note: Option<StepNote>,
     ) -> Result<(), DebuggeeError> {
         match arrival {
-            Some(Arrival::Certain | Arrival::Probable) => self.finish_step(at, true, note),
+            Some(Arrival::Linked | Arrival::Probable) => self.finish_step(at, true, note),
             Some(Arrival::Last) => {
                 self.debuggee.resume()?;
                 self.lose_step(StepProgress::NoCaller);
