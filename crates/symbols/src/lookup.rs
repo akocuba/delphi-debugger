@@ -146,6 +146,15 @@ impl Symbols {
         })
     }
 
+    /// Whether the frame of the procedure exists here. The same as
+    /// [`Scope::frame_ready`] without describing any variable.
+    pub fn is_frame_ready(&self, at: Rva) -> bool {
+        self.procedure_at(at).is_some_and(|procedure| {
+            let distance = at.0.checked_sub(procedure.start.0);
+            distance.is_some_and(|distance| self.has_frame(procedure, distance))
+        })
+    }
+
     pub fn scope_at(&self, at: Rva) -> Option<Scope> {
         let procedure = self.procedure_at(at)?;
         let distance = at.0.checked_sub(procedure.start.0)?;

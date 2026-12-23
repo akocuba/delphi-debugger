@@ -95,7 +95,8 @@ fn read_symbols(file: &str) -> Symbols {
             distance,
             length: 0x20,
             frame_start: if has_frame { 3 } else { 0 },
-            frame_end: 0x20,
+            // `Old` removes its frame in the last line.
+            frame_end: if index == OLD { 0x10 } else { 0x20 },
             locals: &[],
             registers: &[],
         });
@@ -918,4 +919,83 @@ fn a_long_line_that_windows_does_not_let_go_can_be_repeated() {
         (scene.line(), scene.note()),
         (12, Some(StepNote::RanFreely))
     );
+}
+
+/// The thread already stands at the trap, so a repeated step may not let it
+/// pass.
+#[test]
+fn a_trap_that_could_not_be_examined_is_not_passed() {
+    // Begins a step, and tells the place of its trap and the line it ends in.
+    type Begin = fn(&mut Scene) -> (How, u32, u32, u32);
+    let ways: [Begin; 3] = [
+        |scene| {
+            scene.session.step(How::Out).unwrap();
+            (How::Out, at(COUNT, 13), FRAME + 0x24, 31)
+        },
+        |scene| {
+            wait_in_line(scene, How::Over);
+            (How::Over, at(COMPARE, 0x10), STACK, 12)
+        },
+        |scene| {
+            scene.session.step(How::Over).unwrap();
+            scene.lead(&[(at(COMPARE, 4), STACK)]);
+            scene.turn();
+            scene.lead(&[(at(COMPARE, 0x10), STACK)]);
+            (How::Over, at(COMPARE, 9), STACK, 12)
+        },
+    ];
+    for begin in ways {
+        let mut scene = Scene::in_compare(11);
+        let (how, place, stack, line) = begin(&mut scene);
+        scene.log.borrow_mut().refuses_registers = true;
+        scene.hit(OWN, place, stack);
+        assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+        // It may be refused again.
+        scene.log.borrow_mut().calls.clear();
+        scene.session.step(how).unwrap();
+        assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+        scene.log.borrow_mut().refuses_registers = false;
+        scene.session.step(how).unwrap();
+        scene.turn();
+        assert_eq!(scene.line(), line);
+        assert!(!scene.log.borrow().calls.contains(&"resume"));
+        assert!(scene.has_no_traps());
+    }
+}
+
+/// A deeper call has come by, so the program goes on with all traps.
+#[test]
+fn a_trap_of_a_deeper_call_does_not_end_a_repeated_step() {
+    let mut scene = Scene::in_compare(11);
+    wait_in_line(&mut scene, How::Over);
+    let next = at(COMPARE, 0x10);
+    scene.log.borrow_mut().refuses_registers = true;
+    scene.hit_in(OWN, next, STACK - 0x20, STACK - 8);
+    scene.log.borrow_mut().refuses_registers = false;
+    scene.session.step(How::Over).unwrap();
+    assert_eq!(*scene.session.state(), State::Running);
+    scene.hit(OWN, next, STACK);
+    assert_eq!(scene.line(), 12);
+}
+
+#[test]
+fn a_refused_step_out_to_windows_can_be_repeated() {
+    let mut scene = Scene::new("Sale.pas", &[(FRAME, 0)], 11);
+    scene.log.borrow_mut().refused_resumes = 1;
+    scene.session.step(How::Out).unwrap();
+    assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+    scene.session.step(How::Out).unwrap();
+    assert_eq!(*scene.turn(), State::Running);
+    assert_eq!(scene.session.step_progress(), Some(StepProgress::NoCaller));
+}
+
+/// Behind `pop ebp` only the line of `begin` has no frame, and it belongs to the
+/// next call.
+#[test]
+fn a_long_end_does_not_wait_for_the_next_call() {
+    let mut scene = Scene::in_compare(12);
+    scene.log.borrow_mut().registers = registers(at(OLD, 0x14), STACK, FRAME);
+    wait_in_line(&mut scene, How::Over);
+    let begin = Address(at(OLD, 0));
+    assert!(!scene.log.borrow().traps.contains(&begin));
 }

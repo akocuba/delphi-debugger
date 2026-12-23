@@ -26,7 +26,7 @@ Klient MCP uruchamia serwer z argumentami:
 |---|---|
 | `--program PLIK.exe` | program, który agent może uruchomić lub do którego może się podłączyć. Można powtórzyć |
 | `--sources KATALOG` | źródła, tylko do ostrzeżenia, że plik jest nowszy niż program |
-| `--unattended-seconds 60` | jak długo program może stać, gdy nikt o to nie zapytał |
+| `--unattended-seconds 60` | jak długo program może stać, gdy nikt o to nie zapytał. Nie dotyczy zatrzymania po `start` |
 
 ### Narzędzia
 
@@ -61,7 +61,7 @@ Klient MCP uruchamia serwer z argumentami:
 - **Pauza pokazuje główny wątek**, bo to on obsługuje okna. Pod stosem są inne wątki z naszym kodem.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
-- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
+- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi. Tak samo działa `step`, którego odpowiedź podaje zatrzymanie. Program, który po `start` stoi przed pierwszą instrukcją, czeka bez limitu.
 - **Program na innym koncie, np. usługa**, wymaga debuggera uruchomionego jako administrator.
 
 ## Architektura

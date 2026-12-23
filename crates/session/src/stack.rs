@@ -371,10 +371,7 @@ impl Walker<'_> {
             return false;
         };
         match walked.call.code {
-            Code::Own(_) => {
-                let scope = self.symbols.scope_at(walked.call.at);
-                scope.is_some_and(|scope| scope.frame_ready)
-            }
+            Code::Own(_) => self.symbols.is_frame_ready(walked.call.at),
             // The frame is ready after the first three bytes.
             _ => procedure.builds_frame && walked.call.at.0 >= procedure.start.0.saturating_add(3),
         }

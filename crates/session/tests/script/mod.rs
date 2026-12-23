@@ -28,6 +28,7 @@ pub struct Log {
     pub is_killed: bool,
     pub refused_resumes: u32,
     pub refused_pauses: u32,
+    pub refuses_registers: bool,
     pub detached: Result<Option<u32>, DebuggeeError>,
 }
 
@@ -55,6 +56,7 @@ impl Default for Log {
             is_killed: false,
             refused_resumes: 0,
             refused_pauses: 0,
+            refuses_registers: false,
             detached: Ok(None),
         }
     }
@@ -128,6 +130,12 @@ impl Debuggee for Script {
 
     fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError> {
         let log = self.log.borrow();
+        if log.refuses_registers {
+            return Err(DebuggeeError {
+                operation: "read registers",
+                code: 5,
+            });
+        }
         Ok(match thread {
             ThreadId(8) => log.other,
             _ => log.registers,

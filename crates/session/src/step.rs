@@ -67,6 +67,8 @@ pub(crate) struct ActiveStep {
     /// It has run an instruction, so it may come by a breakpoint again.
     has_moved: bool,
     missed_library: bool,
+    /// The thread stands at this trap, but Windows did not tell more about it.
+    unread_trap: Option<Address>,
     /// How long it has held the other threads.
     walked: Duration,
     /// The highest stack in this line. Whatever the line calls stays below.
@@ -191,6 +193,7 @@ impl<D: Debuggee> Session<D> {
             goal: Goal::Walk,
             has_moved: false,
             missed_library: false,
+            unread_trap: None,
             walked: Duration::ZERO,
             top: registers.stack,
         });
@@ -218,9 +221,30 @@ impl<D: Debuggee> Session<D> {
         step.has_moved = false;
         step.walked = Duration::ZERO;
         let goal = std::mem::replace(&mut step.goal, Goal::Walk);
+        let (thread, unread_trap) = (step.thread, step.unread_trap.take());
         self.begin_step(step);
-        if !matches!(goal, Goal::Walk) {
-            self.run_to(goal);
+        match (goal, unread_trap) {
+            (Goal::Walk, _) => {}
+            (goal, Some(at)) => self.look_at_trap(thread, at, goal),
+            (Goal::Callers(callers), None) => self.run_to_callers(callers),
+            (goal, None) => self.run_to(goal),
+        }
+    }
+
+    /// The thread may already be where the step should end, so it must not run
+    /// before that is known.
+    fn look_at_trap(&mut self, thread: ThreadId, at: Address, goal: Goal) {
+        let looked = self.insert_traps(&goal.traps()).and_then(|()| {
+            if let Some(step) = &mut self.step {
+                step.goal = goal.clone();
+            }
+            self.handle_step_trap(thread, at)
+        });
+        if let Err(error) = looked {
+            if let Some(step) = &mut self.step {
+                step.unread_trap = Some(at);
+            }
+            self.refuse_goal(error, goal);
         }
     }
 
@@ -302,18 +326,16 @@ impl<D: Debuggee> Session<D> {
             return;
         };
         let top = step.top.max(registers.stack);
-        let has_frame = |at| {
-            let scope = self.symbols.scope_at(at);
-            scope.is_some_and(|scope| scope.frame_ready)
-        };
-        let is_framed = has_frame(self.to_rva(registers.instruction, false));
+        let here = self.to_rva(registers.instruction, false);
+        let is_framed = self.symbols.is_frame_ready(here);
         let base = self.debuggee.base().0;
         let is_usable = |place: &StopPlace| {
             let at = Address(base.wrapping_add(place.at.0));
             let mut code = [0];
             // Before the frame exists, a deeper call still has the frame of this
-            // one.
-            has_frame(place.at) == is_framed
+            // one. The beginning belongs to another call in any case.
+            place.at != step.procedure
+                && self.symbols.is_frame_ready(place.at) == is_framed
                 && self
                     .symbols
                     .locate(place.at)
@@ -428,7 +450,7 @@ impl<D: Debuggee> Session<D> {
         }
         match self.debuggee.resume() {
             Ok(()) => self.lose_step(StepProgress::NoCaller),
-            Err(error) => self.refuse_step(error),
+            Err(error) => self.refuse_goal(error, Goal::Callers(callers)),
         }
     }
 
@@ -457,12 +479,13 @@ impl<D: Debuggee> Session<D> {
         thread: ThreadId,
         at: Address,
     ) -> Result<(), DebuggeeError> {
-        let Some(step) = self.step.as_ref().filter(|step| step.thread == thread) else {
+        let Some(step) = self.step.as_mut().filter(|step| step.thread == thread) else {
             return self.debuggee.resume();
         };
         let registers = match self.debuggee.registers(thread) {
             Ok(registers) => registers,
             Err(error) => {
+                step.unread_trap = Some(at);
                 self.refuse_step(error);
                 return Ok(());
             }
