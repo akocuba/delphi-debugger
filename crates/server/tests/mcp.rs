@@ -498,6 +498,35 @@ fn warns_about_sources_newer_than_the_program() {
     assert_contains(&answer, &["Nie sprawdzono"]);
 }
 
+/// tools/check_click.py checks the window that a person opens.
+#[test]
+fn without_arguments_a_client_gets_an_error_at_once() {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_delphi-debugger"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It stays open, so waiting for Enter would never end.
+    let _input = server.stdin.take();
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > end {
+            let _ = server.kill();
+            panic!("it waits");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2));
+    let output = server.wait_with_output().unwrap();
+    let problem = String::from_utf8(output.stderr).unwrap();
+    assert_contains(&problem, &["Podaj co najmniej jeden --program.", "Użycie:"]);
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn check_exe_reports_numbers_without_names() {
     let check = |path: &Path| {

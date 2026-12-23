@@ -1,6 +1,7 @@
 //! Debugger of Delphi Win32 programs for an agent that speaks MCP.
 
 mod check_exe;
+mod clicked;
 mod options;
 mod protocol;
 mod server;
@@ -14,6 +15,11 @@ use std::process::ExitCode;
 use options::Mode;
 
 fn main() -> ExitCode {
+    if std::env::args_os().len() < 2 && clicked::is_opened_by_click() {
+        clicked::explain_and_wait();
+        // A failure would keep the window open in Windows Terminal.
+        return ExitCode::SUCCESS;
+    }
     let mode = match options::parse(std::env::args_os().skip(1)) {
         Ok(mode) => mode,
         Err(problem) => {

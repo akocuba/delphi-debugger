@@ -20,6 +20,8 @@ delphi-debugger.exe check-exe C:\Projekt\Program.exe
 
 Raport zawiera tylko tak, nie i liczby, bez nazw z programu.
 
+Dwuklik na `delphi-debugger.exe` niczego nie debuguje. Otwiera okno z wyjaśnieniem i gotową konfiguracją dla VS Code, które czeka na Enter. Klient MCP i skrypt, który uruchamia plik bez argumentów w swoim oknie lub przez potok, dostają od razu błąd i kod 2. Skrypt, który otwiera mu osobne okno, wygląda jak dwuklik.
+
 Klient MCP uruchamia serwer z argumentami:
 
 | Argument | Znaczenie |
@@ -127,7 +129,7 @@ Potrzebne są Windows, Rust z narzędziami MSVC i Python 3. Wersję Rusta i cel 
 python tools/check.py
 ```
 
-To samo polecenie działa w CI. Sprawdza format, Clippy, granice modułów, `unsafe`, tę tabelę modułów i testy, a na końcu podaje liczbę testów wykonanych i pominiętych. `--deny` dodaje kontrolę licencji i podatności.
+To samo polecenie działa w CI. Sprawdza format, Clippy, granice modułów, `unsafe`, tę tabelę modułów, okno po dwukliku i testy, a na końcu podaje liczbę testów wykonanych i pominiętych. `--deny` dodaje kontrolę licencji i podatności.
 
 Testy nie potrzebują Delphi. Część z nich wymusza odmowy Windows przez opcję `faults` pakietu `process`, której gotowy program nie zawiera. Pozostałe debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
 

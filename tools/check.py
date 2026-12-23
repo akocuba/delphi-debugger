@@ -39,6 +39,7 @@ def main():
         check_readme(),
         run("Win32 sample", ["build", *sample]),
         run_tests(["test", *others]),
+        check_click(),
     ]
     if args.deny:
         results.append(run("Dependency audit", ["deny", "--locked", "check"]))
@@ -112,6 +113,11 @@ def run_tests(command):
     if ignored:
         summary += ": " + "; ".join(ignored)
     return report("Tests", "FAIL" if failed or not passed else "OK", summary)
+
+
+def check_click():
+    code = subprocess.run([sys.executable, ROOT / "tools/check_click.py"], cwd=ROOT).returncode
+    return report("Opening by double click", "FAIL" if code else "OK")
 
 
 def report(label, status, reason=""):

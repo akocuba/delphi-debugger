@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security as security;
+use windows_sys::Win32::System::Console as console;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
 use windows_sys::Win32::System::Memory as memory;
@@ -501,6 +502,14 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
         more = unsafe { list::Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)
+}
+
+/// Whether no other process uses the console window of this one.
+pub fn is_alone_in_console() -> bool {
+    let mut processes = [0; 2];
+    // SAFETY: the array has room for the two entries. Windows returns the number
+    // of all processes also when there are more.
+    unsafe { console::GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 }
 }
 
 pub fn read_start_time(process: &Handle) -> Result<SystemTime, DebuggeeError> {
