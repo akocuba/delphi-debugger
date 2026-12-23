@@ -356,6 +356,9 @@ fn pauses_after_a_single_refusal() {
     assert_eq!(program.threads()[0].0, program.main_thread);
     plan(Call::Unsuspend, 0, 1);
     assert!(program.resume().is_err());
+    // The thread that Windows adds for attaching may be just ending. It cannot be
+    // held any more, but its end is reported.
+    assert_eq!(program.take_events(QUIET), Ok(None));
     // It still counts as stopped, so nothing may run.
     assert_eq!(program.held.len(), program.threads.len());
     program.resume().unwrap();
