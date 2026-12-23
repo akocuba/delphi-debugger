@@ -4,6 +4,7 @@
 //! `Fail` raises an exception the way Delphi does.
 
 use std::arch::{asm, global_asm};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
 
@@ -35,6 +36,11 @@ global_asm!(
     ".long 61f - _sample_rest",
     ".long 62f - _sample_rest",
     ".long 63f - _sample_rest",
+    ".long _sample_spin - _sample_compute",
+    ".long 71f - _sample_spin",
+    ".long 72f - _sample_spin",
+    ".long 73f - _sample_spin",
+    ".long 74f - _sample_spin",
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
@@ -134,6 +140,33 @@ global_asm!(
     "pop ebp",
     "ret",
     "63:",
+    ".globl _sample_spin",
+    "_sample_spin:", // line 70: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "push eax",
+    "71:", // while not Ready and (Rounds > 0) do Dec(Rounds); Spin(Depth - 1)
+    "mov ecx, [ebp-8]",
+    "2:",
+    "cmp dword ptr [_sample_ready], 0",
+    "jne 3f",
+    "dec ecx",
+    "jnz 2b",
+    "3:",
+    "mov edx, [ebp-4]",
+    "test edx, edx",
+    "jz 72f",
+    "dec edx",
+    "mov eax, [ebp-8]",
+    "call _sample_spin",
+    "72:", // Inc(Level)
+    "lock inc dword ptr [_sample_level]",
+    "73:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "74:",
     ".data",
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
@@ -182,6 +215,8 @@ global_asm!(
     ".double 1.5",
     "_sample_level:",
     ".long 0",
+    "_sample_ready:",
+    ".long 0",
     ".text",
 );
 
@@ -192,6 +227,8 @@ unsafe extern "C" {
     fn sample_fail();
     fn sample_descend();
     fn sample_rest();
+    fn sample_spin();
+    static sample_ready: AtomicU32;
 }
 
 /// The code and the number of arguments that Delphi uses.
@@ -234,6 +271,27 @@ pub fn rest() {
             clobber_abi("C"),
         );
     }
+}
+
+/// Goes round in one line until the rounds are over or somebody calls
+/// [`make_ready`], and then calls itself `depth` times. No rounds mean very many.
+pub fn spin(depth: i32, rounds: u32) {
+    // SAFETY: as in [`compute`].
+    unsafe {
+        asm!(
+            "call {procedure}",
+            procedure = sym sample_spin,
+            inlateout("edx") depth => _,
+            inlateout("eax") rounds => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+pub fn make_ready(is_ready: bool) {
+    // SAFETY: the variable has the size of the type and lives as long as the
+    // program.
+    unsafe { &sample_ready }.store(u32::from(is_ready), Ordering::SeqCst);
 }
 
 /// Raises an exception. Returns when somebody has handled it.

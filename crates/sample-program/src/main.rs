@@ -12,14 +12,15 @@
 //! works like `go`, but sends debug messages and starts threads all the time.
 //! `descend` calls a procedure that calls itself before every call. `rest`
 //! needs a second line, for which it waits inside a procedure. `storm-rest`
-//! does both.
+//! does both. `spin` spends many rounds in one line of a procedure that calls
+//! itself. `spin-wait` waits there for another thread, which needs a second line.
 #![windows_subsystem = "windows"]
 
 use std::io::{BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use sample_program::{DELPHI_EXCEPTION, compute, descend, fail, rest};
+use sample_program::{DELPHI_EXCEPTION, compute, descend, fail, make_ready, rest, spin};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, OutputDebugStringA, SEM_FAILCRITICALERRORS,
@@ -89,6 +90,26 @@ fn main() -> ExitCode {
             // Not locked, because the procedure reads too.
             while matches!(std::io::stdin().read_line(&mut String::new()), Ok(1..)) {
                 rest();
+            }
+            compute(21) == 42
+        }
+        "spin" => {
+            announce();
+            std::io::stdin().lock().lines().all(|_| {
+                spin(2, 100_000);
+                compute(21) == 42
+            })
+        }
+        "spin-wait" => {
+            announce();
+            // Not locked, because the other thread reads too.
+            while matches!(std::io::stdin().read_line(&mut String::new()), Ok(1..)) {
+                make_ready(false);
+                std::thread::spawn(|| {
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                    make_ready(true);
+                });
+                spin(0, 0);
             }
             compute(21) == 42
         }

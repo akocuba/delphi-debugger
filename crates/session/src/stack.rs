@@ -114,6 +114,30 @@ pub(crate) struct Return {
     pub is_certain: bool,
 }
 
+/// Which of the callers a thread has come back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    Certain,
+    Probable,
+    Last,
+}
+
+impl Callers {
+    pub fn places(&self) -> impl Iterator<Item = Address> {
+        self.own.iter().chain(&self.last).map(|place| place.at)
+    }
+
+    /// Deeper calls may come by the same address with a lower stack.
+    pub fn arrive(&self, at: Address, stack: Address) -> Option<Arrival> {
+        let is_here = |place: &&Return| place.at == at && stack > place.slot;
+        match self.own.iter().find(is_here) {
+            Some(place) if place.is_certain => Some(Arrival::Certain),
+            Some(_) => Some(Arrival::Probable),
+            None => self.last.iter().find(is_here).map(|_| Arrival::Last),
+        }
+    }
+}
+
 /// Recognizes own calls. The main block does not count when Windows stands
 /// between: the message loop of a Delphi program is there, below everything the
 /// program does.

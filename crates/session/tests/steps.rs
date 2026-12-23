@@ -30,9 +30,10 @@ const CLOSE: u32 = 3;
 const OLD: u32 = 4;
 const MAIN: u32 = 5;
 const HANDLER: u32 = 6;
+const QUICK: u32 = 7;
 
 /// Name, has lines, builds a frame.
-const NAMES: [(&str, bool, bool); 7] = [
+const NAMES: [(&str, bool, bool); 8] = [
     ("@Sale@Compare$qqrv", true, true),
     ("@Lists@Sort$qqrv", false, false),
     ("@Sale@Count$qqrv", true, true),
@@ -40,6 +41,7 @@ const NAMES: [(&str, bool, bool); 7] = [
     ("@Sale@Old$qqrv", true, true),
     ("@Shop@Shop$qqrv", true, true),
     ("@Forms@Handle$qqrv", false, true),
+    ("@Sale@Quick$qqrv", true, false),
 ];
 
 fn at(procedure: u32, distance: u32) -> u32 {
@@ -75,6 +77,9 @@ fn read_code() -> Vec<u8> {
     put(at(OLD, 8), &call(at(OLD, 8), at(SORT, 0)));
     put(at(MAIN, 8), &call(at(MAIN, 8), SYSTEM));
     put(at(HANDLER, 8), &[0xff, 0xd3]);
+    // The program has a trap of its own.
+    put(at(QUICK, 0), &[0xcc]);
+    put(at(QUICK, 0xb), &call(at(QUICK, 0xb), at(QUICK, 0)));
     code
 }
 
@@ -175,10 +180,14 @@ impl Scene {
 
     /// The program runs alone up to a trap.
     fn hit(&mut self, thread: ThreadId, instruction: u32, stack: u32) -> &State {
+        self.hit_in(thread, instruction, stack, FRAME)
+    }
+
+    fn hit_in(&mut self, thread: ThreadId, instruction: u32, stack: u32, frame: u32) -> &State {
         let at = Address(instruction);
         let mut log = self.log.borrow_mut();
         assert!(log.traps.contains(&at), "no trap at {instruction:x}");
-        let now = registers(instruction, stack, FRAME);
+        let now = registers(instruction, stack, frame);
         match thread {
             OWN => log.registers = now,
             _ => log.other = now,
@@ -783,4 +792,130 @@ fn the_end_of_the_program_ends_the_step() {
     scene.log.borrow_mut().events.push_back(event);
     assert!(matches!(scene.turn(), State::Ended(_)));
     assert!(scene.session.step_progress().is_none());
+}
+
+/// A line that goes round until the program runs freely.
+fn wait_in_line(scene: &mut Scene, how: How) {
+    scene.session.step(how).unwrap();
+    assert_eq!(*scene.turn(), State::Running);
+    let calls = &scene.log.borrow().calls;
+    assert_eq!(calls.last(), Some(&"resume"), "the line still holds others");
+    assert_eq!(calls.iter().filter(|call| **call == "resume").count(), 1);
+}
+
+#[test]
+fn a_long_line_ends_in_another_line_of_the_same_call() {
+    for how in [How::Over, How::Into] {
+        let mut scene = Scene::in_compare(11);
+        wait_in_line(&mut scene, how);
+        let going = StepProgress::Going {
+            is_uncertain: false,
+        };
+        assert_eq!(scene.session.step_progress(), Some(going));
+        // Before the frame exists, nobody knows whose call it is.
+        let begin = Address(at(COMPARE, 0));
+        assert!(!scene.log.borrow().traps.contains(&begin));
+        let same_line = Address(at(COMPARE, 3));
+        assert!(!scene.log.borrow().traps.contains(&same_line));
+        // Another thread, and a deeper call from this line.
+        let next = at(COMPARE, 0x10);
+        assert_eq!(*scene.hit(OTHER, next, STACK), State::Running);
+        let deeper = scene.hit_in(OWN, next, STACK - 0x20, STACK - 8);
+        assert_eq!(*deeper, State::Running);
+        scene.hit(OWN, next, STACK);
+        assert_eq!(
+            (scene.line(), scene.note()),
+            (12, Some(StepNote::RanFreely))
+        );
+        assert!(scene.has_no_traps());
+    }
+}
+
+#[test]
+fn a_long_line_without_a_frame_ends_in_the_same_call() {
+    // The deeper call and the caller come by the address of the next line.
+    let words = [
+        // Left from an earlier call.
+        (STACK - 8, at(QUICK, 0x10)),
+        (STACK + 8, at(QUICK, 0x10)),
+    ];
+    for is_caller in [false, true] {
+        let mut scene = Scene::new("Sale.pas", &words, 81);
+        // The step begins while something is on the stack, and later more is.
+        scene.log.borrow_mut().registers = registers(at(QUICK, 3), STACK - 4, FRAME);
+        scene.lead(&[(at(QUICK, 4), STACK), (at(QUICK, 5), STACK - 8)]);
+        wait_in_line(&mut scene, How::Over);
+        let own_trap = Address(at(QUICK, 0));
+        assert!(!scene.log.borrow().traps.contains(&own_trap));
+        let next = at(QUICK, 0x10);
+        assert_eq!(*scene.hit(OWN, next, STACK - 4), State::Running);
+        let stack = if is_caller { STACK + 12 } else { STACK };
+        scene.hit(OWN, next, stack);
+        let line = if is_caller { 81 } else { 82 };
+        assert_eq!(
+            (scene.line(), scene.note()),
+            (line, Some(StepNote::RanFreely))
+        );
+    }
+}
+
+#[test]
+fn a_long_line_may_end_at_the_caller() {
+    let mut scene = Scene::in_compare(12);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 0x16), STACK, FRAME);
+    wait_in_line(&mut scene, How::Over);
+    scene.hit(OWN, at(COUNT, 13), FRAME + 0x24);
+    assert_eq!(
+        (scene.line(), scene.note()),
+        (31, Some(StepNote::RanFreely))
+    );
+    assert!(scene.has_no_traps());
+}
+
+#[test]
+fn a_long_line_ends_like_any_step() {
+    let mut scene = Scene::in_compare(11);
+    wait_in_line(&mut scene, How::Over);
+    let state = scene.session.pause().unwrap();
+    assert!(matches!(state, State::Stopped(stop) if stop.reason == StopReason::Pause));
+    assert!(scene.has_no_traps());
+
+    let mut scene = Scene::in_compare(11);
+    wait_in_line(&mut scene, How::Over);
+    scene.log.borrow_mut().events.push_back(raise(OWN, false));
+    scene.turn();
+    assert!(matches!(scene.session.state(), State::Stopped(stop)
+        if stop.reason == StopReason::Exception));
+    assert!(scene.has_no_traps());
+
+    // The breakpoint stays and counts.
+    let mut scene = Scene::in_compare(11);
+    scene.session.set_breakpoint("Sale.pas", 12).unwrap();
+    wait_in_line(&mut scene, How::Over);
+    scene.hit(OWN, at(COMPARE, 0x10), STACK);
+    assert!(matches!(scene.session.state(), State::Stopped(stop)
+        if matches!(stop.reason, StopReason::Breakpoint { .. })));
+    assert!(!scene.has_no_traps());
+
+    let mut scene = Scene::in_compare(11);
+    wait_in_line(&mut scene, How::Over);
+    scene.session.end(End::Detach).unwrap();
+    assert!(scene.has_no_traps());
+}
+
+#[test]
+fn a_long_line_that_windows_does_not_let_go_can_be_repeated() {
+    let mut scene = Scene::in_compare(11);
+    scene.log.borrow_mut().broken_trap = Some(Address(at(COMPARE, 0x10)));
+    scene.session.step(How::Over).unwrap();
+    scene.turn();
+    assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+    assert!(scene.has_no_traps());
+    scene.log.borrow_mut().broken_trap = None;
+    scene.session.step(How::Over).unwrap();
+    scene.hit(OWN, at(COMPARE, 0x10), STACK);
+    assert_eq!(
+        (scene.line(), scene.note()),
+        (12, Some(StepNote::RanFreely))
+    );
 }

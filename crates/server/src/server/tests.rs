@@ -323,6 +323,20 @@ fn a_program_that_goes_on_late_tells_when() {
     scene.finish();
 }
 
+#[test]
+fn a_step_over_a_long_line_says_that_a_line_may_be_missing() {
+    let mut scene = Scene::at("spin", SampleLines::LOOP);
+    scene.stop();
+    // The line calls the procedure again.
+    ask(&mut scene, "remove_breakpoint", &json!({ "id": 1 }));
+    scene.call("step").unwrap();
+    let step = scene.answer();
+    for part in ["Sample.pas:72", "Krok mógł minąć bliższą linię"] {
+        assert!(step.contains(part), "{step}");
+    }
+    scene.finish();
+}
+
 /// The step was asked before the pause, so its answer notices nothing.
 #[test]
 fn a_pause_in_a_waiting_step_keeps_its_promise() {

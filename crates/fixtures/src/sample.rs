@@ -7,7 +7,7 @@ use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
 
 const MARK: &[u8] = b"DELPHI-DBG-TEST:";
 /// The length of the table behind the mark.
-const WORDS: usize = 24;
+const WORDS: usize = 29;
 pub const SAMPLE_FILE: &str = "Sample.pas";
 pub const SAMPLE_CLASS: &str = "@Sample@TSample";
 
@@ -38,6 +38,12 @@ impl SampleLines {
     pub const REST: u16 = 60;
     pub const WAIT: u16 = 61;
     pub const REST_END: u16 = 62;
+    /// `begin` of `Sample.TSample.Spin`, which calls itself.
+    pub const SPIN: u16 = 70;
+    /// A whole loop and the call.
+    pub const LOOP: u16 = 71;
+    pub const LOOP_LEVEL: u16 = 72;
+    pub const SPIN_END: u16 = 73;
 }
 
 /// Returns the sample with debug information, or `None` if it has no table.
@@ -53,6 +59,8 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     let [descend, line51, line52, line53, descend_length] =
         [word(15)?, word(16)?, word(17)?, word(18)?, word(19)?];
     let [rest, line61, line62, rest_length] = [word(20)?, word(21)?, word(22)?, word(23)?];
+    let [spin, line71, line72, line73, spin_length] =
+        [word(24)?, word(25)?, word(26)?, word(27)?, word(28)?];
     let code = u32::try_from(mark + MARK.len() + 4 * WORDS).ok()?;
     let sections = read_sections(sample)?;
     let find = |matches: &dyn Fn(&Section) -> bool| {
@@ -144,6 +152,16 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         locals: &[],
         registers: &[],
     });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Spin$qqrii",
+        section: text,
+        distance: start + spin,
+        length: spin_length,
+        frame_start: line71,
+        frame_end: line73,
+        locals: &[("Depth", -4, INTEGER), ("Rounds", -8, INTEGER)],
+        registers: &[],
+    });
     info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
     info.line(text, start, SampleLines::BEGIN);
     info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
@@ -162,6 +180,10 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     info.line(text, start + rest, SampleLines::REST);
     info.line(text, start + rest + line61, SampleLines::WAIT);
     info.line(text, start + rest + line62, SampleLines::REST_END);
+    info.line(text, start + spin, SampleLines::SPIN);
+    info.line(text, start + spin + line71, SampleLines::LOOP);
+    info.line(text, start + spin + line72, SampleLines::LOOP_LEVEL);
+    info.line(text, start + spin + line73, SampleLines::SPIN_END);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

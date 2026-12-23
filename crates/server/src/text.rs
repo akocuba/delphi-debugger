@@ -178,6 +178,9 @@ pub fn describe_step_note(note: &StepNote) -> String {
         StepNote::MissedCaller => {
             "Na stosie była luka, bliższy wołający mógł zostać pominięty.".to_owned()
         }
+        StepNote::RanFreely => "Poprzednia linia trwała długo, więc program działał w tym czasie \
+             swobodnie. Krok mógł minąć bliższą linię."
+            .to_owned(),
     }
 }
 

@@ -2,16 +2,23 @@
 //!
 //! A step runs the own procedure one instruction after another. Everything it
 //! calls runs freely up to a trap behind the call, because holding the other
-//! threads that long could hang the program.
+//! threads that long could hang the program. For the same reason a line that
+//! takes too long runs freely up to a trap in any other line.
 
 use std::time::{Duration, Instant};
 
-use symbols::{CodePlace, Rva};
+use symbols::{CodePlace, Rva, StopPlace};
 use values::Address;
 
 use crate::debuggee::Stepped;
-use crate::stack::Callers;
+use crate::stack::{Arrival, Callers};
 use crate::{Debuggee, DebuggeeError, Refused, Registers, Session, State, StopReason, ThreadId};
+
+/// How long one line may hold the other threads. An instruction takes about
+/// 0.05 ms, so usual lines are over long before.
+const LONGEST_WALK: Duration = Duration::from_millis(100);
+/// Programs may have this instruction of their own, and no trap can be there.
+const OWN_TRAP: u8 = 0xcc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -32,6 +39,9 @@ pub enum StepNote {
     NotEntered,
     /// A nearer own caller may have been passed.
     MissedCaller,
+    /// The line took so long that the program ran freely. A nearer line may have
+    /// been passed.
+    RanFreely,
 }
 
 /// A step while the program runs.
@@ -57,6 +67,10 @@ pub(crate) struct ActiveStep {
     /// It has run an instruction, so it may come by a breakpoint again.
     has_moved: bool,
     missed_library: bool,
+    /// How long it has held the other threads.
+    walked: Duration,
+    /// The highest stack in this line. Whatever the line calls stays below.
+    top: Address,
 }
 
 /// What the step does next.
@@ -73,6 +87,33 @@ enum Goal {
     /// The first line of a procedure just called.
     Entry(Address),
     Callers(Callers),
+    AnyLine(AnyLine),
+}
+
+/// Waits for the same call of the procedure in any other line, or for its
+/// callers.
+#[derive(Clone)]
+struct AnyLine {
+    places: Vec<Address>,
+    call: OwnCall,
+    callers: Callers,
+}
+
+/// Tells a call of a procedure from deeper calls of the same one.
+#[derive(Clone, Copy)]
+enum OwnCall {
+    Frame(Address),
+    /// Without a frame deeper calls have a lower stack.
+    Stack(Address),
+}
+
+impl OwnCall {
+    fn is_at(self, registers: Registers) -> bool {
+        match self {
+            OwnCall::Frame(frame) => registers.frame == frame,
+            OwnCall::Stack(top) => registers.stack >= top,
+        }
+    }
 }
 
 impl Goal {
@@ -80,9 +121,12 @@ impl Goal {
         match self {
             Goal::Walk => Vec::new(),
             Goal::Return { at, .. } | Goal::Entry(at) => vec![*at],
-            Goal::Callers(callers) => {
-                let places = callers.own.iter().chain(&callers.last);
-                places.map(|place| place.at).collect()
+            Goal::Callers(callers) => callers.places().collect(),
+            Goal::AnyLine(line) => {
+                // A line may begin right behind the call of a caller.
+                let callers = line.callers.places();
+                let callers = callers.filter(|at| !line.places.contains(at));
+                line.places.iter().copied().chain(callers).collect()
             }
         }
     }
@@ -101,6 +145,11 @@ impl ActiveStep {
         let is_uncertain = match &self.goal {
             Goal::Callers(callers) => {
                 !callers.own.is_empty() && callers.own.iter().all(|place| !place.is_certain)
+            }
+            Goal::AnyLine(line) => {
+                let callers = &line.callers;
+                let has_end = callers.last.is_some() || callers.own.iter().any(|c| c.is_certain);
+                line.places.is_empty() && !has_end
             }
             _ => false,
         };
@@ -142,6 +191,8 @@ impl<D: Debuggee> Session<D> {
             goal: Goal::Walk,
             has_moved: false,
             missed_library: false,
+            walked: Duration::ZERO,
+            top: registers.stack,
         });
         if how == How::Out {
             // The rest of the procedure still belongs to the step.
@@ -165,6 +216,7 @@ impl<D: Debuggee> Session<D> {
     fn repeat_step(&mut self, mut step: ActiveStep) {
         // A breakpoint set here since then has nothing to stop again.
         step.has_moved = false;
+        step.walked = Duration::ZERO;
         let goal = std::mem::replace(&mut step.goal, Goal::Walk);
         self.begin_step(step);
         if !matches!(goal, Goal::Walk) {
@@ -185,6 +237,7 @@ impl<D: Debuggee> Session<D> {
     pub(crate) fn walk(&mut self, wait: Duration) -> Result<(), DebuggeeError> {
         let deadline = Instant::now() + wait;
         while let Some(step) = self.step.as_ref().filter(|step| step.is_walking()) {
+            let started = Instant::now();
             let registers = match self.debuggee.registers(step.thread) {
                 Ok(registers) => registers,
                 Err(error) => {
@@ -209,10 +262,15 @@ impl<D: Debuggee> Session<D> {
                 match self.classify(registers.instruction) {
                     Kind::Skipped(call) => self.pass_call(registers, &call)?,
                     Kind::Return => self.pass_return()?,
+                    Kind::Other if step.walked >= LONGEST_WALK => self.run_to_any_line(registers),
                     Kind::Other => {
                         self.run_instruction()?;
                     }
                 }
+            }
+            if let Some(step) = &mut self.step {
+                step.walked += started.elapsed();
+                step.top = step.top.max(registers.stack);
             }
             if Instant::now() >= deadline {
                 break;
@@ -235,6 +293,54 @@ impl<D: Debuggee> Session<D> {
             Err(error) => self.refuse_step(error),
         }
         Ok(false)
+    }
+
+    /// Lets the program run in the middle of the line. It may wait for another
+    /// thread, or just take long.
+    fn run_to_any_line(&mut self, registers: Registers) {
+        let Some(step) = &self.step else {
+            return;
+        };
+        let top = step.top.max(registers.stack);
+        let has_frame = |at| {
+            let scope = self.symbols.scope_at(at);
+            scope.is_some_and(|scope| scope.frame_ready)
+        };
+        let is_framed = has_frame(self.to_rva(registers.instruction, false));
+        let base = self.debuggee.base().0;
+        let is_usable = |place: &StopPlace| {
+            let at = Address(base.wrapping_add(place.at.0));
+            let mut code = [0];
+            // Before the frame exists, a deeper call still has the frame of this
+            // one.
+            has_frame(place.at) == is_framed
+                && self
+                    .symbols
+                    .locate(place.at)
+                    .is_some_and(|line| is_other_line(&line, &step.line))
+                && self.debuggee.read(at, &mut code).is_ok()
+                && code == [place.code]
+                && place.code != OWN_TRAP
+        };
+        let starts = self.symbols.find_line_starts(step.procedure).into_iter();
+        let places = starts
+            .filter(is_usable)
+            .map(|place| Address(base.wrapping_add(place.at.0)))
+            .collect();
+        // What this line has put on the stack below is no return address.
+        let start = Registers {
+            stack: top,
+            ..registers
+        };
+        let callers = self.walker().find_callers(start, false);
+        self.run_to(Goal::AnyLine(AnyLine {
+            places,
+            call: match is_framed {
+                true => OwnCall::Frame(registers.frame),
+                false => OwnCall::Stack(top),
+            },
+            callers,
+        }));
     }
 
     /// Lets the call run and waits behind it, or in the procedure it calls.
@@ -354,46 +460,56 @@ impl<D: Debuggee> Session<D> {
         let Some(step) = self.step.as_ref().filter(|step| step.thread == thread) else {
             return self.debuggee.resume();
         };
-        let stack = match self.debuggee.registers(thread) {
-            Ok(registers) => registers.stack,
+        let registers = match self.debuggee.registers(thread) {
+            Ok(registers) => registers,
             Err(error) => {
                 self.refuse_step(error);
                 return Ok(());
             }
         };
         match &step.goal {
-            Goal::Return {
-                at: back,
-                stack: own,
-            } if *back == at && stack >= *own => {
+            Goal::Return { at: back, stack } if *back == at && registers.stack >= *stack => {
                 self.walk_on();
-                return Ok(());
+                Ok(())
             }
             Goal::Entry(first) if *first == at => {
                 self.finish_step(at, false, None);
-                return Ok(());
+                Ok(())
             }
             Goal::Callers(callers) => {
-                let is_back = |slot: Address| stack > slot;
-                if let Some(caller) = callers.own.iter().find(|c| c.at == at && is_back(c.slot)) {
-                    let has_missed = caller.is_certain && callers.has_gap;
-                    let note = has_missed.then_some(StepNote::MissedCaller);
-                    self.finish_step(at, true, note);
-                    return Ok(());
-                }
-                if callers
-                    .last
-                    .as_ref()
-                    .is_some_and(|c| c.at == at && is_back(c.slot))
-                {
-                    self.debuggee.resume()?;
-                    self.lose_step(StepProgress::NoCaller);
-                    return Ok(());
-                }
+                let arrival = callers.arrive(at, registers.stack);
+                let has_missed = arrival == Some(Arrival::Certain) && callers.has_gap;
+                let note = has_missed.then_some(StepNote::MissedCaller);
+                self.arrive(arrival, at, note)
             }
-            _ => {}
+            // A caller first: its next line may begin right behind the call.
+            Goal::AnyLine(line) => match line.callers.arrive(at, registers.stack) {
+                None if line.places.contains(&at) && line.call.is_at(registers) => {
+                    self.finish_step(at, false, Some(StepNote::RanFreely));
+                    Ok(())
+                }
+                arrival => self.arrive(arrival, at, Some(StepNote::RanFreely)),
+            },
+            _ => self.debuggee.resume(),
         }
-        self.debuggee.resume()
+    }
+
+    fn arrive(
+        &mut self,
+        arrival: Option<Arrival>,
+        at: Address,
+        note: Option<StepNote>,
+    ) -> Result<(), DebuggeeError> {
+        match arrival {
+            Some(Arrival::Certain | Arrival::Probable) => self.finish_step(at, true, note),
+            Some(Arrival::Last) => {
+                self.debuggee.resume()?;
+                self.lose_step(StepProgress::NoCaller);
+            }
+            // Somebody else came by.
+            None => self.debuggee.resume()?,
+        }
+        Ok(())
     }
 
     fn walk_on(&mut self) {

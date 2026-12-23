@@ -105,6 +105,27 @@ impl Symbols {
         self.skip_entry(procedure, self.line_at(procedure, start)?)
     }
 
+    /// Every place in the procedure where the code of a line begins. One line may
+    /// have several.
+    pub fn find_line_starts(&self, procedure: Rva) -> Vec<StopPlace> {
+        let Some(procedure) = self.procedure_at(procedure) else {
+            return Vec::new();
+        };
+        let is_own = |line: &&Line| {
+            let distance = line.at.0.checked_sub(procedure.start.0);
+            distance.is_some_and(|distance| distance < procedure.length)
+        };
+        let own = self.tables.lines.iter().filter(is_own);
+        own.filter_map(|line| {
+            Some(StopPlace {
+                at: line.at,
+                line: line.number,
+                code: self.code_at(line.at)?,
+            })
+        })
+        .collect()
+    }
+
     /// The source line of an instruction.
     pub fn locate(&self, at: Rva) -> Option<CodePlace> {
         let procedure = self.procedure_at(at)?;

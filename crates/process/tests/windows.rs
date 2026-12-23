@@ -709,6 +709,69 @@ fn a_long_step_ends_when_the_call_comes_back() {
     assert_eq!(running.finish(), 7);
 }
 
+/// Deeper calls pass the next line first.
+#[test]
+fn a_line_with_many_rounds_ends_soon_in_its_own_call() {
+    let mut running = Running::new("spin");
+    let mut session = stand_at(&mut running, SampleLines::LOOP);
+    assert_eq!(value(&session, "Depth"), Value::Integer(2));
+    let started = Instant::now();
+    let note = step(&mut session, How::Over);
+    println!("a line with 100000 rounds took {:?}", started.elapsed());
+    assert_eq!(note, Some(StepNote::RanFreely));
+    assert_eq!(line(&session), SampleLines::LOOP_LEVEL);
+    assert_eq!(value(&session, "Depth"), Value::Integer(2));
+    assert_eq!(step(&mut session, How::Over), None);
+    assert_eq!(line(&session), SampleLines::SPIN_END);
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// Begins a step in a line that waits for another thread, and gives the program
+/// time to run freely.
+fn begin_long_line(session: &mut Session<WindowsProgram>, how: How) {
+    session.step(how).unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(150) {
+        session.turn(Duration::from_millis(20)).unwrap();
+    }
+    assert_eq!(*session.state(), State::Running);
+}
+
+#[test]
+fn a_line_that_waits_for_another_thread_ends_in_the_next_one() {
+    let mut running = Running::new("spin-wait");
+    for how in [How::Over, How::Into] {
+        let mut session = stand_at(&mut running, SampleLines::LOOP);
+        begin_long_line(&mut session, how);
+        running.go();
+        let state = wait_for_change(&mut session);
+        let note = Some(StepNote::RanFreely);
+        assert!(matches!(state, State::Stopped(stop)
+            if matches!(stop.reason, StopReason::Step { note: found, .. } if found == note)));
+        assert_eq!(line(&session), SampleLines::LOOP_LEVEL);
+        session.end(End::AsFound).unwrap();
+    }
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn leaves_the_program_as_it_was_in_the_middle_of_a_long_line() {
+    let mut running = Running::new("spin-wait");
+    let before = read_code(&running);
+    for pauses in [false, true] {
+        let mut session = stand_at(&mut running, SampleLines::LOOP);
+        begin_long_line(&mut session, How::Over);
+        if pauses {
+            assert!(matches!(session.pause().unwrap(), State::Stopped(_)));
+        }
+        assert_eq!(*session.end(End::AsFound).unwrap(), DETACHED);
+        assert_eq!(read_code(&running), before, "pause: {pauses}");
+        running.go();
+    }
+    assert_eq!(running.finish(), 7);
+}
+
 /// Both the step and the threads around it may be anywhere.
 #[test]
 fn detaches_in_the_middle_of_a_step_with_busy_threads() {

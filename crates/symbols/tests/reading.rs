@@ -90,6 +90,17 @@ fn finds_a_line_once_per_procedure() {
 }
 
 #[test]
+fn finds_every_line_of_a_procedure() {
+    let symbols = read_basket();
+    let start = symbols.describe_procedure(Rva(0x1019)).unwrap().start;
+    let starts = symbols.find_line_starts(start);
+    let lines: Vec<_> = starts.iter().map(|place| place.line).collect();
+    assert_eq!(lines, [20, 21, 22, 21, 23]);
+    assert_eq!(starts[1].at, Rva(0x1019));
+    assert!(symbols.find_line_starts(Rva(0)).is_empty());
+}
+
+#[test]
 fn moves_a_begin_line_behind_the_frame_setup() {
     let place = StopPlace {
         at: Rva(0x1019),

@@ -508,7 +508,7 @@ fn check_exe_reports_numbers_without_names() {
     let report = check(sample_exe());
     let expected = [
         "Informacje TD32: tak",
-        "Linie: 17",
+        "Linie: 21",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];
@@ -614,11 +614,14 @@ fn read_code(sample: &Running) -> Vec<u8> {
 /// Neither may wait for the end of the step.
 #[test]
 fn a_running_step_can_be_paused_ended_and_left() {
-    for way in ["pause", "end", "leave"] {
-        let mut sample = Running::in_mode(sample_exe(), "rest");
+    // In a call that waits, and in a loop inside one line.
+    let lines = [("rest", 61), ("spin-wait", 71)];
+    let ways = ["pause", "end", "leave"].map(|way| lines.map(|line| (way, line)));
+    for (way, (mode, line)) in ways.into_iter().flatten() {
+        let mut sample = Running::in_mode(sample_exe(), mode);
         let before = read_code(&sample);
         let mut client = Client::new(sample_exe(), &[]);
-        stand_at(&mut client, &mut sample, 61);
+        stand_at(&mut client, &mut sample, line);
         // Nobody waits for the answer to the step.
         let params = json!({ "name": "step", "arguments": {} });
         client.send(
@@ -642,10 +645,10 @@ fn a_running_step_can_be_paused_ended_and_left() {
             }
         }
         client.leave();
-        assert_eq!(read_code(&sample), before, "{way}");
+        assert_eq!(read_code(&sample), before, "{way} {mode}");
         sample.go();
         drop(sample.0.stdin.take());
-        assert_eq!(sample.finish(), Some(7), "{way}");
+        assert_eq!(sample.finish(), Some(7), "{way} {mode}");
     }
 }
 
