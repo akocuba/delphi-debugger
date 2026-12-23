@@ -15,6 +15,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
+use windows_sys::Win32::System::Memory as memory;
 use windows_sys::Win32::System::ProcessStatus as modules;
 use windows_sys::Win32::System::Threading as threading;
 
@@ -321,6 +322,28 @@ pub fn read_memory(process: &Handle, at: u32, into: &mut [u8]) -> Result<(), Deb
     check(result, "read memory")
 }
 
+/// Returns where the pages around an address end that are used in the same way.
+pub fn find_region_end(process: &Handle, at: u32) -> Result<u32, DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::FindEnd)?;
+    let mut region = memory::MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&region);
+    // SAFETY: `region` is valid for `size` bytes. Windows checks the address.
+    let filled = unsafe {
+        memory::VirtualQueryEx(process.0, at as usize as *const c_void, &mut region, size)
+    };
+    check(i32::from(filled == size), "ask about memory")?;
+    if region.State != memory::MEM_COMMIT {
+        return Err(DebuggeeError {
+            operation: "find memory in use",
+            code: 0,
+        });
+    }
+    let end = (region.BaseAddress as usize as u64).saturating_add(region.RegionSize as u64);
+    // The last page of all ends behind the last address.
+    Ok(u32::try_from(end).unwrap_or(u32::MAX))
+}
+
 /// Replaces one byte of code.
 pub fn write_byte(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeError> {
     #[cfg(any(test, feature = "faults"))]
@@ -508,6 +531,7 @@ pub mod faults {
         /// Fails after the byte is already written.
         FlushCode,
         ReadContext,
+        FindEnd,
         WriteContext,
         Suspend,
         Unsuspend,

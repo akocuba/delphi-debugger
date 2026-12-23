@@ -615,3 +615,27 @@ fn a_failed_instruction_is_reported_instead_of_a_step() {
     assert_eq!(program.detach(), Ok(None));
     sample.finish();
 }
+
+#[test]
+fn finds_the_end_of_a_piece_of_memory() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    sample.go();
+    wait_for_hit(&mut program);
+    let stack = program.registers(program.threads()[0]).unwrap().stack;
+    let end = program.find_end(stack).unwrap();
+    assert!(end > stack && end.0.is_multiple_of(0x1000), "{end:?}");
+    // The whole piece can be read.
+    let mut last = [0];
+    program.read(Address(end.0 - 1), &mut last).unwrap();
+    // The last page of all belongs to Windows, the first one to nobody.
+    for nowhere in [0, u32::MAX] {
+        let end = program.find_end(Address(nowhere));
+        assert!(end.is_err_and(|error| error.0 == Address(nowhere)));
+    }
+    plan(Call::FindEnd, 0, 1);
+    assert!(program.find_end(stack).is_err());
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}

@@ -727,6 +727,11 @@ impl Memory for WindowsProgram {
         }
         Ok(())
     }
+
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable> {
+        let end = win32::find_region_end(&self.process, at.0);
+        end.map(Address).map_err(|_| Unreadable(at))
+    }
 }
 
 impl Debuggee for WindowsProgram {

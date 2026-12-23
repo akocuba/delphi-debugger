@@ -66,7 +66,24 @@ global_asm!(
     "15:",
     "_sample_apply:", // a library: no lines and no frame
     "push ebx",
+    "push ebp",
+    "push 0", // a local record
+    "push 0",
+    // The register for frames may hold anything here.
+    "mov ecx, [_sample_register]",
+    "cmp ecx, 0",
+    "je 3f",
+    "xor ebp, ebp",
+    "cmp ecx, 1",
+    "je 3f",
+    "mov ebp, 5",
+    "cmp ecx, 2",
+    "je 3f",
+    "mov ebp, esp",
+    "3:",
     "call _sample_compute",
+    "add esp, 8",
+    "pop ebp",
     "pop ebx",
     "ret",
     ".globl _sample_total",
@@ -218,6 +235,8 @@ global_asm!(
     ".long 0",
     "_sample_ready:",
     ".long 0",
+    "_sample_register:",
+    ".long 0",
     ".text",
 );
 
@@ -230,6 +249,7 @@ unsafe extern "C" {
     fn sample_rest();
     fn sample_spin();
     static sample_ready: AtomicU32;
+    static sample_register: AtomicU32;
 }
 
 /// The code and the number of arguments that Delphi uses.
@@ -290,6 +310,14 @@ pub fn spin(depth: i32, rounds: u32) {
             clobber_abi("C"),
         );
     }
+}
+
+/// Decides what the library procedure without a frame keeps in the register for
+/// frames: 0 leaves it alone, 1 is zero, 2 a small number and 3 the address of
+/// zeros on the stack.
+pub fn use_register(what: u32) {
+    // SAFETY: as in [`make_ready`].
+    unsafe { &sample_register }.store(what, Ordering::SeqCst);
 }
 
 pub fn make_ready(is_ready: bool) {

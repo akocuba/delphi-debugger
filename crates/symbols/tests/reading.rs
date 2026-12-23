@@ -159,7 +159,11 @@ fn lists_variables_and_hides_the_ones_from_the_compiler() {
 #[test]
 fn knows_where_the_frame_exists() {
     let symbols = read_basket();
-    let is_ready = |at| symbols.scope_at(Rva(at)).unwrap().frame_ready;
+    let is_ready = |at| {
+        let is_ready = symbols.is_frame_ready(Rva(at));
+        assert_eq!(symbols.scope_at(Rva(at)).unwrap().frame_ready, is_ready);
+        is_ready
+    };
     assert!(!is_ready(0x1010));
     assert!(!is_ready(0x1018));
     assert!(is_ready(0x1019));

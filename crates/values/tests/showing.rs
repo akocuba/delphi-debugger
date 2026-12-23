@@ -13,6 +13,10 @@ impl Memory for Pieces {
         into.copy_from_slice(&data);
         Ok(())
     }
+
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable> {
+        Err(Unreadable(at))
+    }
 }
 
 /// Shows what is at address 0x100.

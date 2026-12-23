@@ -1,8 +1,10 @@
 //! A 32-bit program for automatic tests.
 //!
 //! Without arguments it calls the procedure three times and exits with 7.
-//! `go` does the same once for every line on its input. `threads` calls the
-//! procedure 2000 times in each of four threads after the first line. `helper`
+//! `go` does the same once for every line on its input. `go-zero`, `go-small` and
+//! `go-zeros` differ in what the library in between does with the register for
+//! frames. `threads` calls the procedure 2000 times in each of four threads after
+//! the first line. `helper`
 //! starts a second copy of itself, the way browser engines do, and then works
 //! like `go`. `misuse` closes a wrong handle before every call, which only a
 //! debugger turns into an exception. `crash` raises an exception that nobody
@@ -20,7 +22,9 @@ use std::io::{BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use sample_program::{DELPHI_EXCEPTION, compute, descend, fail, make_ready, rest, spin};
+use sample_program::{
+    DELPHI_EXCEPTION, compute, descend, fail, make_ready, rest, spin, use_register,
+};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, OutputDebugStringA, SEM_FAILCRITICALERRORS,
@@ -34,7 +38,13 @@ const WRONG_RESULT: u8 = 1;
 fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let correct = match mode.as_str() {
-        "go" => {
+        "go" | "go-zero" | "go-small" | "go-zeros" => {
+            use_register(match mode.as_str() {
+                "go-zero" => 1,
+                "go-small" => 2,
+                "go-zeros" => 3,
+                _ => 0,
+            });
             announce();
             std::io::stdin().lock().lines().all(|_| compute(21) == 42)
         }

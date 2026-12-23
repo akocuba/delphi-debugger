@@ -29,6 +29,7 @@ pub struct Log {
     pub refused_resumes: u32,
     pub refused_pauses: u32,
     pub refuses_registers: bool,
+    pub refuses_ends: bool,
     pub detached: Result<Option<u32>, DebuggeeError>,
 }
 
@@ -57,6 +58,7 @@ impl Default for Log {
             refused_resumes: 0,
             refused_pauses: 0,
             refuses_registers: false,
+            refuses_ends: false,
             detached: Ok(None),
         }
     }
@@ -73,6 +75,18 @@ impl Memory for Script {
         let data = self.memory.get(at.0, into.len()).ok_or(Unreadable(at))?;
         into.copy_from_slice(&data);
         Ok(())
+    }
+
+    /// Like Windows, but every gap in memory ends a piece.
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable> {
+        if self.log.borrow().refuses_ends || self.memory.get(at.0, 1).is_none() {
+            return Err(Unreadable(at));
+        }
+        let mut end = (at.0 | 0xfff) + 1;
+        while self.memory.get(end, 1).is_some() {
+            end += 0x1000;
+        }
+        Ok(Address(end))
     }
 }
 

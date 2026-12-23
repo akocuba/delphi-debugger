@@ -19,8 +19,6 @@ const SEARCH_LIMIT: u32 = 0x1_0000;
 /// The longest call instruction.
 const CALL_LENGTH: u32 = 7;
 const PAGE: u32 = 4096;
-/// Two frames farther apart than this do not follow each other.
-const LARGEST_STACK: u32 = 0x100_0000;
 /// The main block of a program is there.
 const MAIN_FILE: &str = ".dpr";
 
@@ -95,6 +93,8 @@ struct Found {
     caller: WalkedCall,
     /// The next frame, if it is known.
     frame: Option<Address>,
+    /// Whether that frame certainly belongs to the caller.
+    is_proven: bool,
 }
 
 /// Where a thread may come back to own code.
@@ -199,25 +199,25 @@ impl Walker<'_> {
         if is_return || !self.is_at_return(start) {
             current.own_frame(self, frame);
         }
+        // Something may be missing before the next call.
+        let mut is_lost = false;
         loop {
             if visit(&current.call).is_break() {
                 return None;
             }
             // Procedures without a frame up to the one the frame belongs to.
-            let mut is_lost = false;
             while !current.owns_frame {
                 // Such procedures may use the frame register for something else.
-                // A random number may lead to zeros, which look like the last frame.
-                let known = Some(frame)
-                    .filter(|frame| self.is_on_stack(from, *frame) && self.is_frame(*frame));
+                let known = Some(frame).filter(|frame| self.is_next_frame(from, *frame));
                 let Some(found) = self.find_caller(&current, from, known) else {
                     if known.is_none() {
                         return Some(StackEnd::Broken(frame));
                     }
-                    is_lost = current.procedure.is_some();
+                    is_lost |= current.procedure.is_some();
                     break;
                 };
                 from = offset(found.slot, 4);
+                is_lost = !found.is_proven;
                 current = found.caller;
                 frame = found.frame.unwrap_or(frame);
                 if visit(&current.call).is_break() {
@@ -227,35 +227,34 @@ impl Walker<'_> {
             let (Some(next), Some(back)) = (self.read(frame), self.read(offset(frame, 4))) else {
                 return Some(StackEnd::Broken(frame));
             };
-            if back.0 == 0 {
+            // Windows starts every thread, so zeros end no other procedure.
+            if back.0 == 0 && current.procedure.is_none() {
                 return Some(StackEnd::Complete);
             }
             let Some(kind) = self.read_call(back) else {
-                return Some(match current.procedure {
-                    // Windows starts every thread without an ordinary call.
-                    None => StackEnd::Complete,
-                    Some(_) => StackEnd::Broken(frame),
-                });
+                return Some(StackEnd::Broken(frame));
             };
             let mut caller = self.describe(back, true);
             caller.call.slot = Some(offset(frame, 4));
             caller.call.follows_gap = is_lost || !self.can_lead_to(kind, &current);
-            let goes_on = next > frame;
-            if goes_on && self.is_on_stack(frame, next) {
+            from = offset(frame, 8);
+            is_lost = false;
+            frame = next;
+            if self.is_on_stack(from, next) && self.is_frame(next) {
                 caller.own_frame(self, next);
+            } else if self.has_frame(&caller)
+                && let Some((found, is_proven)) = self.find_frame(&caller, from, None)
+            {
+                // A procedure without a frame has used the register.
+                caller.call.is_certain = current.owns_frame;
+                caller.own_frame(self, found);
+                frame = found;
+                if !is_proven {
+                    caller.call.frame = None;
+                    is_lost = true;
+                }
             }
             current = caller;
-            if !goes_on {
-                if visit(&current.call).is_break() {
-                    return None;
-                }
-                return Some(match next.0 {
-                    0 => StackEnd::Complete,
-                    _ => StackEnd::Broken(frame),
-                });
-            }
-            from = offset(frame, 8);
-            frame = next;
         }
     }
 
@@ -381,6 +380,11 @@ impl Walker<'_> {
         }
     }
 
+    fn is_in_program(&self, back: Address) -> bool {
+        let inside = Rva(back.0.wrapping_sub(1).wrapping_sub(self.base.0));
+        self.symbols.describe_procedure(inside).is_some()
+    }
+
     /// Searches the stack for a return address into the program. The nearest one
     /// whose call leads here wins. An indirect call may lead anywhere, so it
     /// only counts when there is no better one. `frame` is the next frame, if it
@@ -394,8 +398,7 @@ impl Walker<'_> {
         let to = frame.unwrap_or(offset(from, SEARCH_LIMIT));
         let mut indirect = None;
         for (slot, back) in self.read_words(from, to) {
-            let inside = Rva(back.0.wrapping_sub(1).wrapping_sub(self.base.0));
-            if self.symbols.describe_procedure(inside).is_none() {
+            if !self.is_in_program(back) {
                 continue;
             }
             let Some(kind) = self.read_call(back) else {
@@ -426,17 +429,27 @@ impl Walker<'_> {
         caller.call.follows_gap = true;
         caller.call.slot = Some(slot);
         let mut owned = frame;
+        let mut is_frame_proven = true;
         if self.has_frame(&caller) {
             match frame {
-                Some(frame) if self.fits_frame(&caller, frame) => caller.own_frame(self, frame),
+                Some(frame) if self.fits_frame(&caller, frame) => {
+                    caller.own_frame(self, frame);
+                    // The register may lead to an older call of the procedure.
+                    let nearest = self.find_frame(&caller, offset(slot, 4), Some(frame));
+                    if nearest.is_some_and(|(nearest, _)| nearest < frame) {
+                        caller.call.frame = None;
+                        is_frame_proven = false;
+                    }
+                }
                 Some(_) => return None,
                 None => {
-                    let (frame, is_proven) = self.find_frame(&caller, offset(slot, 4))?;
+                    let (frame, is_proven) = self.find_frame(&caller, offset(slot, 4), None)?;
                     caller.own_frame(self, frame);
                     if !is_proven {
                         caller.call.frame = None;
                     }
                     owned = Some(frame);
+                    is_frame_proven = is_proven;
                 }
             }
         }
@@ -444,6 +457,7 @@ impl Walker<'_> {
             slot,
             caller,
             frame: owned,
+            is_proven: is_frame_proven,
         })
     }
 
@@ -466,42 +480,62 @@ impl Walker<'_> {
     }
 
     /// Finds the frame of a procedure when the frame register does not lead to
-    /// it: an older frame address followed by a return address behind a call of
-    /// this procedure. Only a direct call proves it.
-    fn find_frame(&self, owner: &WalkedCall, from: Address) -> Option<(Address, bool)> {
-        let words = self.read_words(from, offset(from, SEARCH_LIMIT));
-        words.windows(2).find_map(|pair| {
-            let [(at, older), (_, back)] = pair else {
-                return None;
-            };
+    /// it: a word followed by a return address behind a call of this procedure.
+    /// A direct call proves it. The word itself proves nothing, because the
+    /// caller may have used the register for something else.
+    fn find_frame(
+        &self,
+        owner: &WalkedCall,
+        from: Address,
+        to: Option<Address>,
+    ) -> Option<(Address, bool)> {
+        let words = self.read_words(from, to.unwrap_or(offset(from, SEARCH_LIMIT)));
+        let read_way_back = |(_, back): &(Address, Address)| {
             let kind = self.read_call(*back)?;
-            let is_older = self.is_on_stack(*at, *older) && self.is_frame(*older);
-            (is_older && self.can_lead_to(kind, owner)).then_some((*at, kind != CallKind::Indirect))
+            self.can_lead_to(kind, owner).then_some(kind)
+        };
+        (1..words.len()).find_map(|index| {
+            let kind = read_way_back(&words[index])?;
+            // Of two in a row, one is a number left in the register.
+            let is_single = words
+                .get(index + 1)
+                .is_none_or(|word| read_way_back(word).is_none());
+            let is_proven = kind != CallKind::Indirect && is_single;
+            Some((words[index - 1].0, is_proven))
         })
     }
 
-    /// Whether a frame above `from` may be there. A stack is one piece of memory.
-    fn is_on_stack(&self, from: Address, frame: Address) -> bool {
-        let is_near = frame
-            .0
-            .checked_sub(from.0)
-            .is_some_and(|distance| distance < LARGEST_STACK);
-        let pages = from.0 / PAGE..=frame.0 / PAGE;
-        is_near
-            && frame.0.is_multiple_of(4)
-            && pages.skip(1).all(|page| {
-                let mut byte = [0];
-                self.memory.read(Address(page * PAGE), &mut byte).is_ok()
-            })
+    /// Whether the frame register still tells the next frame above `from`, when
+    /// the procedure has none of its own.
+    fn is_next_frame(&self, from: Address, frame: Address) -> bool {
+        self.is_on_stack(from, frame)
+            && self.is_frame(frame)
+            && (self.read(offset(frame, 4)) != Some(Address(0)) || self.is_last_frame(from))
     }
 
-    /// Whether a frame may be here: the address of an older frame and a return
-    /// address. The outermost procedure of a thread has zeros instead.
+    /// Whether zeros above `from` are the end of the stack. Any other zeros have
+    /// calls of the program above them.
+    fn is_last_frame(&self, from: Address) -> bool {
+        self.memory.find_end(from).is_ok_and(|end| {
+            // Windows leaves only a few words above its last frame.
+            if end > offset(from, SEARCH_LIMIT) {
+                return false;
+            }
+            let mut words = self.read_words(from, end).into_iter();
+            words.all(|(_, back)| !self.is_in_program(back) || !self.follows_call(back))
+        })
+    }
+
+    /// Whether a frame above `from` may be there.
+    fn is_on_stack(&self, from: Address, frame: Address) -> bool {
+        frame >= from && self.memory.find_end(from).is_ok_and(|end| frame < end)
+    }
+
+    /// Whether a return address follows, like in every frame. The outermost one
+    /// has zeros instead.
     fn is_frame(&self, at: Address) -> bool {
-        let older = self.read(at);
         let back = self.read(offset(at, 4));
-        older.is_some_and(|older| older.0 == 0 || older > at)
-            && back.is_some_and(|back| back.0 == 0 || self.read_call(back).is_some())
+        back.is_some_and(|back| back.0 == 0 || self.read_call(back).is_some())
     }
 
     /// Words with their addresses, as many as can be read.
@@ -530,14 +564,12 @@ impl Walker<'_> {
     }
 
     /// A procedure with a frame must own the next one. Whoever called the owner
-    /// must have called this procedure.
+    /// must have called this procedure, also Windows.
     fn fits_frame(&self, caller: &WalkedCall, frame: Address) -> bool {
         if !self.has_frame(caller) {
             return true;
         }
         match self.read(offset(frame, 4)) {
-            // The outermost procedure of a thread.
-            Some(Address(0)) => true,
             Some(back) => self
                 .read_call(back)
                 .is_some_and(|kind| self.can_lead_to(kind, caller)),

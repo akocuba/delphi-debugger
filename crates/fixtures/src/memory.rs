@@ -44,9 +44,11 @@ impl MemoryPieces {
 
     /// `None` when any byte is missing.
     pub fn get(&self, at: u32, length: usize) -> Option<Vec<u8>> {
+        let mut stored = self.bytes.range(at..);
         (at..)
             .take(length)
-            .map(|at| self.bytes.get(&at).copied())
+            .map(|at| stored.next().filter(|(place, _)| **place == at))
+            .map(|found| found.map(|(_, byte)| *byte))
             .collect()
     }
 }

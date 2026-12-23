@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
 use process::{AttachError, WindowsProgram, find, find_name};
 use session::{
-    Address, Debuggee, End, Ending, ExeIdentity, How, Memory, Origin, Session, State, StepNote,
-    StepProgress, StopReason, Symbols, Value,
+    Address, Debuggee, End, Ending, ExeIdentity, How, Memory, Origin, Session, StackEnd, State,
+    StepNote, StepProgress, StopReason, Symbols, Value,
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -785,5 +785,28 @@ fn detaches_in_the_middle_of_a_step_with_busy_threads() {
         }
         session.end(End::Detach).unwrap();
         assert_eq!(running.finish(), 7, "after {turns} turns");
+    }
+}
+
+/// Between two own procedures stands a library without a frame. Whatever it
+/// keeps in the register for frames, its caller is found.
+#[test]
+fn finds_the_caller_behind_any_number_in_the_register() {
+    let mut expected = None;
+    for mode in ["go", "go-zero", "go-small", "go-zeros"] {
+        let mut running = Running::new(mode);
+        let mut session = stand_at(&mut running, SampleLines::DOUBLE_COUNT);
+        let stack = session.stack(None).unwrap();
+        assert_eq!(stack.end, StackEnd::Complete, "{mode}");
+        let calls: Vec<_> = stack.calls.into_iter().map(|call| call.code).collect();
+        assert_eq!(calls, *expected.get_or_insert(calls.clone()), "{mode}");
+        let caller = session.variables(2).unwrap();
+        assert_eq!(caller.place.line, u32::from(SampleLines::APPLY));
+        assert_eq!(caller.locals[0].value, Value::Integer(21), "{mode}");
+        step(&mut session, How::Out);
+        assert_eq!(line(&session), SampleLines::APPLY, "{mode}");
+        assert_eq!(value(&session, "Amount"), Value::Integer(21), "{mode}");
+        session.end(End::AsFound).unwrap();
+        assert_eq!(running.finish(), 7);
     }
 }

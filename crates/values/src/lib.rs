@@ -15,6 +15,10 @@ pub struct Unreadable(pub Address);
 pub trait Memory {
     /// Fills the whole buffer or fails.
     fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable>;
+
+    /// The first address behind the piece of memory that Windows gave out in one
+    /// go around this place. A stack is one such piece from here to its top.
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable>;
 }
 
 /// Something in memory together with its type.
