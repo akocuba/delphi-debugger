@@ -1,6 +1,6 @@
 //! Debug information for the Win32 sample program.
 //!
-//! The sample keeps a table right before its only interesting procedure. It
+//! The sample keeps a table right before its interesting procedures. It
 //! starts with a mark, so no address has to be written down here.
 
 use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
@@ -19,6 +19,10 @@ impl SampleLines {
     /// `Product := Product * 2`
     pub const DOUBLE_PRODUCT: u16 = 12;
     pub const END: u16 = 14;
+    /// `begin` of `Sample.TSample.Total`, which calls `Compute` through a library.
+    pub const TOTAL: u16 = 30;
+    pub const APPLY: u16 = 31;
+    pub const TOTAL_END: u16 = 32;
 }
 
 /// Returns the sample with debug information, or `None` if it has no table.
@@ -27,7 +31,9 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     let word = |index: usize| read32(sample, mark + MARK.len() + 4 * index);
     let [line11, line12, line14, length, product] =
         [word(0)?, word(1)?, word(2)?, word(3)?, word(4)?];
-    let code = u32::try_from(mark + MARK.len() + 20).ok()?;
+    let [apply, total, line31, line32, total_length] =
+        [word(5)?, word(6)?, word(7)?, word(8)?, word(9)?];
+    let code = u32::try_from(mark + MARK.len() + 40).ok()?;
     let sections = read_sections(sample)?;
     let find = |matches: &dyn Fn(&Section) -> bool| {
         let index = sections.iter().position(matches)?;
@@ -58,11 +64,34 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         ],
         registers: &[],
     });
+    info.procedure(&Procedure {
+        name: "@Lists@Apply$qqrv",
+        section: text,
+        distance: start + apply,
+        length: total - apply,
+        frame_start: 0,
+        frame_end: 0,
+        locals: &[],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Total$qqri",
+        section: text,
+        distance: start + total,
+        length: total_length,
+        frame_start: line31,
+        frame_end: line32,
+        locals: &[("Amount", -4, INTEGER)],
+        registers: &[],
+    });
     info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
     info.line(text, start, SampleLines::BEGIN);
     info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
     info.line(text, start + line12, SampleLines::DOUBLE_PRODUCT);
     info.line(text, start + line14, SampleLines::END);
+    info.line(text, start + total, SampleLines::TOTAL);
+    info.line(text, start + total + line31, SampleLines::APPLY);
+    info.line(text, start + total + line32, SampleLines::TOTAL_END);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, CodePlace, DebuggeeError, Ending, ExeIdentity, LineError, Named, Reason, Refused,
-    Value, Variables,
+    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, ExeIdentity, LineError, Named,
+    Reason, Refused, Stack, StackEnd, Value, Variables,
 };
 use symbols::SymbolsError;
 
@@ -15,6 +15,8 @@ use crate::sources::Freshness;
 const ELEVATION_REQUIRED: u32 = 740;
 /// A unit may have thousands of variables, an agent cannot read that many.
 const MOST_VARIABLES: usize = 100;
+/// Counted after calls without source have been joined.
+const MOST_ROWS: usize = 100;
 
 pub fn describe_symbols(error: SymbolsError) -> String {
     match error {
@@ -73,7 +75,8 @@ pub fn describe_system_error(error: &DebuggeeError) -> String {
 
 pub fn describe_refusal(refused: &Refused) -> String {
     match refused {
-        Refused::NotStopped => "Program działa. Zmienne widać po zatrzymaniu.".to_owned(),
+        Refused::NotStopped => "Program działa. Stos i zmienne widać po zatrzymaniu.".to_owned(),
+        Refused::NotStarted => "Program jeszcze nie wszedł do kodu.".to_owned(),
         Refused::AlreadyRunning => "Program już działa.".to_owned(),
         Refused::Closing => "Program jest właśnie zamykany.".to_owned(),
         Refused::Ended => "Sesja jest zakończona.".to_owned(),
@@ -94,7 +97,10 @@ pub fn describe_refusal(refused: &Refused) -> String {
                 .to_owned()
         }
         Refused::UnknownBreakpoint => "Nie ma takiego breakpointa.".to_owned(),
-        Refused::NoSource => "Program nie stoi w kodzie z informacjami o liniach.".to_owned(),
+        Refused::NoSource => "Na stosie nie ma procedury z informacjami o liniach.".to_owned(),
+        Refused::NoSuchFrame(count) => {
+            format!("Nie ma takiej ramki. Ramki na stosie mają numery od 1 do {count}.")
+        }
         Refused::Debuggee(error) => describe_system_error(error),
     }
 }
@@ -124,6 +130,81 @@ pub fn describe_place(place: Option<&CodePlace>) -> String {
         Some(place) => format!("{}, {}:{}", place.procedure, place.file, place.line),
         None => "kod bez informacji o liniach".to_owned(),
     }
+}
+
+/// Own calls have numbers, which `variables` accepts. Neighbouring calls without
+/// source share one row.
+pub fn describe_stack(stack: &Stack) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    let mut own = 0;
+    let mut is_in_gap = false;
+    for calls in stack.calls.chunk_by(|a, b| can_share_row(&a.code, &b.code)) {
+        let has_gap = calls.iter().any(|call| call.follows_gap);
+        if has_gap && !is_in_gap {
+            rows.push("   — luka: mogło tu zniknąć wywołanie".to_owned());
+        }
+        is_in_gap = has_gap;
+        rows.push(match calls {
+            [
+                Call {
+                    code: Code::Own(place),
+                    is_certain,
+                    ..
+                },
+                ..,
+            ] => {
+                own += 1;
+                let doubt = if *is_certain { "" } else { " (prawdopodobne)" };
+                format!("{own}  {}{doubt}", describe_place(Some(place)))
+            }
+            _ => format!("   … {}", describe_foreign_calls(calls)),
+        });
+    }
+    limit_rows(&mut rows);
+    match stack.end {
+        StackEnd::Complete => {}
+        StackEnd::Broken(at) => rows.push(format!("   Dalej nieczytelne, adres ${:08X}.", at.0)),
+        StackEnd::TooDeep => rows.push("   Stos jest głębszy, dalej nie czytano.".to_owned()),
+    }
+    rows.join("\n")
+}
+
+fn limit_rows(rows: &mut Vec<String>) {
+    let hidden = rows.len().saturating_sub(MOST_ROWS);
+    rows.truncate(MOST_ROWS);
+    if hidden > 0 {
+        rows.push(format!("   Pominięto dalsze wiersze: {hidden}."));
+    }
+}
+
+fn can_share_row(left: &Code, right: &Code) -> bool {
+    matches!(
+        (left, right),
+        (Code::Library(_), Code::Library(_)) | (Code::System, Code::System)
+    )
+}
+
+fn describe_foreign_calls(calls: &[Call]) -> String {
+    let name = |call: Option<&Call>| match call.map(|call| &call.code) {
+        Some(Code::Library(name)) => Some(name.clone()),
+        _ => None,
+    };
+    match (name(calls.first()), name(calls.last())) {
+        (Some(only), Some(_)) if calls.len() == 1 => format!("{only}, biblioteka"),
+        (Some(first), Some(last)) => {
+            format!("procedury bibliotek: {}, od {first} do {last}", calls.len())
+        }
+        _ => "Windows lub inna biblioteka DLL".to_owned(),
+    }
+}
+
+/// Place and variables of one call.
+pub fn describe_call(variables: &Variables) -> String {
+    let doubt = match variables.is_certain {
+        true => "",
+        false => " (ramka prawdopodobna)",
+    };
+    format!("{}{doubt}", describe_place(Some(&variables.place)))
 }
 
 pub fn describe_breakpoint(breakpoint: &Breakpoint) -> String {
@@ -292,6 +373,12 @@ mod tests {
     fn shows_at_most_a_hundred_variables_and_local_ones_first() {
         let describe = |locals, globals| {
             describe_variables(&Variables {
+                place: CodePlace {
+                    procedure: "Unit1.Show".to_owned(),
+                    file: "Unit1.pas".to_owned(),
+                    line: 5,
+                },
+                is_certain: true,
                 locals: name_variables("Local", locals),
                 globals: name_variables("Global", globals),
                 hidden_temporaries: 0,
@@ -307,6 +394,17 @@ mod tests {
         let only_locals = describe(150, 5);
         assert!(!only_locals.contains("Global"), "{only_locals}");
         assert!(only_locals.contains("pominięto 55."), "{only_locals}");
+    }
+
+    #[test]
+    fn a_long_stack_says_how_much_is_hidden() {
+        let mut rows = vec![String::new(); MOST_ROWS];
+        limit_rows(&mut rows);
+        assert_eq!(rows.len(), MOST_ROWS);
+        rows.extend([String::new(), String::new()]);
+        limit_rows(&mut rows);
+        assert_eq!(rows.len(), MOST_ROWS + 1);
+        assert!(rows[MOST_ROWS].contains("wiersze: 2."), "{rows:?}");
     }
 
     #[test]

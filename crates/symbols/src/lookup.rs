@@ -5,6 +5,9 @@ use crate::names::make_readable;
 use crate::td32::{Line, Procedure, Variable, hide_temporaries};
 use crate::{Rva, Shape, Storage, Symbols, TypeId};
 
+/// `push ebp; mov ebp, esp`
+const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
+
 /// Where a breakpoint can really stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopPlace {
@@ -30,6 +33,16 @@ pub struct CodePlace {
     pub procedure: String,
     pub file: String,
     pub line: u32,
+}
+
+/// What is known about any procedure, also one from a library without lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcedureInfo {
+    pub name: String,
+    pub start: Rva,
+    /// Its first instructions build a frame. False does not prove that it has
+    /// none, only that nobody should count on one.
+    pub builds_frame: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +110,15 @@ impl Symbols {
         })
     }
 
+    pub fn describe_procedure(&self, at: Rva) -> Option<ProcedureInfo> {
+        let procedure = self.procedure_at(at)?;
+        Some(ProcedureInfo {
+            name: make_readable(&self.tables.name(procedure.name, Bytes::new(&self.image))),
+            start: procedure.start,
+            builds_frame: self.starts_with(procedure.start, &BUILD_FRAME),
+        })
+    }
+
     pub fn scope_at(&self, at: Rva) -> Option<Scope> {
         let procedure = self.procedure_at(at)?;
         let distance = at.0.checked_sub(procedure.start.0)?;
@@ -114,6 +136,12 @@ impl Symbols {
 
     pub fn shape(&self, ty: TypeId) -> Shape {
         self.tables.shape(ty)
+    }
+
+    fn starts_with(&self, at: Rva, code: &[u8]) -> bool {
+        let position = self.headers.to_position(at.0).ok();
+        let found = position.and_then(|start| self.image.get(start..));
+        found.is_some_and(|found| found.starts_with(code))
     }
 
     fn code_at(&self, at: Rva) -> Option<u8> {

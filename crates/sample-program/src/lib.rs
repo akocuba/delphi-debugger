@@ -1,6 +1,6 @@
-//! One procedure that looks as if Delphi compiled it: arguments in registers, a
-//! frame, variables below the frame address and an object with a Delphi class
-//! table.
+//! Procedures that look as if Delphi compiled them: arguments in registers,
+//! frames, variables below the frame address and an object with a Delphi class
+//! table. A library procedure without a frame stands between the two others.
 
 use std::arch::{asm, global_asm};
 
@@ -13,6 +13,11 @@ global_asm!(
     ".long 14f - _sample_compute",
     ".long 15f - _sample_compute",
     ".long _sample_product",
+    ".long _sample_apply - _sample_compute",
+    ".long _sample_total - _sample_compute",
+    ".long 31f - _sample_total",
+    ".long 32f - _sample_total",
+    ".long 33f - _sample_total",
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
@@ -35,6 +40,23 @@ global_asm!(
     "pop ebp",
     "ret",
     "15:",
+    "_sample_apply:", // a library: no lines and no frame
+    "push ebx",
+    "call _sample_compute",
+    "pop ebx",
+    "ret",
+    ".globl _sample_total",
+    "_sample_total:", // line 30: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "31:", // Apply(Amount)
+    "call _sample_apply",
+    "32:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "33:",
     ".data",
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
@@ -57,19 +79,19 @@ global_asm!(
 unsafe extern "C" {
     static sample_object: u32;
     /// Not a C function, see [`compute`].
-    fn sample_compute();
+    fn sample_total();
 }
 
-/// Returns the doubled count. A breakpoint inside sees four variables.
+/// Returns the doubled count. `Total` calls a library, which calls `Compute`.
 pub fn compute(count: i32) -> i32 {
     let doubled;
-    // SAFETY: the procedure takes its arguments in these registers, keeps the
-    // stack balanced and changes nothing outside the listed registers except
-    // its own variable.
+    // SAFETY: the procedures take their arguments in these registers, keep the
+    // stack balanced and change nothing outside the listed registers except
+    // their own variable.
     unsafe {
         asm!(
             "call {procedure}",
-            procedure = sym sample_compute,
+            procedure = sym sample_total,
             inlateout("eax") &raw const sample_object => doubled,
             in("edx") count,
             clobber_abi("C"),

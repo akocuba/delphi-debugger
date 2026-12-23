@@ -1,8 +1,8 @@
 # Debugger Delphi dla agentów
 
-Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii i przeczytać zmienne. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
+Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
 
-**Stan: etap 1.** Działa uruchomienie, podłączenie, breakpointy oraz zmienne bieżącej procedury i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Stos wywołań, kroki, pauza i dalsze typy są w planie.
+**Stan: etap 2 w trakcie.** Działa uruchomienie, podłączenie, breakpointy, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Wyjątki, pauza, kroki i dalsze typy są w planie.
 
 ## Czego nie widzi
 
@@ -37,7 +37,8 @@ Klient MCP uruchamia serwer z argumentami:
 | `set_breakpoint`, `remove_breakpoint` | breakpoint w linii pliku źródłowego |
 | `continue` | wznawia i od razu wraca |
 | `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
-| `variables` | zmienne bieżącej procedury i jej modułu |
+| `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami |
+| `variables` | zmienne procedury i jej modułu. `frame` to numer ze `stack`, bez niego najbliższa procedura ze źródłem |
 | `status` | stan, breakpointy i liczby do raportu |
 | `end` | kończy sesję |
 
@@ -46,9 +47,10 @@ Klient MCP uruchamia serwer z argumentami:
 - **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się, gdy klient zamknie wejście debuggera. Klient, który zabija proces debuggera, kończy też program.
 - **Awaria debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
 - **Gdy Windows odmówi jednej operacji**, debugger ponawia ją sam. Dopóki się nie uda, `status` mówi, że program może stać, i podaje powód. Jeśli po zniknięciu klienta nie da się odłączyć, debugger kończy pracę, a Windows zamyka program.
+- **Stos mówi, czego nie wie.** Procedury bibliotek często nie zostawiają śladu, po którym widać, kto je wywołał. Debugger szuka wtedy pasującego wywołania w pamięci stosu. Znalezione ma dopisek „prawdopodobne”, a miejsce, w którym coś mogło zniknąć, jest oznaczone jako luka.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
-- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje bieżącą procedurę ze zmiennymi i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
+- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
 - **Program na innym koncie, np. usługa**, wymaga debuggera uruchomionego jako administrator.
 
 ## Architektura
@@ -70,7 +72,7 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 |---|---|---|
 | [`symbols`](crates/symbols/src/lib.rs) | co plik exe mówi o swoich źródłach | format TD32. Sprawdza cały plik raz, późniejsze pytania nie kończą się błędem formatu |
 | [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów i klas. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
-| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia |
+| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
 | [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie |
 | [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |

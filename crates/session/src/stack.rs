@@ -1,0 +1,418 @@
+//! Who called whom.
+//!
+//! A procedure with a frame leads to its caller for certain. Libraries have
+//! many procedures without one. Their callers must be searched for among the
+//! words on the stack, where old addresses lie too, so a found one is only
+//! probable.
+
+use std::ops::ControlFlow;
+
+use symbols::{CodePlace, ProcedureInfo, Rva, Symbols};
+use values::{Address, Memory};
+
+use crate::Registers;
+
+/// More only happens in endless recursion.
+const MOST_CALLS: usize = 1000;
+/// How far to search for the caller of a procedure without a frame.
+const SEARCH_LIMIT: u32 = 0x1_0000;
+/// The longest call instruction.
+const CALL_LENGTH: u32 = 7;
+const PAGE: u32 = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stack {
+    /// The innermost first.
+    pub calls: Vec<Call>,
+    pub end: StackEnd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub code: Code,
+    /// False when it was only found among the words on the stack.
+    pub is_certain: bool,
+    /// Something may be missing between the previous call and this one.
+    pub follows_gap: bool,
+    /// Where its variables are, if that is known.
+    pub(crate) frame: Option<Address>,
+    /// An address inside the instruction that runs now or made the call.
+    pub(crate) at: Rva,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// Has line information.
+    Own(CodePlace),
+    /// The name of a procedure without line information.
+    Library(String),
+    /// Outside the program: Windows, another DLL or a package.
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackEnd {
+    Complete,
+    /// The rest cannot be followed from here.
+    Broken(Address),
+    TooDeep,
+}
+
+/// The instruction before a return address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Direct(Address),
+    /// The target was in a register or in memory and is not known any more.
+    Indirect,
+}
+
+/// A call together with what is needed to find the next one.
+#[derive(Clone)]
+struct Step {
+    call: Call,
+    procedure: Option<ProcedureInfo>,
+    /// The current frame belongs to this procedure.
+    owns_frame: bool,
+}
+
+impl Step {
+    fn own_frame(&mut self, walker: &Walker, frame: Address) {
+        self.owns_frame = walker.has_frame(self);
+        self.call.frame = self.owns_frame.then_some(frame);
+    }
+}
+
+/// A caller found among the words on the stack.
+struct Found {
+    /// Where its return address lies.
+    slot: Address,
+    caller: Step,
+    /// The next frame, if it is known.
+    frame: Option<Address>,
+}
+
+pub(crate) struct Walker<'a> {
+    pub memory: &'a dyn Memory,
+    pub symbols: &'a Symbols,
+    pub base: Address,
+}
+
+impl Walker<'_> {
+    /// `is_return` tells that the first address follows a call instruction.
+    pub fn collect(&self, start: Registers, is_return: bool) -> Stack {
+        let mut calls = Vec::new();
+        let end = self.walk(start, is_return, &mut |call| {
+            calls.push(call.clone());
+            match calls.len() < MOST_CALLS {
+                true => ControlFlow::Continue(()),
+                false => ControlFlow::Break(()),
+            }
+        });
+        Stack {
+            calls,
+            end: end.unwrap_or(StackEnd::TooDeep),
+        }
+    }
+
+    /// Shows calls one by one. Returns nothing when `visit` did not want more.
+    pub fn walk(
+        &self,
+        start: Registers,
+        is_return: bool,
+        visit: &mut dyn FnMut(&Call) -> ControlFlow<()>,
+    ) -> Option<StackEnd> {
+        let mut frame = start.frame;
+        let mut from = start.stack;
+        let mut current = self.describe(start.instruction, is_return);
+        current.own_frame(self, frame);
+        loop {
+            if visit(&current.call).is_break() {
+                return None;
+            }
+            // Procedures without a frame up to the one the frame belongs to.
+            let mut is_lost = false;
+            while !current.owns_frame {
+                // Such procedures may use the frame register for something else.
+                let known = Some(frame).filter(|frame| self.is_frame(*frame));
+                let Some(found) = self.find_caller(&current, from, known) else {
+                    if known.is_none() {
+                        return Some(StackEnd::Broken(frame));
+                    }
+                    is_lost = current.procedure.is_some();
+                    break;
+                };
+                from = offset(found.slot, 4);
+                current = found.caller;
+                frame = found.frame.unwrap_or(frame);
+                if visit(&current.call).is_break() {
+                    return None;
+                }
+            }
+            let (Some(next), Some(back)) = (self.read(frame), self.read(offset(frame, 4))) else {
+                return Some(StackEnd::Broken(frame));
+            };
+            if back.0 == 0 {
+                return Some(StackEnd::Complete);
+            }
+            let Some(kind) = self.read_call(back) else {
+                return Some(match current.procedure {
+                    // Windows starts every thread without an ordinary call.
+                    None => StackEnd::Complete,
+                    Some(_) => StackEnd::Broken(frame),
+                });
+            };
+            let mut caller = self.describe(back, true);
+            caller.call.follows_gap = is_lost || !self.can_lead_to(kind, &current);
+            let goes_on = next > frame;
+            if goes_on {
+                caller.own_frame(self, next);
+            }
+            current = caller;
+            if !goes_on {
+                if visit(&current.call).is_break() {
+                    return None;
+                }
+                return Some(match next.0 {
+                    0 => StackEnd::Complete,
+                    _ => StackEnd::Broken(frame),
+                });
+            }
+            from = offset(frame, 8);
+            frame = next;
+        }
+    }
+
+    fn describe(&self, at: Address, is_return: bool) -> Step {
+        // The line of a call is the one the return address has just left.
+        let inside = at.0.wrapping_sub(u32::from(is_return));
+        let at = Rva(inside.wrapping_sub(self.base.0));
+        let procedure = self.symbols.describe_procedure(at);
+        let code = match (self.symbols.locate(at), &procedure) {
+            (Some(place), _) => Code::Own(place),
+            (None, Some(procedure)) => Code::Library(procedure.name.clone()),
+            (None, None) => Code::System,
+        };
+        Step {
+            call: Call {
+                code,
+                is_certain: true,
+                follows_gap: false,
+                frame: None,
+                at,
+            },
+            procedure,
+            owns_frame: false,
+        }
+    }
+
+    /// Whether the frame of this procedure exists at the place it is in.
+    fn has_frame(&self, step: &Step) -> bool {
+        let Some(procedure) = &step.procedure else {
+            return false;
+        };
+        match step.call.code {
+            Code::Own(_) => {
+                let scope = self.symbols.scope_at(step.call.at);
+                scope.is_some_and(|scope| scope.frame_ready)
+            }
+            // The frame is ready after the first three bytes.
+            _ => procedure.builds_frame && step.call.at.0 >= procedure.start.0.saturating_add(3),
+        }
+    }
+
+    /// Searches the stack for a return address into the program. The nearest one
+    /// whose call leads here wins. An indirect call may lead anywhere, so it
+    /// only counts when there is no better one. `frame` is the next frame, if it
+    /// is known.
+    fn find_caller(&self, callee: &Step, from: Address, frame: Option<Address>) -> Option<Found> {
+        let to = frame.unwrap_or(offset(from, SEARCH_LIMIT));
+        let mut indirect = None;
+        for (slot, back) in self.read_words(from, to) {
+            let inside = Rva(back.0.wrapping_sub(1).wrapping_sub(self.base.0));
+            if self.symbols.describe_procedure(inside).is_none() {
+                continue;
+            }
+            let Some(kind) = self.read_call(back) else {
+                continue;
+            };
+            if !self.can_lead_to(kind, callee) {
+                continue;
+            }
+            let Some(found) = self.accept(slot, back, frame) else {
+                continue;
+            };
+            // Windows calls back so often that its part of the stack is full of
+            // old addresses.
+            if callee.procedure.is_none() && !self.reaches_frame(&found, frame) {
+                continue;
+            }
+            match kind {
+                CallKind::Direct(_) => return Some(found),
+                CallKind::Indirect => indirect = indirect.or(Some(found)),
+            }
+        }
+        indirect
+    }
+
+    fn accept(&self, slot: Address, back: Address, frame: Option<Address>) -> Option<Found> {
+        let mut caller = self.describe(back, true);
+        caller.call.is_certain = false;
+        caller.call.follows_gap = true;
+        let mut owned = frame;
+        if self.has_frame(&caller) {
+            match frame {
+                Some(frame) if self.fits_frame(&caller, frame) => caller.own_frame(self, frame),
+                Some(_) => return None,
+                None => {
+                    let (frame, is_proven) = self.find_frame(&caller, offset(slot, 4))?;
+                    caller.own_frame(self, frame);
+                    if !is_proven {
+                        caller.call.frame = None;
+                    }
+                    owned = Some(frame);
+                }
+            }
+        }
+        Some(Found {
+            slot,
+            caller,
+            frame: owned,
+        })
+    }
+
+    /// Whether the callers found one after another end at the known frame.
+    fn reaches_frame(&self, found: &Found, frame: Option<Address>) -> bool {
+        let mut slot = found.slot;
+        let mut caller = found.caller.clone();
+        // Rows of procedures without a frame are short.
+        for _ in 0..16 {
+            if caller.owns_frame {
+                return true;
+            }
+            let Some(next) = self.find_caller(&caller, offset(slot, 4), frame) else {
+                return false;
+            };
+            slot = next.slot;
+            caller = next.caller;
+        }
+        false
+    }
+
+    /// Finds the frame of a procedure when the frame register does not lead to
+    /// it: an older frame address followed by a return address behind a call of
+    /// this procedure. Only a direct call proves it.
+    fn find_frame(&self, owner: &Step, from: Address) -> Option<(Address, bool)> {
+        let words = self.read_words(from, offset(from, SEARCH_LIMIT));
+        words.windows(2).find_map(|pair| {
+            let [(at, older), (_, back)] = pair else {
+                return None;
+            };
+            let kind = self.read_call(*back)?;
+            let is_older = older > at && self.is_frame(*older);
+            (is_older && self.can_lead_to(kind, owner)).then_some((*at, kind != CallKind::Indirect))
+        })
+    }
+
+    /// Whether a frame may be here: the address of an older frame and a return
+    /// address. The outermost procedure of a thread has zeros instead.
+    fn is_frame(&self, at: Address) -> bool {
+        let older = self.read(at);
+        let back = self.read(offset(at, 4));
+        older.is_some_and(|older| older.0 == 0 || older > at)
+            && back.is_some_and(|back| back.0 == 0 || self.read_call(back).is_some())
+    }
+
+    /// Words with their addresses, as many as can be read.
+    fn read_words(&self, from: Address, to: Address) -> Vec<(Address, Address)> {
+        let length = to.0.saturating_sub(from.0).min(SEARCH_LIMIT);
+        let end = from.0.saturating_add(length);
+        let mut words = Vec::new();
+        let mut at = from.0;
+        while at < end {
+            // Memory is readable or not in whole pages.
+            let page_end = (at | (PAGE - 1)).saturating_add(1).min(end);
+            let mut page = vec![0; (page_end - at) as usize];
+            if self.memory.read(Address(at), &mut page).is_err() {
+                break;
+            }
+            let page = page.as_chunks::<4>().0.iter();
+            words.extend(
+                (at..)
+                    .step_by(4)
+                    .zip(page)
+                    .map(|(at, word)| (Address(at), Address(u32::from_le_bytes(*word)))),
+            );
+            at = page_end;
+        }
+        words
+    }
+
+    /// A procedure with a frame must own the next one. Whoever called the owner
+    /// must have called this procedure.
+    fn fits_frame(&self, caller: &Step, frame: Address) -> bool {
+        if !self.has_frame(caller) {
+            return true;
+        }
+        match self.read(offset(frame, 4)) {
+            // The outermost procedure of a thread.
+            Some(Address(0)) => true,
+            Some(back) => self
+                .read_call(back)
+                .is_some_and(|kind| self.can_lead_to(kind, caller)),
+            None => false,
+        }
+    }
+
+    fn can_lead_to(&self, call: CallKind, callee: &Step) -> bool {
+        match (call, &callee.procedure) {
+            (CallKind::Indirect, _) => true,
+            (CallKind::Direct(target), Some(procedure)) => {
+                target == self.to_address(procedure.start)
+            }
+            (CallKind::Direct(target), None) => {
+                let inside = Rva(target.0.wrapping_sub(self.base.0));
+                self.symbols.describe_procedure(inside).is_none() || self.is_import(target)
+            }
+        }
+    }
+
+    /// Programs call Windows through a jump of their own.
+    fn is_import(&self, at: Address) -> bool {
+        let mut code = [0; 2];
+        self.memory.read(at, &mut code).is_ok() && code == [0xff, 0x25]
+    }
+
+    fn read_call(&self, back: Address) -> Option<CallKind> {
+        let mut code = [0; CALL_LENGTH as usize];
+        let start = Address(back.0.checked_sub(CALL_LENGTH)?);
+        self.memory.read(start, &mut code).ok()?;
+        let [_, _, call, distance @ ..] = code;
+        if call == 0xe8 {
+            let target = back.0.wrapping_add(u32::from_le_bytes(distance));
+            return Some(CallKind::Direct(Address(target)));
+        }
+        // Lengths of a call through a register or memory.
+        let is_indirect = |length: usize| {
+            let code = &code[code.len() - length..];
+            code[0] == 0xff && code[1] & 0x38 == 0x10
+        };
+        [2, 3, 4, 6, 7]
+            .into_iter()
+            .any(is_indirect)
+            .then_some(CallKind::Indirect)
+    }
+
+    fn read(&self, at: Address) -> Option<Address> {
+        let mut word = [0; 4];
+        self.memory.read(at, &mut word).ok()?;
+        Some(Address(u32::from_le_bytes(word)))
+    }
+
+    fn to_address(&self, at: Rva) -> Address {
+        offset(self.base, at.0)
+    }
+}
+
+fn offset(at: Address, distance: u32) -> Address {
+    Address(at.0.wrapping_add(distance))
+}

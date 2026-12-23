@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use session::{Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, ThreadId, Unreadable};
+use session::{
+    Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, Registers, ThreadId, Unreadable,
+};
 
 use crate::win32::{self, DebugEvent, EventKind, Handle, ThreadHandle};
 
@@ -573,9 +575,13 @@ impl Debuggee for WindowsProgram {
         }
     }
 
-    fn frame(&self, thread: ThreadId) -> Result<Address, DebuggeeError> {
+    fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError> {
         let context = win32::read_context(self.thread(thread.0)?)?;
-        Ok(Address(context.Ebp))
+        Ok(Registers {
+            instruction: Address(context.Eip),
+            frame: Address(context.Ebp),
+            stack: Address(context.Esp),
+        })
     }
 
     fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {

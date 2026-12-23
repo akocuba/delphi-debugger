@@ -180,6 +180,36 @@ fn shows_variables_of_a_launched_program() {
 }
 
 #[test]
+fn shows_the_stack_and_variables_of_a_caller() {
+    let exe = copy_sample("stack.exe");
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("start", json!({}));
+    let early = client.call("stack", json!({})).unwrap_err();
+    assert_contains(&early, &["jeszcze nie wszedł do kodu"]);
+    let place = json!({ "file": "Sample.pas", "line": 12 });
+    client.call_ok("set_breakpoint", place);
+    client.call_ok("continue", json!({}));
+    client.call_ok("wait", json!({}));
+    let expected = [
+        "1  Sample.TSample.Compute, Sample.pas:12",
+        "   … Lists.Apply, biblioteka",
+        "   — luka: mogło tu zniknąć wywołanie",
+        "2  Sample.TSample.Total, Sample.pas:31 (prawdopodobne)",
+        "   … Windows lub inna biblioteka DLL",
+    ];
+    let stack = client.call_ok("stack", json!({}));
+    assert_eq!(stack.lines().take(5).collect::<Vec<_>>(), expected);
+    let shown = client.call_ok("variables", json!({ "frame": 2 }));
+    let expected = ["Sample.pas:31 (ramka prawdopodobna)", "Amount = 21"];
+    assert_contains(&shown, &expected);
+    let none = client.call("variables", json!({ "frame": 7 })).unwrap_err();
+    assert_contains(&none, &["od 1 do 2"]);
+    client.call_ok("end", json!({}));
+    let ended = client.call("stack", json!({})).unwrap_err();
+    assert_contains(&ended, &["Sesja jest zakończona"]);
+}
+
+#[test]
 fn attaches_and_leaves_the_program_running() {
     let exe = copy_sample("attach.exe");
     let mut running = Running::new(&exe);
@@ -216,8 +246,9 @@ fn an_unattended_program_goes_on_and_leaves_a_record() {
     let record = client.call_ok("wait", json!({}));
     let expected = [
         "został wznowiony",
-        "tylko bieżącą procedurę",
         "Doubled = 42",
+        "2  Sample.TSample.Total, Sample.pas:31 (prawdopodobne)",
+        "Amount = 21",
         "Program działa",
     ];
     assert_contains(&record, &expected);
@@ -322,7 +353,7 @@ fn helper_processes_are_told_apart() {
 #[test]
 fn explains_refusals() {
     let mut client = Client::new(sample_exe(), &[]);
-    for tool in ["continue", "wait", "variables", "end"] {
+    for tool in ["continue", "wait", "stack", "variables", "end"] {
         let refusal = client.call(tool, json!({})).unwrap_err();
         assert_contains(&refusal, &["Nie ma sesji"]);
     }
@@ -373,7 +404,7 @@ fn check_exe_reports_numbers_without_names() {
     let report = check(sample_exe());
     let expected = [
         "Informacje TD32: tak",
-        "Linie: 4",
+        "Linie: 7",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];

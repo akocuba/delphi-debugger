@@ -1,119 +1,29 @@
 //! Debugging rules checked on a scripted program. Nothing is started.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod script;
+
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use fixtures::{DOUBLE, DebugInfo, INTEGER, MemoryPieces, Procedure, build_empty_exe};
+use script::{BASE, Log, Script};
 use session::{
-    Address, Debuggee, DebuggeeError, End, Ending, Event, LineError, Memory, Origin, Reason,
-    Refused, Session, State, Symbols, ThreadId, Unreadable, Value,
+    Address, DebuggeeError, End, Ending, Event, LineError, Origin, Reason, Refused, Registers,
+    Session, State, Symbols, ThreadId, Value,
 };
 
-const BASE: u32 = 0x40_0000;
 const FRAME: u32 = 0x10_0000;
 /// Line 21, the first with a frame.
 const LINE_21: Address = Address(BASE + 0x1019);
 const LINE_22: Address = Address(BASE + 0x1020);
-
-struct Log {
-    traps: BTreeSet<Address>,
-    events: VecDeque<Event>,
-    calls: Vec<&'static str>,
-    broken_trap: Option<Address>,
-    ignores_terminate: bool,
-    refused_resumes: u32,
-    detached: Result<Option<u32>, DebuggeeError>,
-}
-
-impl Default for Log {
-    fn default() -> Self {
-        Self {
-            traps: BTreeSet::new(),
-            events: VecDeque::new(),
-            calls: Vec::new(),
-            broken_trap: None,
-            ignores_terminate: false,
-            refused_resumes: 0,
-            detached: Ok(None),
-        }
-    }
-}
-
-/// Plays back events and writes down what it was asked for.
-struct Script {
-    log: Rc<RefCell<Log>>,
-    memory: MemoryPieces,
-}
-
-impl Memory for Script {
-    fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable> {
-        let data = self.memory.get(at.0, into.len()).ok_or(Unreadable(at))?;
-        into.copy_from_slice(&data);
-        Ok(())
-    }
-}
-
-impl Debuggee for Script {
-    fn base(&self) -> Address {
-        Address(BASE)
-    }
-
-    fn next_event(&mut self, _: Duration) -> Result<Option<Event>, DebuggeeError> {
-        Ok(self.log.borrow_mut().events.pop_front())
-    }
-
-    fn resume(&mut self) -> Result<(), DebuggeeError> {
-        let mut log = self.log.borrow_mut();
-        if log.refused_resumes > 0 {
-            log.refused_resumes -= 1;
-            return Err(DebuggeeError {
-                operation: "resume",
-                code: 5,
-            });
-        }
-        log.calls.push("resume");
-        Ok(())
-    }
-
-    fn frame(&self, _: ThreadId) -> Result<Address, DebuggeeError> {
-        Ok(Address(FRAME))
-    }
-
-    fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
-        let mut log = self.log.borrow_mut();
-        if log.broken_trap == Some(at) {
-            return Err(DebuggeeError {
-                operation: "insert trap",
-                code: 5,
-            });
-        }
-        log.traps.insert(at);
-        Ok(())
-    }
-
-    fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
-        assert!(self.log.borrow_mut().traps.remove(&at), "no such trap");
-        Ok(())
-    }
-
-    fn terminate(&mut self) -> Result<(), DebuggeeError> {
-        let mut log = self.log.borrow_mut();
-        log.calls.push("terminate");
-        if !log.ignores_terminate {
-            log.events.push_back(Event::Exited { code: 1 });
-        }
-        Ok(())
-    }
-
-    fn detach(&mut self) -> Result<Option<u32>, DebuggeeError> {
-        let mut log = self.log.borrow_mut();
-        log.calls.push("detach");
-        log.detached
-    }
-}
+const STANDING: Registers = Registers {
+    instruction: LINE_21,
+    frame: Address(FRAME),
+    stack: Address(FRAME - 16),
+};
 
 fn open(origin: Origin) -> (Session<Script>, Rc<RefCell<Log>>) {
     let mut memory = MemoryPieces::default();
@@ -122,6 +32,7 @@ fn open(origin: Origin) -> (Session<Script>, Rc<RefCell<Log>>) {
     memory.put(FRAME - 8, &3_i32.to_le_bytes());
     memory.put(BASE + 0x2008, &2.5_f64.to_le_bytes());
     let log = Rc::new(RefCell::new(Log::default()));
+    log.borrow_mut().registers = STANDING;
     let script = Script {
         log: Rc::clone(&log),
         memory,
@@ -177,10 +88,10 @@ fn stop_at_line_21(origin: Origin) -> (Session<Script>, Rc<RefCell<Log>>) {
 fn a_launched_program_waits_and_an_attached_one_runs() {
     let launched = open(Origin::Launched).0;
     assert!(matches!(launched.state(), State::Stopped(stop) if stop.number == 1));
-    assert_eq!(launched.variables(), Err(Refused::NoSource));
+    assert_eq!(launched.variables(1), Err(Refused::NotStarted));
     let attached = open(Origin::Attached).0;
     assert_eq!(*attached.state(), State::Running);
-    assert_eq!(attached.variables(), Err(Refused::NotStopped));
+    assert_eq!(attached.variables(1), Err(Refused::NotStopped));
 }
 
 #[test]
@@ -189,7 +100,7 @@ fn stops_at_a_breakpoint_and_reads_variables() {
     let place = session.place().unwrap();
     assert_eq!((place.procedure.as_str(), place.line), ("Basket.Add", 21));
     assert_eq!(session.breakpoints()[0].hits, 1);
-    let variables = session.variables().unwrap();
+    let variables = session.variables(1).unwrap();
     let values: Vec<_> = variables.locals.iter().map(|v| v.value.clone()).collect();
     let missing = Reason::Unreadable(Address(FRAME - 80));
     let expected = [
@@ -352,7 +263,7 @@ fn nothing_works_after_the_end_except_asking_for_the_state() {
     let ended = State::Ended(Ending::Exited { code: 7 });
     assert_eq!(*session.state(), ended);
     assert_eq!(session.resume(), Err(Refused::Ended));
-    assert_eq!(session.variables(), Err(Refused::Ended));
+    assert_eq!(session.variables(1), Err(Refused::Ended));
     assert!(session.set_breakpoint("Basket.pas", 21).is_err());
     assert_eq!(session.end(End::AsFound), Ok(&ended));
     assert!(log.borrow().calls.is_empty());

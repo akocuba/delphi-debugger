@@ -1,14 +1,17 @@
 //! Rules of debugging one program: what is allowed when, and what an event means.
 
 mod debuggee;
+mod stack;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-pub use debuggee::{Debuggee, DebuggeeError, Event, ThreadId};
+pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, ThreadId};
+pub use stack::{Call, Code, Stack, StackEnd};
 pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{Address, Memory, Reason, Unreadable, Value};
 
+use stack::Walker;
 use symbols::{Rva, Storage, VariableInfo};
 use values::Place;
 
@@ -77,6 +80,10 @@ pub struct Breakpoint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variables {
+    /// The line the procedure is at. In a caller that is the line of the call.
+    pub place: CodePlace,
+    /// Whether the call was found for certain, see [`Call::is_certain`].
+    pub is_certain: bool,
     pub locals: Vec<Named>,
     pub globals: Vec<Named>,
     pub hidden_temporaries: usize,
@@ -91,6 +98,8 @@ pub struct Named {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
     NotStopped,
+    /// The first instruction has not run yet.
+    NotStarted,
     AlreadyRunning,
     Closing,
     Ended,
@@ -99,8 +108,10 @@ pub enum Refused {
     /// trusted.
     DifferentCode,
     UnknownBreakpoint,
-    /// The program stands in code without line information.
+    /// Nothing on the stack has line information.
     NoSource,
+    /// There are only so many calls with line information.
+    NoSuchFrame(usize),
     Debuggee(DebuggeeError),
 }
 
@@ -321,33 +332,61 @@ impl<D: Debuggee> Session<D> {
         self.symbols.locate(self.stop_address()?)
     }
 
-    /// Variables of the current procedure and of its unit.
-    pub fn variables(&self) -> Result<Variables, Refused> {
-        let State::Stopped(stop) = &self.state else {
-            self.require_alive()?;
-            return Err(Refused::NotStopped);
-        };
-        let StopReason::Breakpoint { thread, .. } = stop.reason else {
+    /// Calls of the stopped thread.
+    pub fn stack(&self) -> Result<Stack, Refused> {
+        let (registers, is_return) = self.find_stop()?;
+        Ok(self.walker().collect(registers, is_return))
+    }
+
+    /// Variables of one procedure and of its unit. Only calls with line
+    /// information are counted, from 1 for the innermost.
+    pub fn variables(&self, frame: usize) -> Result<Variables, Refused> {
+        let stack = self.stack()?;
+        let own = stack.calls.iter().filter_map(|call| match &call.code {
+            Code::Own(place) => Some((call, place)),
+            _ => None,
+        });
+        let own: Vec<_> = own.collect();
+        if own.is_empty() {
             return Err(Refused::NoSource);
-        };
-        let at = self.stop_address().ok_or(Refused::NoSource)?;
-        let scope = self.symbols.scope_at(at).ok_or(Refused::NoSource)?;
-        let frame = match scope.frame_ready {
-            true => Some(self.debuggee.frame(thread)?),
-            false => None,
-        };
+        }
+        let found = frame.checked_sub(1).and_then(|index| own.get(index));
+        let (call, place) = found.ok_or(Refused::NoSuchFrame(own.len()))?;
+        let scope = self.symbols.scope_at(call.at).ok_or(Refused::NoSource)?;
         let read = |variables: &[VariableInfo]| {
             let named = variables.iter().map(|variable| Named {
                 name: variable.name.clone(),
-                value: self.read_variable(variable, frame),
+                value: self.read_variable(variable, call.frame),
             });
             named.collect()
         };
         Ok(Variables {
+            place: (*place).clone(),
+            is_certain: call.is_certain,
             locals: read(&scope.locals),
             globals: read(&scope.globals),
             hidden_temporaries: scope.hidden_temporaries,
         })
+    }
+
+    /// Where the stopped thread is, and whether that address follows a call.
+    fn find_stop(&self) -> Result<(Registers, bool), Refused> {
+        let State::Stopped(stop) = &self.state else {
+            self.require_alive()?;
+            return Err(Refused::NotStopped);
+        };
+        match stop.reason {
+            StopReason::Start => Err(Refused::NotStarted),
+            StopReason::Breakpoint { thread, .. } => Ok((self.debuggee.registers(thread)?, false)),
+        }
+    }
+
+    fn walker(&self) -> Walker<'_> {
+        Walker {
+            memory: &self.debuggee,
+            symbols: &self.symbols,
+            base: self.debuggee.base(),
+        }
     }
 
     /// Ends the session. After an error the session is still usable.

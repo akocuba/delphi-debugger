@@ -56,6 +56,24 @@ fn read_basket() -> Symbols {
     Symbols::read(build(&describe_basket())).unwrap()
 }
 
+/// Only the code tells whether a library procedure builds a frame.
+#[test]
+fn describes_procedures_without_lines() {
+    let mut exe = build(&describe_basket());
+    exe[0x210..0x213].copy_from_slice(&[0x55, 0x8b, 0xec]);
+    let symbols = Symbols::read(exe).unwrap();
+    let describe = |at| {
+        let found = symbols.describe_procedure(Rva(at))?;
+        Some((found.name, found.start, found.builds_frame))
+    };
+    let add = ("Basket.TBasket.Add".to_owned(), Rva(0x1010), true);
+    assert_eq!(describe(0x1010), Some(add.clone()));
+    assert_eq!(describe(0x103f), Some(add));
+    assert_eq!(describe(0x1040), None);
+    let show = ("Basket.TBasket.Show".to_owned(), Rva(0x1050), false);
+    assert_eq!(describe(0x1052), Some(show));
+}
+
 #[test]
 fn finds_a_line_once_per_procedure() {
     let place = StopPlace {

@@ -1,0 +1,114 @@
+//! A program that only plays back what a test prepared.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+
+use fixtures::MemoryPieces;
+use session::{Address, Debuggee, DebuggeeError, Event, Memory, Registers, ThreadId, Unreadable};
+
+pub const BASE: u32 = 0x40_0000;
+
+pub struct Log {
+    pub traps: BTreeSet<Address>,
+    pub events: VecDeque<Event>,
+    pub calls: Vec<&'static str>,
+    pub registers: Registers,
+    pub broken_trap: Option<Address>,
+    pub ignores_terminate: bool,
+    pub refused_resumes: u32,
+    pub detached: Result<Option<u32>, DebuggeeError>,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            traps: BTreeSet::new(),
+            events: VecDeque::new(),
+            calls: Vec::new(),
+            registers: Registers {
+                instruction: Address(0),
+                frame: Address(0),
+                stack: Address(0),
+            },
+            broken_trap: None,
+            ignores_terminate: false,
+            refused_resumes: 0,
+            detached: Ok(None),
+        }
+    }
+}
+
+/// Plays back events and writes down what it was asked for.
+pub struct Script {
+    pub log: Rc<RefCell<Log>>,
+    pub memory: MemoryPieces,
+}
+
+impl Memory for Script {
+    fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable> {
+        let data = self.memory.get(at.0, into.len()).ok_or(Unreadable(at))?;
+        into.copy_from_slice(&data);
+        Ok(())
+    }
+}
+
+impl Debuggee for Script {
+    fn base(&self) -> Address {
+        Address(BASE)
+    }
+
+    fn next_event(&mut self, _: Duration) -> Result<Option<Event>, DebuggeeError> {
+        Ok(self.log.borrow_mut().events.pop_front())
+    }
+
+    fn resume(&mut self) -> Result<(), DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        if log.refused_resumes > 0 {
+            log.refused_resumes -= 1;
+            return Err(DebuggeeError {
+                operation: "resume",
+                code: 5,
+            });
+        }
+        log.calls.push("resume");
+        Ok(())
+    }
+
+    fn registers(&self, _: ThreadId) -> Result<Registers, DebuggeeError> {
+        Ok(self.log.borrow().registers)
+    }
+
+    fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        if log.broken_trap == Some(at) {
+            return Err(DebuggeeError {
+                operation: "insert trap",
+                code: 5,
+            });
+        }
+        log.traps.insert(at);
+        Ok(())
+    }
+
+    fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
+        assert!(self.log.borrow_mut().traps.remove(&at), "no such trap");
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> Result<(), DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        log.calls.push("terminate");
+        if !log.ignores_terminate {
+            log.events.push_back(Event::Exited { code: 1 });
+        }
+        Ok(())
+    }
+
+    fn detach(&mut self) -> Result<Option<u32>, DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        log.calls.push("detach");
+        log.detached
+    }
+}

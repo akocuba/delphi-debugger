@@ -20,7 +20,7 @@ mod td32;
 use bytes::Bytes;
 use td32::Tables;
 
-pub use lookup::{CodePlace, LineError, Scope, StopPlace, VariableInfo};
+pub use lookup::{CodePlace, LineError, ProcedureInfo, Scope, StopPlace, VariableInfo};
 pub use pe::ExeIdentity;
 
 /// Address relative to the start of the loaded program.

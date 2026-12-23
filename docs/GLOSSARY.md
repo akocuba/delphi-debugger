@@ -39,7 +39,7 @@ Zmieniony bajt kodu, który realizuje **Breakpoint** lub krok. Jeden **Breakpoin
 _Unikaj_: breakpoint, 0xCC w rozmowie z użytkownikiem
 
 **Zapis zatrzymania** (`snapshot`):
-Bieżąca procedura i jej zmienne zachowane, gdy nikt nie zapytał o **Zatrzymanie** i **Program** wznowiono.
+**Stos** i zmienne najbliższych procedur ze źródłami zachowane, gdy nikt nie zapytał o **Zatrzymanie** i **Program** wznowiono.
 _Unikaj_: log, zrzut pamięci
 
 **Pauza** (`Pause`):
@@ -59,6 +59,14 @@ _Unikaj_: prolog
 **Ramka** (`Frame`):
 Miejsce na parametry i zmienne jednego wywołania procedury.
 _Unikaj_: poziom, rekord aktywacji
+
+**Stos** (`Stack`):
+Wywołania procedur, które doprowadziły do bieżącego miejsca, od najbliższego.
+_Unikaj_: ślad, backtrace
+
+**Wywołanie prawdopodobne** (`is_certain` = false):
+Wywołanie, którego nie dowodzi **Ramka**, tylko adres znaleziony w pamięci stosu.
+_Unikaj_: niepewny, zgadywany
 
 **Luka** (`gap`):
 Miejsce na stosie, w którym mogło zniknąć co najmniej jedno wywołanie. Zawsze widoczna dla agenta.

@@ -86,7 +86,7 @@ fn is_at_breakpoint(state: &State) -> bool {
 }
 
 fn value(session: &Session<WindowsProgram>, name: &str) -> Value {
-    let variables = session.variables().unwrap();
+    let variables = session.variables(1).unwrap();
     let mut all = variables.locals.into_iter().chain(variables.globals);
     all.find(|variable| variable.name == name).unwrap().value
 }

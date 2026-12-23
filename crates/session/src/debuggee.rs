@@ -7,6 +7,14 @@ use values::{Address, Memory};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(pub u32);
 
+/// Where a stopped thread is and where its stack begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registers {
+    pub instruction: Address,
+    pub frame: Address,
+    pub stack: Address,
+}
+
 /// A failed request to the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DebuggeeError {
@@ -42,8 +50,8 @@ pub trait Debuggee: Memory {
     /// Lets the program run, also from an instruction under a trap.
     fn resume(&mut self) -> Result<(), DebuggeeError>;
 
-    /// The frame address of a stopped thread.
-    fn frame(&self, thread: ThreadId) -> Result<Address, DebuggeeError>;
+    /// Of a stopped thread.
+    fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError>;
 
     /// Inserting a trap twice is the same as once. A change that fails is
     /// undone or finished by later calls of `next_event`.

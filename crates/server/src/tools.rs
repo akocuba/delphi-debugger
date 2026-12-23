@@ -24,8 +24,10 @@ pub enum Request {
     Wait {
         seconds: u32,
     },
+    Stack,
     Variables {
         name: Option<String>,
+        frame: usize,
     },
     End(End),
 }
@@ -49,7 +51,7 @@ const PROGRAM: (&str, &str, &str, bool) = (
     false,
 );
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: "start",
         description: "Uruchamia program i zatrzymuje go przed pierwszą instrukcją. Ustaw breakpointy i wywołaj continue.",
@@ -109,14 +111,28 @@ const TOOLS: [Tool; 9] = [
         only_reads: true,
     },
     Tool {
+        name: "stack",
+        description: "Pokazuje, kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. Luka oznacza, że mogło zniknąć wywołanie, a „prawdopodobne” znaleziono tylko przeglądem stosu.",
+        arguments: &[],
+        only_reads: true,
+    },
+    Tool {
         name: "variables",
-        description: "Pokazuje zmienne lokalne bieżącej procedury i zmienne jej modułu.",
-        arguments: &[(
-            "name",
-            "string",
-            "Tylko zmienna o tej nazwie. Bez nazwy: do 100 zmiennych, najpierw lokalne.",
-            false,
-        )],
+        description: "Pokazuje zmienne lokalne procedury i zmienne jej modułu.",
+        arguments: &[
+            (
+                "name",
+                "string",
+                "Tylko zmienna o tej nazwie. Bez nazwy: do 100 zmiennych, najpierw lokalne.",
+                false,
+            ),
+            (
+                "frame",
+                "integer",
+                "Numer procedury ze stack. Domyślnie 1, najbliższa procedura ze źródłem.",
+                false,
+            ),
+        ],
         only_reads: true,
     },
     Tool {
@@ -197,7 +213,9 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
         },
         "variables" => Request::Variables {
             name: text("name")?,
+            frame: number("frame")?.map_or(1, |frame| frame as usize),
         },
+        "stack" => Request::Stack,
         "end" => Request::End(match text("how")?.as_deref() {
             None | Some("as_found") => End::AsFound,
             Some("close") => End::Close,

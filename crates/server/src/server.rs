@@ -26,6 +26,8 @@ const IDLE: Duration = Duration::from_millis(200);
 const CLOSE_ATTEMPTS: u32 = 3;
 /// How long the client may still read answers after closing the input.
 const LAST_ANSWERS: Duration = Duration::from_secs(3);
+/// How many procedures with source are kept when the program goes on by itself.
+const RECORDED_FRAMES: usize = 5;
 
 /// Serves requests until the client closes the input.
 pub fn serve(options: Options) -> std::io::Result<()> {
@@ -273,7 +275,8 @@ impl Server {
             Request::RemoveBreakpoint { id } => self.remove_breakpoint(id),
             Request::Continue => self.resume(),
             Request::Wait { seconds } => return self.wait(id, seconds).map(|()| None),
-            Request::Variables { name } => self.show_variables(name.as_deref()),
+            Request::Stack => self.show_stack(),
+            Request::Variables { name, frame } => self.show_variables(name.as_deref(), frame),
             Request::End(how) => self.end(how),
         }
         .map(Some)
@@ -376,11 +379,17 @@ impl Server {
         Ok(())
     }
 
-    fn show_variables(&mut self, name: Option<&str>) -> Result<String, String> {
+    fn show_stack(&mut self) -> Result<String, String> {
+        let stack = self.require_session()?.stack();
+        let stack = stack.map_err(|refused| text::describe_refusal(&refused))?;
+        Ok(text::describe_stack(&stack))
+    }
+
+    fn show_variables(&mut self, name: Option<&str>, frame: usize) -> Result<String, String> {
         let session = self.require_session()?;
-        let variables = session.variables();
+        let variables = session.variables(frame);
         let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
-        let place = text::describe_place(session.place().as_ref());
+        let place = text::describe_call(&variables);
         let Some(name) = name else {
             return Ok(format!("{place}\n{}", text::describe_variables(&variables)));
         };
@@ -484,11 +493,7 @@ impl Server {
         let Some(session) = self.opened.as_mut().map(|opened| &mut opened.session) else {
             return;
         };
-        let place = text::describe_place(session.place().as_ref());
-        let variables = match session.variables() {
-            Ok(variables) => text::describe_variables(&variables),
-            Err(refused) => text::describe_refusal(&refused),
-        };
+        let record = write_record(session);
         // A trap that stays for a while is skipped, so the program can go on.
         let _ = session.silence_breakpoints();
         // After an error the program is let go as soon as Windows allows.
@@ -496,7 +501,7 @@ impl Server {
         let since = stop.since;
         self.numbers.resumed_unattended += 1;
         self.missed = Some(Missed {
-            record: format!("{place}\n{variables}"),
+            record,
             since,
             stood: None,
         });
@@ -517,8 +522,8 @@ impl Server {
             false => "Breakpointy znów działają.\n",
         };
         format!(
-            "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania \
-             obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{}\n{breakpoints}",
+            "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania, \
+             zmienne z najwyżej {RECORDED_FRAMES} procedur ze źródłami:\n{}\n{breakpoints}",
             text::describe_time(missed.stood.unwrap_or_else(|| missed.since.elapsed())),
             missed.record
         )
@@ -626,6 +631,37 @@ impl Server {
             }
         }
     }
+}
+
+/// What would be lost when the program goes on. Unit variables are written once,
+/// because neighbouring calls often share a unit.
+fn write_record(session: &Session<WindowsProgram>) -> String {
+    let mut parts = vec![match session.stack() {
+        Ok(stack) => text::describe_stack(&stack),
+        Err(refused) => text::describe_refusal(&refused),
+    }];
+    let mut files = Vec::new();
+    for frame in 1..=RECORDED_FRAMES {
+        let mut variables = match session.variables(frame) {
+            Ok(variables) => variables,
+            // Fewer procedures than wanted.
+            Err(Refused::NoSuchFrame(_) | Refused::NoSource) => break,
+            Err(refused) => {
+                parts.push(text::describe_refusal(&refused));
+                break;
+            }
+        };
+        match files.contains(&variables.place.file) {
+            true => variables.globals.clear(),
+            false => files.push(variables.place.file.clone()),
+        }
+        parts.push(format!(
+            "{frame}  {}\n{}",
+            text::describe_call(&variables),
+            text::describe_variables(&variables)
+        ));
+    }
+    parts.join("\n\n")
 }
 
 #[cfg(test)]
