@@ -7,7 +7,7 @@ mod find;
 mod program;
 mod win32;
 
-pub use find::{Found, find};
+pub use find::{Found, find, find_name};
 pub use program::{AttachError, WindowsProgram};
 #[cfg(any(test, feature = "faults"))]
 pub use win32::faults;

@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use session::DebuggeeError;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, GetLastError, HANDLE,
+    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, FILETIME, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
 use windows_sys::Win32::System::Diagnostics::ToolHelp as list;
 use windows_sys::Win32::System::ProcessStatus as modules;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading as threading;
 
 pub use dbg::WOW64_CONTEXT as Context;
@@ -430,6 +431,25 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
         more = unsafe { list::Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)
+}
+
+/// How long ago a process started.
+pub fn read_age(process: &Handle) -> Result<Duration, DebuggeeError> {
+    let mut started = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut unused;
+    // SAFETY: all four are valid places for the results.
+    let result =
+        unsafe { threading::GetProcessTimes(process.0, &mut started, exited, kernel, user) };
+    check(result, "read when the program started")?;
+    let mut now = FILETIME::default();
+    // SAFETY: `now` is a valid place for the result.
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    // Counted in steps of 100 nanoseconds.
+    let count =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let steps = count(now).saturating_sub(count(started));
+    Ok(Duration::from_micros(steps / 10))
 }
 
 /// Refuses chosen calls, so that tests see what a failure leaves behind. Absent

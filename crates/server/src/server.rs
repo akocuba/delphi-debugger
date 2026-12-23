@@ -4,7 +4,8 @@
 //! debugging to a thread, and alternates between requests and events.
 
 use std::io::{BufRead, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use process::WindowsProgram;
@@ -27,26 +28,33 @@ const CLOSE_ATTEMPTS: u32 = 3;
 /// Serves requests until the client closes the input.
 pub fn serve(options: Options) -> std::io::Result<()> {
     let mut server = Server::new(options);
-    let result = converse(&mut server);
-    // Also after an error, or Windows would close a program somebody works in.
+    let (answers, writer) = write_answers();
+    converse(&mut server, &answers);
+    // First of all, or Windows would close a program somebody works in.
     server.close();
-    result
+    drop(answers);
+    writer.join().unwrap_or(Ok(()))
 }
 
-fn converse(server: &mut Server) -> std::io::Result<()> {
+/// Works until the client closes the input or stops accepting answers.
+fn converse(server: &mut Server, answers: &Sender<Value>) {
     let lines = read_lines();
     loop {
         match receive(&lines, server.is_program_running()) {
             Ok(Some(line)) => {
                 for answer in server.handle_line(&line) {
-                    send(&answer)?;
+                    if answers.send(answer).is_err() {
+                        return;
+                    }
                 }
             }
             Ok(None) => {}
-            Err(Disconnected) => return Ok(()),
+            Err(Disconnected) => return,
         }
         for answer in server.advance() {
-            send(&answer)?;
+            if answers.send(answer).is_err() {
+                return;
+            }
         }
     }
 }
@@ -82,10 +90,19 @@ fn receive(lines: &Receiver<String>, running: bool) -> Result<Option<String>, Di
     }
 }
 
-fn send(answer: &Value) -> std::io::Result<()> {
-    let mut output = std::io::stdout().lock();
-    writeln!(output, "{answer}")?;
-    output.flush()
+/// A client that does not read must not stop the debugged program, so writing
+/// has its own thread.
+fn write_answers() -> (Sender<Value>, JoinHandle<std::io::Result<()>>) {
+    let (sender, answers) = mpsc::channel::<Value>();
+    let writer = std::thread::spawn(move || {
+        let mut output = std::io::stdout().lock();
+        for answer in answers {
+            writeln!(output, "{answer}")?;
+            output.flush()?;
+        }
+        Ok(())
+    });
+    (sender, writer)
 }
 
 struct Server {
@@ -96,7 +113,9 @@ struct Server {
     /// The current stop at a breakpoint.
     stop: Option<Watch>,
     /// What the program showed before it went on by itself.
-    missed: Option<String>,
+    missed: Option<Missed>,
+    /// How long the last session took, once it is over.
+    lasted: Option<Duration>,
     /// The program should run but Windows refused to let it. Tried again until
     /// it works.
     resuming: bool,
@@ -113,6 +132,11 @@ struct Watch {
     reported: bool,
 }
 
+struct Missed {
+    record: String,
+    since: Instant,
+}
+
 struct Waiting {
     id: Value,
     deadline: Instant,
@@ -123,7 +147,15 @@ struct Waiting {
 struct Numbers {
     stops: u32,
     resumed_unattended: u32,
+    last_until_wait: Duration,
     longest_until_wait: Duration,
+}
+
+impl Numbers {
+    fn count_wait(&mut self, since_stop: Duration) {
+        self.last_until_wait = since_stop;
+        self.longest_until_wait = self.longest_until_wait.max(since_stop);
+    }
 }
 
 impl Server {
@@ -136,6 +168,7 @@ impl Server {
             waiting: None,
             stop: None,
             missed: None,
+            lasted: None,
             resuming: false,
             problem: None,
             numbers: Numbers::default(),
@@ -169,13 +202,47 @@ impl Server {
                 tool,
                 arguments,
             } => {
+                let result = self.call(&id, &tool, &arguments).transpose();
+                self.note_end();
+                let result = result.map(|result| self.add_state(&tool, result));
+                // The answer has just told about the stop.
                 if let Some(stop) = &mut self.stop {
                     stop.noticed = true;
                 }
-                let result = self.call(&id, &tool, &arguments).transpose();
                 let answer = result.map(|result| protocol::answer_call(&id, &result));
                 answer.into_iter().collect()
             }
+        }
+    }
+
+    /// Every answer tells whether the program stands, because every call turns
+    /// off the limit for the stop.
+    fn add_state(&self, tool: &str, result: Result<String, String>) -> Result<String, String> {
+        if self.opened.is_none() {
+            return result;
+        }
+        let is_told = result.is_ok() && !matches!(tool, "set_breakpoint" | "remove_breakpoint");
+        let mut addition = String::new();
+        if !is_told {
+            addition = format!("\n{}", self.describe_state());
+        }
+        if self.missed.is_some() && tool != "status" {
+            addition.push_str("\nProgram wcześniej stał i sam ruszył. Zapis odda wait.");
+        }
+        match result {
+            Ok(text) => Ok(text + &addition),
+            Err(text) => Err(text + &addition),
+        }
+    }
+
+    /// Remembers what only matters once, when the program ends or is let go.
+    fn note_end(&mut self) {
+        if let Some(opened) = &mut self.opened
+            && self.lasted.is_none()
+            && matches!(opened.session.state(), State::Ended(_))
+        {
+            self.lasted = Some(opened.since.elapsed());
+            opened.release_file();
         }
     }
 
@@ -232,6 +299,9 @@ impl Server {
     fn require_no_session(&self) -> Result<(), String> {
         match self.session().map(Session::state) {
             None | Some(State::Ended(_)) => Ok(()),
+            Some(State::Closing) => {
+                Err("Poprzedni program jest jeszcze zamykany. Spróbuj za chwilę.".to_owned())
+            }
             Some(_) => Err("Sesja już trwa. Najpierw ją zakończ przez end.".to_owned()),
         }
     }
@@ -240,6 +310,7 @@ impl Server {
         self.opened = Some(opened);
         self.stop = None;
         self.missed = None;
+        self.lasted = None;
         self.resuming = false;
         self.problem = None;
     }
@@ -250,10 +321,10 @@ impl Server {
         let breakpoint = breakpoint.map_err(|refused| text::describe_refusal(&refused))?;
         let mut answer = text::describe_breakpoint(breakpoint);
         let built_at = session.symbols().identity().linked_at;
-        if self.sources.is_newer(file, built_at) {
-            answer.push_str(
-                "\nUwaga: plik źródłowy jest nowszy niż program. Numery linii mogą nie pasować.",
-            );
+        let freshness = self.sources.compare(file, built_at);
+        if let Some(warning) = text::describe_freshness(&freshness) {
+            answer.push('\n');
+            answer.push_str(&warning);
         }
         Ok(answer)
     }
@@ -281,10 +352,8 @@ impl Server {
             }
             Err(refused) if self.resuming => {
                 let problem = text::describe_refusal(&refused);
-                self.problem = Some(problem.clone());
-                Err(format!(
-                    "Program jeszcze stoi, debugger próbuje dalej. {problem}"
-                ))
+                self.problem = Some(problem);
+                Err("Program jeszcze nie ruszył.".to_owned())
             }
             Err(refused) => Err(text::describe_refusal(&refused)),
         }
@@ -326,10 +395,12 @@ impl Server {
             self.resuming = false;
         }
         self.problem = ended.err().map(|refused| text::describe_refusal(&refused));
-        match &self.problem {
-            Some(problem) => Err(format!("Sesja jeszcze trwa, spróbuj ponownie. {problem}")),
-            None => Ok(self.describe_state()),
+        if self.problem.is_some() {
+            return Err("Sesja jeszcze trwa, spróbuj ponownie.".to_owned());
         }
+        self.missed = None;
+        self.note_end();
+        Ok(self.describe_state())
     }
 
     /// Moves the program and pending answers forward by one step.
@@ -341,6 +412,7 @@ impl Server {
                 std::thread::sleep(TURN);
             }
         }
+        self.note_end();
         let answer = self.answer_wait();
         if self.resuming {
             // The reason stays in `problem`.
@@ -372,7 +444,11 @@ impl Server {
             return None;
         }
         let waiting = self.waiting.take()?;
-        let mut answer = self.missed.take().unwrap_or_default();
+        let mut answer = String::new();
+        if let Some(missed) = self.missed.take() {
+            self.numbers.count_wait(missed.since.elapsed());
+            answer = missed.record;
+        }
         answer.push_str(&self.describe_state());
         if let Some(stop) = &mut self.stop {
             let stood = stop.since.elapsed();
@@ -381,7 +457,7 @@ impl Server {
                 text::describe_time(stood)
             ));
             if !stop.reported {
-                self.numbers.longest_until_wait = self.numbers.longest_until_wait.max(stood);
+                self.numbers.count_wait(stood);
             }
             stop.noticed = true;
             stop.reported = true;
@@ -408,19 +484,20 @@ impl Server {
         // A trap that stays for a while is skipped, so the program can go on.
         let _ = session.silence_breakpoints();
         let resumed = session.resume();
-        let stood = stop.since.elapsed();
+        let since = stop.since;
         // After an error the program is let go as soon as Windows allows.
         let outcome = match self.note_resumed(resumed) {
             Ok(()) => "został wznowiony",
             Err(_) => "powinien ruszyć, ale Windows na razie odmawia",
         };
         self.numbers.resumed_unattended += 1;
-        self.missed = Some(format!(
+        let record = format!(
             "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania \
              obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{place}\n{variables}\n\
              Breakpointy znów działają.\n\n",
-            text::describe_time(stood)
-        ));
+            text::describe_time(since.elapsed())
+        );
+        self.missed = Some(Missed { record, since });
     }
 
     /// Any call shows that somebody is there again.
@@ -450,7 +527,10 @@ impl Server {
         match session.state() {
             State::Running => "Program działa.".to_owned(),
             State::Closing => "Program jest zamykany, ale jeszcze nie zniknął.".to_owned(),
-            State::Ended(ending) => text::describe_ending(*ending),
+            State::Ended(ending) => {
+                let hits = session.breakpoints().iter().map(|b| b.hits).sum();
+                text::describe_ending(*ending, self.lasted.unwrap_or_default(), hits)
+            }
             State::Stopped(stop) => match stop.reason {
                 StopReason::Start => "Program stoi przed pierwszą instrukcją.".to_owned(),
                 StopReason::Breakpoint { id, .. } => format!(
@@ -464,7 +544,7 @@ impl Server {
 
     fn describe_status(&self) -> String {
         let mut parts = vec![self.describe_state()];
-        parts.extend(self.missed.clone());
+        parts.extend(self.missed.as_ref().map(|missed| missed.record.clone()));
         if let Some(session) = self.session() {
             parts.push(match session.origin() {
                 Origin::Launched => "Program uruchomił debugger, end go zamknie.".to_owned(),
@@ -472,14 +552,19 @@ impl Server {
             });
             let breakpoints = session.breakpoints().iter();
             parts.extend(breakpoints.map(text::describe_breakpoint));
+            parts.push(format!(
+                "Pominięte rekordy TD32: {}",
+                session.symbols().skipped_records()
+            ));
         }
         let numbers = &self.numbers;
         parts.push(format!(
             "\nDo raportu (bez nazw z programu):\n{}\nZatrzymania: {}\nSamoczynne wznowienia: {}\n\
-             Najdłuższy czas od zatrzymania do odpowiedzi wait: {}\nLimit bez pytania: {}",
+             Czas od zatrzymania do odpowiedzi wait: ostatni {}, najdłuższy {}\nLimit bez pytania: {}",
             options::describe_version(),
             numbers.stops,
             numbers.resumed_unattended,
+            text::describe_time(numbers.last_until_wait),
             text::describe_time(numbers.longest_until_wait),
             text::describe_time(self.options.unattended),
         ));

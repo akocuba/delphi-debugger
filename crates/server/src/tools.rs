@@ -58,7 +58,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "attach",
-        description: "Podłącza się do działającego programu, także bez okna. Program działa dalej. Gdy z tego samego pliku działa kilka procesów, odmowa wymienia je i oznacza pomocnicze.",
+        description: "Podłącza się do działającego programu, także bez okna. Program działa dalej. Debugger widzi tylko kod Delphi, nie JavaScript ani strony w webview. Gdy z tego samego pliku działa kilka procesów, odmowa wymienia je i oznacza pomocnicze.",
         arguments: &[
             PROGRAM,
             (
@@ -78,7 +78,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "set_breakpoint",
-        description: "Ustawia breakpoint w linii pliku źródłowego Delphi, także w działającym programie.",
+        description: "Ustawia breakpoint w linii pliku źródłowego Delphi (nie JavaScriptu), także w działającym programie.",
         arguments: &[
             ("file", "string", "Nazwa pliku, np. Unit1.pas.", true),
             ("line", "integer", "Numer linii od 1.", true),
@@ -204,7 +204,8 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
             Some("detach") => End::Detach,
             Some(_) => return Err("how to as_found, close albo detach.".to_owned()),
         }),
-        _ => Request::Status,
+        "status" => Request::Status,
+        _ => return Err("Nieznane narzędzie.".to_owned()),
     })
 }
 

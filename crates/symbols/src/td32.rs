@@ -44,7 +44,8 @@ const CLASS_RECORD: u16 = 0x0004;
 pub(crate) struct Tables {
     names: Vec<Range<usize>>,
     types: Vec<Shape>,
-    /// Sorted by address, never overlapping.
+    /// Sorted by address. Overlapping ones in a damaged file only make answers
+    /// wrong, never unsafe.
     pub procedures: Vec<Procedure>,
     pub globals: Vec<Variable>,
     /// Sorted by address.
@@ -319,7 +320,7 @@ impl Reader<'_> {
         let start = self.headers.to_rva(section, distance, data)?;
         let length = self.file.u32(offset(data, 1, 12)?)?;
         let frame_start = self.file.u32(offset(data, 1, 16)?)?;
-        if start.0.checked_add(length).is_none() || frame_start > length {
+        if start.0.checked_add(length).is_none() || (frame_start > 0 && frame_start >= length) {
             return Err(Damage {
                 offset: data,
                 reason: "a procedure reaches past the program",

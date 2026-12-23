@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fixtures::sample_exe;
 use serde_json::{Value, json};
@@ -140,7 +140,8 @@ fn assert_contains(text: &str, parts: &[&str]) {
 
 #[test]
 fn shows_variables_of_a_launched_program() {
-    let mut client = Client::new(sample_exe(), &[]);
+    let exe = copy_sample("launch.exe");
+    let mut client = Client::new(&exe, &[]);
     client.call_ok("start", json!({}));
     let place = json!({ "file": "Sample.pas", "line": 10 });
     assert_contains(
@@ -168,7 +169,13 @@ fn shows_variables_of_a_launched_program() {
     let one = client.call_ok("variables", json!({ "name": "doubled" }));
     assert_eq!(one, "Doubled = 42");
     let ended = client.call_ok("end", json!({}));
-    assert_eq!(ended, "Program zakończył się z kodem 1.");
+    assert_contains(&ended, &["z kodem 1.", "trafienia breakpointów: 2"]);
+    // Delphi must be able to build the program again. Windows needs a moment.
+    let started = Instant::now();
+    while let Err(error) = std::fs::OpenOptions::new().write(true).open(&exe) {
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     client.leave();
 }
 
@@ -224,6 +231,30 @@ fn an_unattended_program_goes_on_and_leaves_a_record() {
     assert_contains(&status, &["Samoczynne wznowienia: 1", "Zatrzymania: 2"]);
     client.leave();
     assert_eq!(running.finish(), Some(7));
+}
+
+/// Any call turns off the limit, so its answer must tell that the program
+/// stands or has stood.
+#[test]
+fn every_answer_tells_about_a_stop() {
+    let exe = copy_sample("told.exe");
+    let mut running = Running::new(&exe);
+    let mut client = Client::new(&exe, &["--unattended-seconds", "1"]);
+    client.call_ok("attach", json!({}));
+    let place = |line| json!({ "file": "Sample.pas", "line": line });
+    client.call_ok("set_breakpoint", place(12));
+    running.go();
+    std::thread::sleep(Duration::from_millis(400));
+    let answer = client.call_ok("set_breakpoint", place(14));
+    assert_contains(&answer, &["Zatrzymanie 1"]);
+    client.call_ok("continue", json!({}));
+    client.call_ok("wait", json!({}));
+    client.call_ok("continue", json!({}));
+    running.go();
+    std::thread::sleep(Duration::from_millis(1800));
+    let late = client.call("variables", json!({})).unwrap_err();
+    assert_contains(&late, &["Program działa", "sam ruszył"]);
+    client.leave();
 }
 
 #[test]
@@ -297,7 +328,15 @@ fn explains_refusals() {
         client.call("set_breakpoint", place).unwrap_err()
     };
     assert_contains(&set("Sample.pas", 13), &["12 i 14"]);
-    assert_contains(&set("Other.pas", 1), &["takim pliku"]);
+    assert_contains(&set("Other.pas", 1), &["takim pliku", "Program stoi"]);
+    let mut other = Client::new(sample_exe(), &[]);
+    let own = json!({ "process_id": std::process::id() });
+    let refusal = other.call("attach", own).unwrap_err();
+    assert_contains(&refusal, &["to mcp-", "nie sample.exe"]);
+    let nobody = other
+        .call("attach", json!({ "process_id": 3 }))
+        .unwrap_err();
+    assert_contains(&nobody, &["Proces 3 nie działa"]);
 }
 
 #[test]
@@ -308,7 +347,12 @@ fn warns_about_sources_newer_than_the_program() {
     let mut client = Client::new(sample_exe(), &["--sources", folder.to_str().unwrap()]);
     client.call_ok("start", json!({}));
     let place = json!({ "file": "Sample.pas", "line": 12 });
-    assert_contains(&client.call_ok("set_breakpoint", place), &["jest nowszy"]);
+    let answer = client.call_ok("set_breakpoint", place.clone());
+    assert_contains(&answer, &["jest nowszy"]);
+    let mut unsure = Client::new(sample_exe(), &[]);
+    unsure.call_ok("start", json!({}));
+    let answer = unsure.call_ok("set_breakpoint", place);
+    assert_contains(&answer, &["Nie sprawdzono"]);
 }
 
 #[test]

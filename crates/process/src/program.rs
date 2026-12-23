@@ -43,7 +43,9 @@ pub enum AttachError {
     NotWin32,
     AlreadyDebugged,
     /// The running program was built from other sources than the given file.
-    DifferentBuild,
+    DifferentBuild {
+        running: ExeIdentity,
+    },
     /// Attaching failed halfway and so did letting the program go. It may stand
     /// until the debugger ends, and then Windows ends it too.
     NotReleased(DebuggeeError),
@@ -129,8 +131,9 @@ impl WindowsProgram {
         if win32::is_debugged(&process)? {
             return Err(AttachError::AlreadyDebugged);
         }
-        if read_identity(&process)? != expected {
-            return Err(AttachError::DifferentBuild);
+        let running = read_identity(&process)?;
+        if running != expected {
+            return Err(AttachError::DifferentBuild { running });
         }
         win32::attach(id)?;
         let mut program = Self::new(process, id);

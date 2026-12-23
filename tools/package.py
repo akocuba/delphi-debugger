@@ -27,6 +27,7 @@ def main():
     lines = [f"{digest(path)}  {path.name}" for path in sorted(DIST.iterdir())]
     (DIST / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", "utf-8")
     archive = Path(shutil.make_archive(f"{DIST}-{commit}", "zip", DIST.parent, DIST.name))
+    print("\n".join(lines))
     print(f"{archive}\nSHA256 {digest(archive)}")
 
 

@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 
 use crate::tools;
 
-const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Without 2025-03-26, the only version that allows several messages in a line.
+const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -114,7 +115,8 @@ mod tests {
             );
             answer(&line)["result"]["protocolVersion"].clone()
         };
-        assert_eq!(ask("2025-03-26"), "2025-03-26");
+        assert_eq!(ask("2025-06-18"), "2025-06-18");
+        assert_eq!(ask("2025-03-26"), VERSIONS[0]);
         assert_eq!(ask("1999-01-01"), VERSIONS[0]);
     }
 

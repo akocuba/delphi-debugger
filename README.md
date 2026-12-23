@@ -43,9 +43,12 @@ Klient MCP uruchamia serwer z argumentami:
 
 ### Zasady, które warto znać
 
-- **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się po zamknięciu klienta.
+- **Program po sesji zostaje taki, jak przed nią.** `end` zamyka program uruchomiony przez `start`, a od podłączonego się odłącza. Tak samo dzieje się, gdy klient zamknie wejście debuggera. Klient, który zabija proces debuggera, kończy też program.
 - **Awaria debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
-- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje bieżącą procedurę ze zmiennymi i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania.
+- **Gdy Windows odmówi jednej operacji**, debugger ponawia ją sam. Dopóki się nie uda, `status` mówi, że program może stać, i podaje powód. Jeśli po zniknięciu klienta nie da się odłączyć, debugger kończy pracę, a Windows zamyka program.
+- **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
+- **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
+- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje bieżącą procedurę ze zmiennymi i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
 - **Program na innym koncie, np. usługa**, wymaga debuggera uruchomionego jako administrator.
 
 ## Architektura
@@ -113,10 +116,10 @@ python tools/check.py
 
 To samo polecenie działa w CI. Sprawdza format, Clippy, granice modułów, `unsafe`, tę tabelę modułów i testy, a na końcu podaje liczbę testów wykonanych i pominiętych. `--deny` dodaje kontrolę licencji i podatności.
 
-Testy nie potrzebują Delphi. Debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
+Testy nie potrzebują Delphi. Część z nich wymusza odmowy Windows przez opcję `faults` pakietu `process`, której gotowy program nie zawiera. Pozostałe debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
 
 ```powershell
 $env:DELPHI_TEST_FILES = "C:\folder"; cargo test -p symbols --test delphi -- --ignored
 ```
 
-Pliki do przeniesienia na inny komputer tworzy `python tools/package.py`.
+Pliki do przeniesienia na inny komputer tworzy `python tools/package.py`. CI robi to samo dla każdego commitu w `main` i podaje sumy SHA256.

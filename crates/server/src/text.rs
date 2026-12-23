@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, CodePlace, DebuggeeError, Ending, LineError, Named, Reason, Refused, Value,
-    Variables,
+    Breakpoint, CodePlace, DebuggeeError, Ending, ExeIdentity, LineError, Named, Reason, Refused,
+    Value, Variables,
 };
 use symbols::SymbolsError;
+
+use crate::sources::Freshness;
 
 const ELEVATION_REQUIRED: u32 = 740;
 
@@ -21,13 +23,14 @@ pub fn describe_symbols(error: SymbolsError) -> String {
                 .to_owned()
         }
         SymbolsError::Damaged(damage) => format!(
-            "Informacji TD32 nie można odczytać, pozycja {}: {}. Zbuduj program ponownie.",
+            "Plik exe jest niepełny albo uszkodzony. Skopiuj go lub zbuduj ponownie. \
+             Szczegóły: pozycja {}, {}.",
             damage.offset, damage.reason
         ),
     }
 }
 
-pub fn describe_attach(error: AttachError) -> String {
+pub fn describe_attach(error: AttachError, file: ExeIdentity) -> String {
     match error {
         AttachError::NotRunning => "Program już nie działa.".to_owned(),
         AttachError::AccessDenied => {
@@ -39,11 +42,12 @@ pub fn describe_attach(error: AttachError) -> String {
         AttachError::AlreadyDebugged => {
             "Do programu jest już podłączony debugger, na przykład Delphi.".to_owned()
         }
-        AttachError::DifferentBuild => {
+        AttachError::DifferentBuild { running } => format!(
             "Działający program pochodzi z innej kompilacji niż plik z konfiguracji. \
-             Uruchom go ponownie."
-                .to_owned()
-        }
+             Program: {}, plik: {}. Uruchom program ponownie albo popraw ścieżkę.",
+            describe_date(running.linked_at),
+            describe_date(file.linked_at)
+        ),
         AttachError::NotReleased(error) => format!(
             "Podłączenie się nie udało, a debugger nie może się odłączyć. Program może stać. \
              Gdy debugger się zakończy, Windows zamknie też program. {}",
@@ -56,6 +60,8 @@ pub fn describe_attach(error: AttachError) -> String {
 pub fn describe_system_error(error: &DebuggeeError) -> String {
     match error.code {
         ELEVATION_REQUIRED => "Program wymaga uprawnień administratora.".to_owned(),
+        // Refused by the debugger itself, before asking Windows.
+        0 => format!("Debugger przerwał operację: {}.", error.operation),
         code => format!("Windows odmówił: {} (kod {code}).", error.operation),
     }
 }
@@ -93,10 +99,13 @@ pub fn list_processes<'a>(found: impl Iterator<Item = &'a Found>) -> String {
         let path = process.path.as_ref();
         let path = path.map(|path| path.display().to_string());
         let path = path.unwrap_or("brak dostępu, wyższe uprawnienia".to_owned());
+        let age = process.age.map_or(String::new(), |age| {
+            format!(", działa od {}", describe_long_time(age))
+        });
         let role = process
             .started_by
             .map(|parent| format!(" (proces pomocniczy, uruchomiony przez {parent})"));
-        format!("  {}: {path}{}", process.id, role.unwrap_or_default())
+        format!("  {}: {path}{age}{}", process.id, role.unwrap_or_default())
     });
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -126,9 +135,12 @@ pub fn describe_breakpoint(breakpoint: &Breakpoint) -> String {
     text
 }
 
-pub fn describe_ending(ending: Ending) -> String {
+pub fn describe_ending(ending: Ending, lasted: Duration, hits: u32) -> String {
     match ending {
-        Ending::Exited { code } => format!("Program zakończył się z kodem {code}."),
+        Ending::Exited { code } => format!(
+            "Program zakończył się z kodem {code}. Sesja trwała {}, trafienia breakpointów: {hits}.",
+            describe_time(lasted)
+        ),
         Ending::Detached => "Debugger jest odłączony, program działa dalej.".to_owned(),
     }
 }
@@ -178,7 +190,9 @@ fn describe_reason(reason: Reason) -> String {
                 at.0
             )
         }
-        Reason::UnsupportedType(_) => "ten typ nie jest jeszcze obsługiwany".to_owned(),
+        Reason::UnsupportedType(ty) => {
+            format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
+        }
         Reason::NoFrame => "w tym miejscu procedura nie ma zmiennych na stosie".to_owned(),
         Reason::InRegister => "zmienna w rejestrze, wyłącz optymalizację".to_owned(),
     }
@@ -187,4 +201,67 @@ fn describe_reason(reason: Reason) -> String {
 /// `3,2 s`
 pub fn describe_time(time: Duration) -> String {
     format!("{:.1} s", time.as_secs_f64()).replace('.', ",")
+}
+
+/// The largest fitting unit: `3 dni`, `5 godz.`, `12 min`, `40 s`
+fn describe_long_time(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..172_800 => format!("{} godz.", seconds / 3600),
+        _ => format!("{} dni", seconds / 86_400),
+    }
+}
+
+pub fn describe_freshness(freshness: &Freshness) -> Option<String> {
+    match freshness {
+        Freshness::NotNewer => None,
+        Freshness::Newer(later) => Some(format!(
+            "Uwaga: plik źródłowy jest nowszy niż program o {}. Numery linii mogą nie pasować.",
+            describe_long_time(*later)
+        )),
+        Freshness::Unknown => Some(
+            "Nie sprawdzono, czy źródło pasuje do programu: w --sources nie ma dokładnie \
+             jednego pliku o tej nazwie."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Seconds since 1970 as `2026-12-23 14:05 UTC`.
+fn describe_date(seconds: u32) -> String {
+    let (days, minutes) = (seconds / 86_400, seconds % 86_400 / 60);
+    // Years that begin in March end with the leap day. Day 0 is 0000-03-01.
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * day + 2) / 153;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let day = day - (153 * shifted + 2) / 5 + 1;
+    let year = era * 400 + year + u32::from(month < 3);
+    format!(
+        "{year}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_dates() {
+        assert_eq!(describe_date(0), "1970-01-01 00:00 UTC");
+        assert_eq!(describe_date(951_782_399), "2000-02-28 23:59 UTC");
+        assert_eq!(describe_date(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(describe_date(1_600_000_000), "2020-09-13 12:26 UTC");
+        assert_eq!(describe_date(1_735_689_599), "2024-12-31 23:59 UTC");
+    }
 }

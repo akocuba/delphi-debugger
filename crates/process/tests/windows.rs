@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
-use process::{AttachError, WindowsProgram, find};
+use process::{AttachError, WindowsProgram, find, find_name};
 use session::{
     Address, Debuggee, End, Ending, ExeIdentity, Memory, Origin, Session, State, StopReason,
     Symbols, Value,
@@ -297,7 +297,10 @@ fn refuses_to_attach_for_a_stated_reason() {
         ..identity
     };
     let refused = |id, identity| WindowsProgram::attach(id, identity).err();
-    assert_eq!(refused(id, other), Some(AttachError::DifferentBuild));
+    assert_eq!(
+        refused(id, other),
+        Some(AttachError::DifferentBuild { running: identity })
+    );
     let own = std::process::id();
     assert_eq!(refused(own, identity), Some(AttachError::NotWin32));
     let mut first = WindowsProgram::attach(id, identity).unwrap();
@@ -315,4 +318,7 @@ fn finds_a_running_program_by_its_file_name() {
     let found = found.iter().find(|found| found.id == running.child.id());
     let path = found.unwrap().path.clone().unwrap();
     assert!(path.ends_with(Path::new("sample.exe")));
+    assert!(found.unwrap().age.unwrap() < Duration::from_secs(60));
+    let name = find_name(running.child.id()).unwrap().unwrap();
+    assert!(name.eq_ignore_ascii_case("sample.exe"));
 }

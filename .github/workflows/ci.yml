@@ -22,6 +22,15 @@ jobs:
       # The version and the Win32 target come from rust-toolchain.toml.
       - run: rustup toolchain install
       - run: python tools/check.py
+      - name: Build the package
+        if: github.ref == 'refs/heads/main'
+        run: python tools/package.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: delphi-debugger
+          path: dist/delphi-debugger/
+          if-no-files-found: error
 
   audit:
     runs-on: ubuntu-24.04
