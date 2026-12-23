@@ -145,10 +145,17 @@ fn kill(process: u32, with_descendants: bool) {
     assert!(is_done, "{problem}");
 }
 
+/// Windows does not delete the file of a process, not even of one that is just
+/// ending.
 fn wait_until_gone(exe: &Path) {
     let started = Instant::now();
-    while !find(exe).is_empty() {
-        assert!(started.elapsed() < LIMIT, "{} is left", exe.display());
+    while let Err(error) = std::fs::remove_file(exe) {
+        let left = find(exe);
+        assert!(
+            started.elapsed() < LIMIT,
+            "{} {left:?} {error}",
+            exe.display()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
