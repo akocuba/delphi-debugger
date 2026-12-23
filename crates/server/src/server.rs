@@ -126,13 +126,6 @@ struct Server {
     missed: Option<Missed>,
     /// How long the last session took, once it is over.
     lasted: Option<Duration>,
-    /// The program should run but Windows refused to let it. Tried again until
-    /// it works.
-    resuming: bool,
-    /// Why the last attempt to move the program failed.
-    problem: Option<String>,
-    /// `end` failed. Asking for the state must not bring breakpoints back.
-    leaving: bool,
     numbers: Numbers,
 }
 
@@ -183,9 +176,6 @@ impl Server {
             stop: None,
             missed: None,
             lasted: None,
-            resuming: false,
-            problem: None,
-            leaving: false,
             numbers: Numbers::default(),
         }
     }
@@ -273,10 +263,7 @@ impl Server {
         match request {
             // `status` tries it by itself and tells the result.
             Request::End(_) | Request::Status => {}
-            _ => {
-                self.leaving = false;
-                self.arm_breakpoints()?;
-            }
+            _ => self.arm_breakpoints()?,
         }
         match request {
             Request::Start { program } => self.start(program.as_deref()),
@@ -331,8 +318,6 @@ impl Server {
         self.stop = None;
         self.missed = None;
         self.lasted = None;
-        self.resuming = false;
-        self.problem = None;
     }
 
     fn set_breakpoint(&mut self, file: &str, line: u32) -> Result<String, String> {
@@ -356,29 +341,26 @@ impl Server {
     }
 
     fn resume(&mut self) -> Result<String, String> {
-        let resumed = self.require_session()?.resume();
-        self.note_resumed(resumed)?;
-        Ok("Program działa.".to_owned())
+        let session = self.require_session()?;
+        let resumed = session.resume();
+        let is_resuming = session.is_resuming();
+        self.note_running();
+        match resumed {
+            Ok(()) => Ok("Program działa.".to_owned()),
+            // The state that follows tells the reason.
+            Err(_) if is_resuming => Err("Program jeszcze nie ruszył.".to_owned()),
+            Err(refused) => Err(text::describe_refusal(&refused)),
+        }
     }
 
-    /// A refusal by Windows does not change that the program should run.
-    fn note_resumed(&mut self, resumed: Result<(), Refused>) -> Result<(), String> {
-        self.resuming = matches!(resumed, Err(Refused::Debuggee(_)));
-        match resumed {
-            Ok(()) => {
-                self.stop = None;
-                self.problem = None;
-                if let Some(missed) = &mut self.missed {
-                    missed.stood.get_or_insert(missed.since.elapsed());
-                }
-                Ok(())
-            }
-            Err(refused) if self.resuming => {
-                let problem = text::describe_refusal(&refused);
-                self.problem = Some(problem);
-                Err("Program jeszcze nie ruszył.".to_owned())
-            }
-            Err(refused) => Err(text::describe_refusal(&refused)),
+    /// Forgets the stop once the program has left it.
+    fn note_running(&mut self) {
+        if !self.is_program_running() {
+            return;
+        }
+        self.stop = None;
+        if let Some(missed) = &mut self.missed {
+            missed.stood.get_or_insert(missed.since.elapsed());
         }
     }
 
@@ -415,11 +397,9 @@ impl Server {
         let is_stopped = matches!(self.session().map(Session::state), Some(State::Stopped(_)));
         if !is_stopped {
             self.stop = None;
-            self.resuming = false;
         }
-        self.problem = ended.err().map(|refused| text::describe_refusal(&refused));
-        self.leaving = self.problem.is_some();
-        if self.leaving {
+        // The state that follows tells the reason.
+        if ended.is_err() {
             return Err("Sesja jeszcze trwa, spróbuj ponownie.".to_owned());
         }
         self.missed = None;
@@ -430,27 +410,30 @@ impl Server {
     /// Moves the program and pending answers forward by one step.
     fn advance(&mut self) -> Vec<Value> {
         if self.is_program_running() {
-            self.problem = self.take_turn().err();
-            if self.problem.is_some() {
+            let moved = self.take_turn();
+            if moved.is_err() {
                 // The same error may return at once.
                 std::thread::sleep(TURN);
             }
         }
         self.note_end();
         let answer = self.answer_wait();
-        if self.resuming {
-            // The reason stays in `problem`.
-            let _ = self.resume();
-        } else {
-            self.resume_unattended();
+        match &mut self.opened {
+            Some(opened) if opened.session.is_resuming() => {
+                // The session keeps the reason.
+                let _ = opened.session.retry_resume();
+                self.note_running();
+            }
+            _ => self.resume_unattended(),
         }
         answer.into_iter().collect()
     }
 
-    fn take_turn(&mut self) -> Result<(), String> {
-        let session = self.require_session()?;
-        let state = session.turn(TURN);
-        let state = state.map_err(|refused| text::describe_refusal(&refused))?;
+    fn take_turn(&mut self) -> Result<(), Refused> {
+        let Some(opened) = &mut self.opened else {
+            return Ok(());
+        };
+        let state = opened.session.turn(TURN)?;
         if matches!(state, State::Stopped(_)) {
             self.stop = Some(Watch {
                 since: Instant::now(),
@@ -508,7 +491,8 @@ impl Server {
         };
         // A trap that stays for a while is skipped, so the program can go on.
         let _ = session.silence_breakpoints();
-        let resumed = session.resume();
+        // After an error the program is let go as soon as Windows allows.
+        let _ = session.resume();
         let since = stop.since;
         self.numbers.resumed_unattended += 1;
         self.missed = Some(Missed {
@@ -516,17 +500,16 @@ impl Server {
             since,
             stood: None,
         });
-        // After an error the program is let go as soon as Windows allows.
-        let _ = self.note_resumed(resumed);
+        self.note_running();
     }
 
     /// Told when the agent asks, because meanwhile things may have changed.
     fn describe_missed(&self, missed: &Missed) -> String {
-        let outcome = match self.resuming {
+        let session = self.session();
+        let outcome = match session.is_some_and(Session::is_resuming) {
             true => "powinien ruszyć, ale Windows na razie odmawia",
             false => "został wznowiony",
         };
-        let session = self.session();
         let is_over = session.is_none_or(|session| matches!(session.state(), State::Ended(_)));
         let breakpoints = match session.is_some_and(Session::is_silenced) {
             _ if is_over => "",
@@ -552,18 +535,19 @@ impl Server {
 
     fn describe_state(&self) -> String {
         let state = self.describe_plain_state();
+        let Some(problem) = self.session().and_then(Session::problem) else {
+            return state;
+        };
         // A stopped program is let go again only when it should run.
-        let retry = match self.resuming || self.is_program_running() {
+        let retry = match self.session().is_some_and(Session::is_moving) {
             true => "Próbuje dalej. ",
             false => "",
         };
-        match &self.problem {
-            Some(problem) => format!(
-                "{state} Uwaga: debugger ma kłopot z prowadzeniem programu, więc program może \
-                 stać. {retry}{problem}"
-            ),
-            None => state,
-        }
+        format!(
+            "{state} Uwaga: debugger ma kłopot z prowadzeniem programu, więc program może \
+             stać. {retry}{}",
+            text::describe_system_error(problem)
+        )
     }
 
     fn describe_plain_state(&self) -> String {
@@ -589,7 +573,7 @@ impl Server {
     }
 
     fn describe_status(&mut self) -> String {
-        let refused = match self.leaving {
+        let refused = match self.session().is_some_and(Session::is_leaving) {
             true => None,
             false => self.arm_breakpoints().err(),
         };

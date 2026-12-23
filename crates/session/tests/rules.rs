@@ -24,6 +24,7 @@ struct Log {
     calls: Vec<&'static str>,
     broken_trap: Option<Address>,
     ignores_terminate: bool,
+    refused_resumes: u32,
     detached: Result<Option<u32>, DebuggeeError>,
 }
 
@@ -35,6 +36,7 @@ impl Default for Log {
             calls: Vec::new(),
             broken_trap: None,
             ignores_terminate: false,
+            refused_resumes: 0,
             detached: Ok(None),
         }
     }
@@ -64,7 +66,15 @@ impl Debuggee for Script {
     }
 
     fn resume(&mut self) -> Result<(), DebuggeeError> {
-        self.log.borrow_mut().calls.push("resume");
+        let mut log = self.log.borrow_mut();
+        if log.refused_resumes > 0 {
+            log.refused_resumes -= 1;
+            return Err(DebuggeeError {
+                operation: "resume",
+                code: 5,
+            });
+        }
+        log.calls.push("resume");
         Ok(())
     }
 
@@ -257,6 +267,28 @@ fn resuming_twice_is_refused() {
 }
 
 #[test]
+fn a_refused_resume_is_remembered_until_it_works() {
+    let (mut session, log) = stop_at_line_21(Origin::Attached);
+    log.borrow_mut().refused_resumes = 2;
+    assert!(session.resume().is_err());
+    assert!(session.is_resuming() && session.is_moving());
+    assert!(session.retry_resume().is_err());
+    assert_eq!(session.problem().unwrap().operation, "resume");
+    assert!(matches!(session.state(), State::Stopped(_)));
+    session.retry_resume().unwrap();
+    assert_eq!(*session.state(), State::Running);
+    assert!(!session.is_resuming() && session.problem().is_none());
+}
+
+#[test]
+fn a_stop_nobody_resumed_is_not_left_by_a_retry() {
+    let (mut session, _) = stop_at_line_21(Origin::Attached);
+    session.retry_resume().unwrap();
+    assert!(matches!(session.state(), State::Stopped(_)));
+    assert!(!session.is_moving());
+}
+
+#[test]
 fn a_session_ends_the_way_it_began() {
     for (origin, how, call) in [
         (Origin::Launched, End::AsFound, "terminate"),
@@ -288,6 +320,9 @@ fn a_failed_detach_can_be_repeated() {
     });
     assert!(session.end(End::AsFound).is_err());
     assert_eq!(*session.state(), State::Running);
+    assert!(session.is_leaving() && session.problem().is_some());
+    session.arm_breakpoints().unwrap();
+    assert!(!session.is_leaving() && !session.is_silenced());
     log.borrow_mut().detached = Ok(None);
     assert_eq!(
         session.end(End::AsFound),

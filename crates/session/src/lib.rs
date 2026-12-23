@@ -121,8 +121,22 @@ pub struct Session<D> {
     hits: u32,
     breakpoints: Vec<Breakpoint>,
     next_breakpoint: u32,
-    /// Breakpoints exist but the program runs past them.
-    silenced: bool,
+    arming: Arming,
+    /// The program should run but Windows refused to let it.
+    resuming: bool,
+    /// Why the last attempt to move the program failed.
+    problem: Option<DebuggeeError>,
+}
+
+/// Whether breakpoints stop the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arming {
+    Armed,
+    /// The program runs past them until somebody asks for something.
+    Silenced,
+    /// Like silenced, but because letting the program go failed. A question
+    /// alone must not bring them back.
+    Leaving,
 }
 
 impl<D: Debuggee> Session<D> {
@@ -145,7 +159,9 @@ impl<D: Debuggee> Session<D> {
             hits: 0,
             breakpoints: Vec::new(),
             next_breakpoint: 1,
-            silenced: false,
+            arming: Arming::Armed,
+            resuming: false,
+            problem: None,
         }
     }
 
@@ -168,7 +184,30 @@ impl<D: Debuggee> Session<D> {
 
     /// Whether the program runs past its breakpoints.
     pub fn is_silenced(&self) -> bool {
-        self.silenced
+        self.arming != Arming::Armed
+    }
+
+    /// Whether the last attempt to end the session failed and left breakpoints
+    /// off.
+    pub fn is_leaving(&self) -> bool {
+        self.arming == Arming::Leaving
+    }
+
+    /// Whether the program stands although it was told to run.
+    pub fn is_resuming(&self) -> bool {
+        self.resuming
+    }
+
+    /// Whether calling [`Session::turn`] and [`Session::retry_resume`] moves
+    /// anything forward.
+    pub fn is_moving(&self) -> bool {
+        self.resuming || matches!(self.state, State::Running | State::Closing)
+    }
+
+    /// Why the last attempt to move the program failed. While there is a
+    /// problem, the program may stand whatever the state says.
+    pub fn problem(&self) -> Option<&DebuggeeError> {
+        self.problem.as_ref()
     }
 
     pub fn breakpoints(&self) -> &[Breakpoint] {
@@ -198,7 +237,7 @@ impl<D: Debuggee> Session<D> {
                 return Err(Refused::DifferentCode);
             }
         }
-        if !self.silenced {
+        if !self.is_silenced() {
             self.insert_traps(&breakpoint.places)?;
         }
         self.next_breakpoint += 1;
@@ -212,7 +251,7 @@ impl<D: Debuggee> Session<D> {
         let removed = self
             .breakpoints
             .remove(index.ok_or(Refused::UnknownBreakpoint)?);
-        if self.silenced {
+        if self.is_silenced() {
             return Ok(());
         }
         let needed = self.trap_places();
@@ -223,8 +262,8 @@ impl<D: Debuggee> Session<D> {
     /// Lets the program pass all breakpoints without forgetting them. Even
     /// after an error no breakpoint stops the program.
     pub fn silence_breakpoints(&mut self) -> Result<(), Refused> {
-        if !self.silenced {
-            self.silenced = true;
+        if !self.is_silenced() {
+            self.arming = Arming::Silenced;
             let places = self.trap_places();
             remove_traps(&mut self.debuggee, &places)?;
         }
@@ -233,32 +272,46 @@ impl<D: Debuggee> Session<D> {
 
     /// Reverses [`Session::silence_breakpoints`].
     pub fn arm_breakpoints(&mut self) -> Result<(), Refused> {
-        if self.silenced && self.require_alive().is_ok() {
+        if self.is_silenced() && self.require_alive().is_ok() {
+            // Also when it fails: somebody wants to go on debugging.
+            self.arming = Arming::Silenced;
             let places: Vec<_> = self.trap_places().into_iter().collect();
             self.insert_traps(&places)?;
-            self.silenced = false;
+            self.arming = Arming::Armed;
         }
         Ok(())
     }
 
+    /// A refusal by Windows does not change that the program should run. Call
+    /// [`Session::retry_resume`] until it does.
     pub fn resume(&mut self) -> Result<(), Refused> {
         self.require_alive()?;
         if self.state == State::Running {
             return Err(Refused::AlreadyRunning);
         }
-        self.debuggee.resume()?;
-        self.state = State::Running;
-        Ok(())
+        let resumed = self.debuggee.resume();
+        self.resuming = resumed.is_err();
+        self.problem = resumed.err();
+        if resumed.is_ok() {
+            self.state = State::Running;
+        }
+        Ok(resumed?)
+    }
+
+    /// Repeats a refused [`Session::resume`]. Does nothing otherwise.
+    pub fn retry_resume(&mut self) -> Result<(), Refused> {
+        match self.resuming {
+            true => self.resume(),
+            false => Ok(()),
+        }
     }
 
     /// Handles at most one event. Call it repeatedly while the program runs.
     pub fn turn(&mut self, wait: Duration) -> Result<&State, Refused> {
         if matches!(self.state, State::Running | State::Closing) {
-            match self.debuggee.next_event(wait)? {
-                Some(Event::Exited { code }) => self.state = State::Ended(Ending::Exited { code }),
-                Some(Event::TrapHit { thread, at }) => self.handle_trap(thread, at)?,
-                None => {}
-            }
+            let handled = self.handle_event(wait);
+            self.problem = handled.err();
+            handled?;
         }
         Ok(&self.state)
     }
@@ -299,13 +352,26 @@ impl<D: Debuggee> Session<D> {
 
     /// Ends the session. After an error the session is still usable.
     pub fn end(&mut self, how: End) -> Result<&State, Refused> {
+        let ended = self.finish(how);
+        if !matches!(self.state, State::Stopped(_)) {
+            self.resuming = false;
+        }
+        self.problem = ended.err();
+        if ended.is_err() && self.is_silenced() {
+            self.arming = Arming::Leaving;
+        }
+        ended?;
+        Ok(&self.state)
+    }
+
+    fn finish(&mut self, how: End) -> Result<(), DebuggeeError> {
         let close = match how {
             End::Close => true,
             End::Detach => false,
             End::AsFound => self.origin == Origin::Launched,
         };
         match self.state {
-            State::Ended(_) => return Ok(&self.state),
+            State::Ended(_) => return Ok(()),
             State::Closing => {}
             _ if close => {
                 self.debuggee.terminate()?;
@@ -314,7 +380,7 @@ impl<D: Debuggee> Session<D> {
             _ => {
                 let detached = self.debuggee.detach().inspect_err(|_| {
                     // Arming inserts whatever is missing.
-                    self.silenced = true;
+                    self.arming = Arming::Silenced;
                     self.state = State::Running;
                 })?;
                 self.state = State::Ended(match detached {
@@ -325,9 +391,9 @@ impl<D: Debuggee> Session<D> {
         }
         let started = Instant::now();
         while self.state == State::Closing && started.elapsed() < CLOSING_LIMIT {
-            self.turn(Duration::from_millis(50))?;
+            self.handle_event(Duration::from_millis(50))?;
         }
-        Ok(&self.state)
+        Ok(())
     }
 
     fn require_alive(&self) -> Result<(), Refused> {
@@ -346,7 +412,7 @@ impl<D: Debuggee> Session<D> {
 
     /// Either all traps are inserted or none.
     fn insert_traps(&mut self, places: &[Address]) -> Result<(), DebuggeeError> {
-        let mut present = match self.silenced {
+        let mut present = match self.is_silenced() {
             true => BTreeSet::new(),
             false => self.trap_places(),
         };
@@ -366,10 +432,19 @@ impl<D: Debuggee> Session<D> {
         Ok(())
     }
 
-    fn handle_trap(&mut self, thread: ThreadId, at: Address) -> Result<(), Refused> {
+    fn handle_event(&mut self, wait: Duration) -> Result<(), DebuggeeError> {
+        match self.debuggee.next_event(wait)? {
+            Some(Event::Exited { code }) => self.state = State::Ended(Ending::Exited { code }),
+            Some(Event::TrapHit { thread, at }) => self.handle_trap(thread, at)?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn handle_trap(&mut self, thread: ThreadId, at: Address) -> Result<(), DebuggeeError> {
         // A trap that could not be removed in time.
-        if self.silenced {
-            return Ok(self.debuggee.resume()?);
+        if self.is_silenced() {
+            return self.debuggee.resume();
         }
         let mut hit = None;
         for breakpoint in &mut self.breakpoints {
@@ -380,7 +455,7 @@ impl<D: Debuggee> Session<D> {
         }
         // While closing, the program must run to its end whatever it meets.
         let Some(id) = hit.filter(|_| self.state == State::Running) else {
-            return Ok(self.debuggee.resume()?);
+            return self.debuggee.resume();
         };
         self.stops += 1;
         self.hits += 1;

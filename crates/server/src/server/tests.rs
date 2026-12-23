@@ -78,6 +78,10 @@ impl Drop for Scene {
     }
 }
 
+fn has_problem(server: &Server) -> bool {
+    server.session().unwrap().problem().is_some()
+}
+
 #[test]
 fn a_refused_continue_is_repeated_without_the_agent() {
     let mut scene = Scene::new();
@@ -85,7 +89,7 @@ fn a_refused_continue_is_repeated_without_the_agent() {
     plan(Call::ContinueEvent, 0, 1);
     assert!(scene.call("continue").is_err());
     scene.advance_until("running", |server| {
-        server.is_program_running() && server.problem.is_none()
+        server.is_program_running() && !has_problem(server)
     });
     // It really runs: the same breakpoint is reached again.
     scene.stop();
@@ -97,17 +101,17 @@ fn a_lasting_failure_is_visible_and_ends_with_its_cause() {
     let mut scene = Scene::new();
     scene.stop();
     plan(Call::ContinueEvent, 0, u32::MAX);
-    scene.advance_until("resuming", |server| server.resuming);
+    scene.advance_until("resuming", |server| server.session().unwrap().is_resuming());
     let status = scene.call("status").unwrap();
     assert!(status.contains("może stać"), "{status}");
     assert!(status.contains("planned failure"), "{status}");
     for _ in 0..5 {
         scene.server.advance();
     }
-    assert!(scene.server.problem.is_some(), "asking stops nothing");
+    assert!(has_problem(&scene.server), "asking stops nothing");
     plan(Call::ContinueEvent, 0, 0);
     scene.advance_until("running", |server| {
-        server.is_program_running() && server.problem.is_none()
+        server.is_program_running() && !has_problem(server)
     });
     let status = scene.call("status").unwrap();
     assert!(!status.contains("może stać"), "{status}");
@@ -119,7 +123,7 @@ fn a_failure_while_running_is_visible_too() {
     let mut scene = Scene::new();
     plan(Call::WriteContext, 0, u32::MAX);
     scene.go();
-    scene.advance_until("in trouble", |server| server.problem.is_some());
+    scene.advance_until("in trouble", has_problem);
     let status = scene.call("status").unwrap();
     assert!(status.contains("Program działa. Uwaga"), "{status}");
     plan(Call::WriteContext, 0, 0);
