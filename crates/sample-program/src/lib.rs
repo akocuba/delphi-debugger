@@ -26,6 +26,15 @@ global_asm!(
     ".long 41f - _sample_fail",
     ".long 42f - _sample_fail",
     ".long 43f - _sample_fail",
+    ".long _sample_descend - _sample_compute",
+    ".long 51f - _sample_descend",
+    ".long 52f - _sample_descend",
+    ".long 53f - _sample_descend",
+    ".long 54f - _sample_descend",
+    ".long _sample_rest - _sample_compute",
+    ".long 61f - _sample_rest",
+    ".long 62f - _sample_rest",
+    ".long 63f - _sample_rest",
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
@@ -95,6 +104,36 @@ global_asm!(
     "pop ebp",
     "ret",
     "43:",
+    ".globl _sample_descend",
+    "_sample_descend:", // line 50: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "51:", // if Depth > 0 then Descend(Depth - 1)
+    "mov edx, [ebp-4]",
+    "test edx, edx",
+    "jz 52f",
+    "dec edx",
+    "call _sample_descend",
+    "52:", // Inc(Level)
+    "lock inc dword ptr [_sample_level]",
+    "53:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "54:",
+    ".globl _sample_rest",
+    "_sample_rest:", // line 60: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "61:", // Window.ShowModal
+    "call _sample_wait",
+    "62:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "63:",
     ".data",
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
@@ -141,6 +180,8 @@ global_asm!(
     ".balign 8",
     "_sample_product:",
     ".double 1.5",
+    "_sample_level:",
+    ".long 0",
     ".text",
 );
 
@@ -149,6 +190,8 @@ unsafe extern "C" {
     /// Not a C function, see [`compute`].
     fn sample_total();
     fn sample_fail();
+    fn sample_descend();
+    fn sample_rest();
 }
 
 /// The code and the number of arguments that Delphi uses.
@@ -159,6 +202,38 @@ const ARGUMENTS: u32 = 7;
 extern "C" fn sample_report(arguments: *const usize) {
     // SAFETY: the helper has just put that many arguments there.
     unsafe { RaiseException(DELPHI_EXCEPTION, 0, ARGUMENTS, arguments) };
+}
+
+/// Stands in Windows until somebody answers, like a modal window.
+#[unsafe(no_mangle)]
+extern "C" fn sample_wait() {
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+/// Calls itself `depth` times.
+pub fn descend(depth: i32) {
+    // SAFETY: as in [`compute`].
+    unsafe {
+        asm!(
+            "call {procedure}",
+            procedure = sym sample_descend,
+            inlateout("edx") depth => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Reads one line of the input in the middle of a procedure.
+pub fn rest() {
+    // SAFETY: as in [`compute`].
+    unsafe {
+        asm!(
+            "call {procedure}",
+            procedure = sym sample_rest,
+            inlateout("edx") 0 => _,
+            clobber_abi("C"),
+        );
+    }
 }
 
 /// Raises an exception. Returns when somebody has handled it.

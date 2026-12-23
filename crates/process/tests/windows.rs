@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use fixtures::{SAMPLE_FILE, SampleLines, sample_exe};
 use process::{AttachError, WindowsProgram, find, find_name};
 use session::{
-    Address, Debuggee, End, Ending, ExeIdentity, Memory, Origin, Session, State, StopReason,
-    Symbols, Value,
+    Address, Debuggee, End, Ending, ExeIdentity, How, Memory, Origin, Session, State, StepNote,
+    StepProgress, StopReason, Symbols, Value,
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -459,4 +459,227 @@ fn finds_a_running_program_by_its_file_name() {
     assert!(started.elapsed().unwrap() < Duration::from_secs(60));
     let name = find_name(running.child.id()).unwrap().unwrap();
     assert!(name.eq_ignore_ascii_case("sample.exe"));
+}
+
+/// Stands at a breakpoint in this line, which is then removed.
+fn stand_at(running: &mut Running, line: u16) -> Session<WindowsProgram> {
+    let mut session = running.attach();
+    let id = session
+        .set_breakpoint(SAMPLE_FILE, u32::from(line))
+        .unwrap()
+        .id;
+    running.go();
+    assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+    session.remove_breakpoint(id).unwrap();
+    session
+}
+
+fn step(session: &mut Session<WindowsProgram>, how: How) -> Option<StepNote> {
+    session.step(how).unwrap();
+    match wait_for_change(session) {
+        State::Stopped(stop) => match stop.reason {
+            StopReason::Step { note, .. } => note,
+            reason => panic!("{reason:?}"),
+        },
+        state => panic!("{state:?}"),
+    }
+}
+
+fn line(session: &Session<WindowsProgram>) -> u16 {
+    u16::try_from(session.place().unwrap().place.line).unwrap()
+}
+
+/// All procedures of the sample that a step can change.
+fn read_code(running: &Running) -> Vec<u8> {
+    let symbols = read_symbols();
+    let place = symbols.find_line(SAMPLE_FILE, 11).unwrap()[0].at;
+    let mut program = WindowsProgram::attach(running.child.id(), symbols.identity()).unwrap();
+    let mut code = vec![0; 0x200];
+    let at = Address(program.base().0 + place.0);
+    program.read(at, &mut code).unwrap();
+    program.detach().unwrap();
+    code
+}
+
+#[test]
+fn steps_from_a_line_to_the_end_of_own_code() {
+    let mut running = Running::new("go");
+    let mut session = stand_at(&mut running, SampleLines::DOUBLE_COUNT);
+    for expected in [
+        SampleLines::DOUBLE_PRODUCT,
+        SampleLines::END,
+        // Back through a library without a frame.
+        SampleLines::APPLY,
+        SampleLines::TOTAL_END,
+    ] {
+        assert_eq!(step(&mut session, How::Over), None);
+        assert_eq!(line(&session), expected);
+    }
+    assert_eq!(value(&session, "Amount"), Value::Integer(21));
+    // Whoever called `Total` has no source.
+    session.step(How::Over).unwrap();
+    while session.step_progress() != Some(StepProgress::NoCaller) {
+        session.turn(Duration::from_millis(100)).unwrap();
+        assert_eq!(*session.state(), State::Running);
+    }
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn steps_into_a_procedure_and_out_again() {
+    let mut running = Running::new("descend");
+    let mut session = stand_at(&mut running, SampleLines::DEEPER);
+    assert_eq!(value(&session, "Depth"), Value::Integer(3));
+    for depth in [2, 1, 0] {
+        assert_eq!(step(&mut session, How::Into), None);
+        assert_eq!(line(&session), SampleLines::DEEPER);
+        assert_eq!(value(&session, "Depth"), Value::Integer(depth));
+    }
+    for depth in [1, 2] {
+        assert_eq!(step(&mut session, How::Out), None);
+        assert_eq!(line(&session), SampleLines::DEEPER);
+        assert_eq!(value(&session, "Depth"), Value::Integer(depth));
+    }
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// Deeper calls pass the same lines first.
+#[test]
+fn a_step_over_a_recursive_call_stays_in_its_own_call() {
+    let mut running = Running::new("descend");
+    let mut session = stand_at(&mut running, SampleLines::DEEPER);
+    assert_eq!(step(&mut session, How::Over), None);
+    assert_eq!(line(&session), SampleLines::COUNT_LEVEL);
+    assert_eq!(value(&session, "Depth"), Value::Integer(3));
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn into_a_library_ends_in_the_next_line_and_says_so() {
+    let mut running = Running::new("go");
+    let mut session = stand_at(&mut running, SampleLines::APPLY);
+    let note = step(&mut session, How::Into);
+    assert_eq!(note, Some(StepNote::NotEntered));
+    assert_eq!(line(&session), SampleLines::TOTAL_END);
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// Four threads run the same procedures all the time.
+#[test]
+fn a_step_stays_in_its_thread() {
+    let mut running = Running::new("threads");
+    let mut session = stand_at(&mut running, SampleLines::DOUBLE_COUNT);
+    for _ in 0..50 {
+        let count = value(&session, "Count");
+        let Value::Integer(number) = count else {
+            panic!("{count:?}");
+        };
+        step(&mut session, How::Over);
+        assert_eq!(line(&session), SampleLines::DOUBLE_PRODUCT);
+        assert_eq!(value(&session, "Count"), count);
+        assert_eq!(value(&session, "Doubled"), Value::Integer(2 * number));
+        step(&mut session, How::Out);
+        assert_eq!(line(&session), SampleLines::APPLY);
+        assert_eq!(value(&session, "Amount"), count);
+        let line = u32::from(SampleLines::DOUBLE_COUNT);
+        let id = session.set_breakpoint(SAMPLE_FILE, line).unwrap().id;
+        session.resume(false).unwrap();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        session.remove_breakpoint(id).unwrap();
+    }
+    session.end(End::Detach).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn exceptions_of_another_thread_do_not_disturb_a_step() {
+    let mut running = Running::new("storm-rest");
+    let mut session = stand_at(&mut running, SampleLines::WAIT);
+    let before = session.exception_count();
+    session.step(How::Over).unwrap();
+    let started = Instant::now();
+    while session.exception_count() < before + 100 {
+        assert!(started.elapsed() < LIMIT, "too slow");
+        session.turn(Duration::from_millis(100)).unwrap();
+        assert_eq!(*session.state(), State::Running);
+    }
+    running.go();
+    assert!(matches!(wait_for_change(&mut session), State::Stopped(_)));
+    assert_eq!(line(&session), SampleLines::REST_END);
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn an_exception_in_the_line_ends_the_step_there() {
+    let mut running = Running::new("raise");
+    let mut session = stand_at(&mut running, SampleLines::RAISE);
+    session.step(How::Over).unwrap();
+    assert!(is_at_exception(&wait_for_change(&mut session)));
+    assert_eq!(line(&session), SampleLines::RAISE);
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// The line waits in Windows, like one that shows a modal window.
+#[test]
+fn leaves_the_program_as_it_was_in_the_middle_of_a_long_step() {
+    let mut running = Running::new("rest");
+    let before = read_code(&running);
+    for pauses in [false, true] {
+        for how in [How::Over, How::Into] {
+            let mut session = stand_at(&mut running, SampleLines::WAIT);
+            session.step(how).unwrap();
+            for _ in 0..3 {
+                session.turn(Duration::from_millis(20)).unwrap();
+            }
+            assert_eq!(*session.state(), State::Running);
+            if pauses {
+                assert!(matches!(session.pause().unwrap(), State::Stopped(_)));
+                assert!(session.step_progress().is_none());
+            }
+            assert_eq!(*session.end(End::AsFound).unwrap(), DETACHED);
+            assert_eq!(read_code(&running), before, "{how:?}, pause: {pauses}");
+            running.go();
+        }
+    }
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn a_long_step_ends_when_the_call_comes_back() {
+    let mut running = Running::new("rest");
+    let mut session = stand_at(&mut running, SampleLines::WAIT);
+    session.step(How::Over).unwrap();
+    session.turn(Duration::from_millis(50)).unwrap();
+    session.turn(Duration::from_millis(50)).unwrap();
+    let going = StepProgress::Going {
+        is_uncertain: false,
+    };
+    assert_eq!(session.step_progress(), Some(going));
+    running.go();
+    assert!(matches!(wait_for_change(&mut session), State::Stopped(_)));
+    assert_eq!(line(&session), SampleLines::REST_END);
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+/// Both the step and the threads around it may be anywhere.
+#[test]
+fn detaches_in_the_middle_of_a_step_with_busy_threads() {
+    for turns in 0..12 {
+        let mut running = Running::new("threads");
+        let mut session = stand_at(&mut running, SampleLines::DOUBLE_COUNT);
+        let how = if turns % 2 == 0 { How::Out } else { How::Over };
+        session.step(how).unwrap();
+        for _ in 0..turns / 4 {
+            session.turn(Duration::ZERO).unwrap();
+        }
+        session.end(End::Detach).unwrap();
+        assert_eq!(running.finish(), 7, "after {turns} turns");
+    }
 }

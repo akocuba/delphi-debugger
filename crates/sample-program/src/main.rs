@@ -10,13 +10,16 @@
 //! every call. `storm` does that all the time in another
 //! thread. `fault` reads a wrong address before every call and survives it. `noise` also
 //! works like `go`, but sends debug messages and starts threads all the time.
+//! `descend` calls a procedure that calls itself before every call. `rest`
+//! needs a second line, for which it waits inside a procedure. `storm-rest`
+//! does both.
 #![windows_subsystem = "windows"]
 
 use std::io::{BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use sample_program::{DELPHI_EXCEPTION, compute, fail};
+use sample_program::{DELPHI_EXCEPTION, compute, descend, fail, rest};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, OutputDebugStringA, SEM_FAILCRITICALERRORS,
@@ -62,12 +65,7 @@ fn main() -> ExitCode {
             })
         }
         "storm" => {
-            handle_exceptions();
-            std::thread::spawn(|| {
-                loop {
-                    fail(5);
-                }
-            });
+            begin_storm();
             announce();
             std::io::stdin().lock().lines().all(|_| compute(21) == 42)
         }
@@ -75,6 +73,24 @@ fn main() -> ExitCode {
             std::thread::spawn(make_noise);
             announce();
             std::io::stdin().lock().lines().all(|_| compute(21) == 42)
+        }
+        "descend" => {
+            announce();
+            std::io::stdin().lock().lines().all(|_| {
+                descend(3);
+                compute(21) == 42
+            })
+        }
+        "rest" | "storm-rest" => {
+            if mode == "storm-rest" {
+                begin_storm();
+            }
+            announce();
+            // Not locked, because the procedure reads too.
+            while matches!(std::io::stdin().read_line(&mut String::new()), Ok(1..)) {
+                rest();
+            }
+            compute(21) == 42
         }
         "helper" => run_with_helper(),
         "threads" => {
@@ -119,6 +135,15 @@ unsafe extern "system" fn go_on_after_fail(exception: *mut EXCEPTION_POINTERS) -
         }
         _ => NOT_MINE,
     }
+}
+
+fn begin_storm() {
+    handle_exceptions();
+    std::thread::spawn(|| {
+        loop {
+            fail(5);
+        }
+    });
 }
 
 fn read_wrong_address() {

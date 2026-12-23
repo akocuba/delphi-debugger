@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 use process::{AttachError, Found};
 use session::{
     Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, LineError,
-    Named, Nearest, Reason, Refused, Stack, StackEnd, ThreadId, Value, Variables,
+    Named, Nearest, Reason, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId, Value,
+    Variables,
 };
 use symbols::SymbolsError;
 
@@ -76,7 +77,9 @@ pub fn describe_system_error(error: &DebuggeeError) -> String {
 
 pub fn describe_refusal(refused: &Refused) -> String {
     match refused {
-        Refused::NotStopped => "Program działa. Stos i zmienne widać po zatrzymaniu.".to_owned(),
+        Refused::NotStopped => {
+            "Program działa. Stos, zmienne i krok są dostępne po zatrzymaniu.".to_owned()
+        }
         Refused::NotStarted => "Program jeszcze nie wszedł do kodu.".to_owned(),
         Refused::AlreadyRunning => "Program już działa.".to_owned(),
         Refused::Closing => "Program jest właśnie zamykany.".to_owned(),
@@ -98,6 +101,11 @@ pub fn describe_refusal(refused: &Refused) -> String {
                 .to_owned()
         }
         Refused::UnknownBreakpoint => "Nie ma takiego breakpointa.".to_owned(),
+        Refused::CannotStep => {
+            "Krok zaczyna się tylko od breakpointu albo poprzedniego kroku. Ustaw breakpoint w \
+             linii, którą chcesz zobaczyć, i wywołaj continue."
+                .to_owned()
+        }
         Refused::NoSource => "Na stosie nie ma procedury z informacjami o liniach.".to_owned(),
         Refused::NoSuchFrame(count) => {
             format!("Nie ma takiej ramki. Ramki na stosie mają numery od 1 do {count}.")
@@ -147,6 +155,41 @@ pub fn describe_nearest(nearest: Option<&Nearest>) -> String {
     }
 }
 
+pub fn describe_step_note(note: &StepNote) -> String {
+    match note {
+        StepNote::Refused(error) => format!(
+            "Krok się nie dokończył, można go powtórzyć. {}",
+            describe_system_error(error)
+        ),
+        StepNote::NotEntered => "Linia wywołała tylko procedury bez źródeł. Jeśli któraś z nich \
+             woła nasz kod, ustaw w nim breakpoint."
+            .to_owned(),
+        StepNote::MissedCaller => {
+            "Na stosie była luka, bliższy wołający mógł zostać pominięty.".to_owned()
+        }
+    }
+}
+
+pub fn describe_step_progress(progress: StepProgress) -> String {
+    match progress {
+        StepProgress::Going {
+            is_uncertain: false,
+        } => "Krok trwa, program działa. Wywołaj wait.",
+        StepProgress::Going { is_uncertain: true } => {
+            "Krok trwa, program działa. Wołający był niepewny, krok może się nie skończyć. \
+             Wywołaj wait albo pause."
+        }
+        StepProgress::NoCaller => {
+            "Krok jest zakończony, program działa dalej. Bieżącej procedury nie wywołał nasz kod."
+        }
+        StepProgress::Lost => {
+            "Krok się nie dokończył, program działa dalej. Wątek się skończył albo nie dało się \
+             go śledzić."
+        }
+    }
+    .to_owned()
+}
+
 /// `EConvertError` or the code of Windows.
 pub fn describe_kind(exception: &Exception) -> String {
     match &exception.class {
@@ -164,6 +207,24 @@ pub fn describe_exceptions<'a>(
     (count > 0).then(|| {
         format!(
             "Ostatnie wyjątki, od najnowszego ({} z {count} w tej sesji):\n{}",
+            rows.len(),
+            rows.join("\n")
+        )
+    })
+}
+
+/// Those of `count` raised during a step that are still kept, the latest first.
+pub fn describe_step_exceptions<'a>(
+    exceptions: impl Iterator<Item = &'a Exception>,
+    count: u32,
+) -> Option<String> {
+    let rows: Vec<_> = exceptions
+        .take(count as usize)
+        .map(describe_exception)
+        .collect();
+    (count > 0).then(|| {
+        format!(
+            "Wyjątki podczas kroku, od najnowszego ({} z {count}):\n{}",
             rows.len(),
             rows.join("\n")
         )

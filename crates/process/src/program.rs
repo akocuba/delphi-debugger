@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use session::{
-    Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, Raised, Registers, ThreadId,
-    Unreadable,
+    Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, Raised, Registers, Stepped,
+    ThreadId, Unreadable,
 };
 
 use crate::win32::{self, DebugEvent, EventKind, Handle, ThreadHandle};
@@ -419,12 +419,23 @@ impl WindowsProgram {
         self.traps.contains_key(&at) || self.former_traps.contains(&at)
     }
 
-    /// Runs the original instruction under a trap. Other threads must not run
-    /// meanwhile, because they would pass the place without stopping.
-    ///
-    /// Returns an error only while the program still stands at the trap. What
-    /// fails later is tried again by [`Debuggee::next_event`].
+    /// Lets the program go on from an instruction under a trap.
     fn step_over_trap(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
+        self.run_instruction(thread, at)?;
+        // Every thread is free. Only now the stepped thread goes on, unless it
+        // raised an exception that the session should see first.
+        if self.unreported.is_none() {
+            let _ = self.answer();
+        }
+        Ok(())
+    }
+
+    /// Runs one original instruction, also under a trap. Other threads must not
+    /// run meanwhile, because they would pass the place without stopping.
+    ///
+    /// Returns an error only while the program still stands in front of it. What
+    /// fails later is tried again by [`Debuggee::next_event`].
+    fn run_instruction(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
         let others = self.threads.keys().filter(|id| **id != thread);
         for other in others.copied().collect::<Vec<_>>() {
             // A thread that is just ending refuses.
@@ -437,13 +448,7 @@ impl WindowsProgram {
         // The second attempt is still in time: nobody has passed the place yet.
         let _ = self.put_trap_back(at).or_else(|_| self.put_trap_back(at));
         let _ = self.free_all();
-        begun?;
-        // Every thread is free. Only now the stepped thread goes on, unless it
-        // raised an exception that the session should see first.
-        if self.unreported.is_none() {
-            let _ = self.answer();
-        }
-        Ok(())
+        begun
     }
 
     fn begin_step(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
@@ -575,12 +580,10 @@ impl WindowsProgram {
         let deadline = Instant::now() + PAUSE_LIMIT;
         loop {
             let held = self.hold_all();
-            let mut wait = Duration::ZERO;
-            if held.is_err() {
-                // The ending thread may need the others.
-                self.free_all()?;
-                wait = ENDING_THREAD;
-            }
+            let wait = match held {
+                Ok(()) => Duration::ZERO,
+                Err(_) => ENDING_THREAD,
+            };
             if let Some(event) = self.take_events(wait)? {
                 return Ok(Some(event));
             }
@@ -760,6 +763,25 @@ impl Debuggee for WindowsProgram {
             true => self.step_over_trap(thread, at),
             false => self.answer(),
         }
+    }
+
+    fn step(&mut self) -> Result<Stepped, DebuggeeError> {
+        self.move_back()?;
+        let Some(thread) = self.owed.as_ref().map(|owed| owed.thread) else {
+            return Err(DebuggeeError {
+                operation: "step a thread that has not stopped the program",
+                code: 0,
+            });
+        };
+        let at = win32::read_context(self.thread(thread)?)?.Eip;
+        self.run_instruction(thread, at)?;
+        if let Some(event) = self.take_known_event() {
+            return Ok(Stepped::Event(event));
+        }
+        Ok(match self.owed {
+            Some(_) => Stepped::Done,
+            None => Stepped::Running,
+        })
     }
 
     fn threads(&self) -> Vec<ThreadId> {

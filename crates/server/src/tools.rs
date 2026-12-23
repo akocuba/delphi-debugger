@@ -1,7 +1,7 @@
 //! Tools offered to the agent and their arguments.
 
 use serde_json::{Map, Value, json};
-use session::End;
+use session::{End, How};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
@@ -24,6 +24,7 @@ pub enum Request {
         stop_on_exception: bool,
     },
     Pause,
+    Step(How),
     Wait {
         seconds: u32,
     },
@@ -56,7 +57,7 @@ const PROGRAM: (&str, &str, &str, bool) = (
     false,
 );
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         name: "start",
         description: "Uruchamia program i zatrzymuje go przed pierwszą instrukcją. Ustaw breakpointy i wywołaj continue.",
@@ -113,6 +114,17 @@ const TOOLS: [Tool; 11] = [
         name: "pause",
         description: "Zatrzymuje działający program tam, gdzie jest. Pokazuje stos głównego wątku i inne wątki z naszym kodem. Przydatne, gdy program wisi albo pokazuje okno z błędem.",
         arguments: &[],
+        only_reads: false,
+    },
+    Tool {
+        name: "step",
+        description: "Wykonuje krok od breakpointu albo poprzedniego kroku i czeka na wynik do 5 s. Dłuższy krok trwa dalej: program działa, można w nim klikać, wynik odda wait, a pause odwoła krok. Breakpoint po drodze i wyjątek w tym samym wątku kończą krok.",
+        arguments: &[(
+            "how",
+            "string",
+            "over (domyślnie): do następnej linii tej procedury. into: także do naszej procedury wywołanej wprost z tej linii. out: do najbliższej naszej procedury, która wywołała bieżącą.",
+            false,
+        )],
         only_reads: false,
     },
     Tool {
@@ -232,6 +244,12 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
             stop_on_exception: read_flag(arguments, "stop_on_exception")?,
         },
         "pause" => Request::Pause,
+        "step" => Request::Step(match text("how")?.as_deref() {
+            None | Some("over") => How::Over,
+            Some("into") => How::Into,
+            Some("out") => How::Out,
+            Some(_) => return Err("how to over, into albo out.".to_owned()),
+        }),
         "wait" => Request::Wait {
             seconds: number("seconds")?.unwrap_or(DEFAULT_WAIT).min(LONGEST_WAIT),
         },
@@ -307,6 +325,7 @@ mod tests {
             ("continue", json!({ "steps": 1 })),
             ("continue", json!({ "stop_on_exception": 1 })),
             ("end", json!({ "how": "kill" })),
+            ("step", json!({ "how": "back" })),
         ] {
             assert!(
                 read_request(tool, &arguments).is_err(),

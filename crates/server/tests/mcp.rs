@@ -8,7 +8,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fixtures::sample_exe;
+use process::WindowsProgram;
 use serde_json::{Value, json};
+use session::{Address, Debuggee, Memory, Symbols};
 
 struct Client {
     server: Child,
@@ -506,7 +508,7 @@ fn check_exe_reports_numbers_without_names() {
     let report = check(sample_exe());
     let expected = [
         "Informacje TD32: tak",
-        "Linie: 10",
+        "Linie: 17",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];
@@ -514,4 +516,153 @@ fn check_exe_reports_numbers_without_names() {
     assert!(!report.to_lowercase().contains("sample"), "{report}");
     let own = check(Path::new(env!("CARGO_BIN_EXE_delphi-debugger")));
     assert_contains(&own, &["to nie jest program Win32"]);
+}
+
+fn stand_at(client: &mut Client, sample: &mut Running, line: u32) {
+    client.call_ok("attach", json!({ "process_id": sample.0.id() }));
+    let place = json!({ "file": "Sample.pas", "line": line });
+    client.call_ok("set_breakpoint", place);
+    sample.go();
+    let stop = client.call_ok("wait", json!({}));
+    assert_contains(&stop, &["na breakpoincie 1"]);
+    client.call_ok("remove_breakpoint", json!({ "id": 1 }));
+}
+
+#[test]
+fn a_step_answers_with_the_place_it_ends_at() {
+    let mut sample = Running::new(sample_exe());
+    let mut client = Client::new(sample_exe(), &[]);
+    stand_at(&mut client, &mut sample, 31);
+    let into = client.call_ok("step", json!({ "how": "into" }));
+    assert_contains(
+        &into,
+        &["po kroku", "Sample.pas:32", "tylko procedury bez źródeł"],
+    );
+    let started = Instant::now();
+    let over = client.call_ok("step", json!({}));
+    assert!(started.elapsed() < Duration::from_secs(3), "it waited");
+    assert_contains(&over, &["Krok jest zakończony, program działa dalej"]);
+    // The program runs, so the next one is refused with a reason.
+    let refused = client.call("step", json!({})).unwrap_err();
+    assert_contains(&refused, &["krok są dostępne po zatrzymaniu"]);
+    client.leave();
+    drop(sample.0.stdin.take());
+    assert_eq!(sample.finish(), Some(7));
+}
+
+/// The line waits in Windows, and the agent has to click there.
+#[test]
+fn a_long_step_answers_after_five_seconds_and_goes_on() {
+    let mut sample = Running::in_mode(sample_exe(), "storm-rest");
+    let mut client = Client::new(sample_exe(), &["--unattended-seconds", "1"]);
+    stand_at(&mut client, &mut sample, 61);
+    let started = Instant::now();
+    let step = client.call_ok("step", json!({}));
+    let took = started.elapsed();
+    assert!((4..8).contains(&took.as_secs()), "{took:?}");
+    assert_contains(
+        &step,
+        &[
+            "Krok trwa, program działa. Wywołaj wait",
+            "Wyjątki podczas kroku",
+            "ESampleError",
+        ],
+    );
+    let wait = client.call_ok("wait", json!({ "seconds": 0 }));
+    assert!(!wait.contains("Od zatrzymania"), "{wait}");
+    for (tool, part) in [("continue", "już działa"), ("step", "po zatrzymaniu")] {
+        assert_contains(&client.call(tool, json!({})).unwrap_err(), &[part]);
+    }
+    sample.go();
+    let end = client.call_ok("wait", json!({}));
+    assert_contains(&end, &["po kroku", "Sample.pas:62", "Od zatrzymania"]);
+    client.leave();
+    drop(sample.0.stdin.take());
+    assert_eq!(sample.finish(), Some(7));
+}
+
+#[test]
+fn steps_only_from_a_known_line() {
+    let mut client = Client::new(sample_exe(), &[]);
+    let refused = client.call("step", json!({})).unwrap_err();
+    assert_contains(&refused, &["Nie ma sesji"]);
+    let mut sample = Running::in_mode(sample_exe(), "rest");
+    client.call_ok("attach", json!({ "process_id": sample.0.id() }));
+    client.call_ok("pause", json!({}));
+    let refused = client.call("step", json!({ "how": "out" })).unwrap_err();
+    assert_contains(&refused, &["Krok zaczyna się tylko od", "na pauzie"]);
+    client.call_ok("end", json!({}));
+    let refused = client.call("step", json!({})).unwrap_err();
+    assert_contains(&refused, &["Sesja jest zakończona"]);
+    client.leave();
+    drop(sample.0.stdin.take());
+    assert_eq!(sample.finish(), Some(7));
+}
+
+/// All procedures of the sample that a step can change.
+fn read_code(sample: &Running) -> Vec<u8> {
+    let symbols = Symbols::read(std::fs::read(sample_exe()).unwrap()).unwrap();
+    let place = symbols.find_line("Sample.pas", 11).unwrap()[0].at;
+    let mut program = WindowsProgram::attach(sample.0.id(), symbols.identity()).unwrap();
+    let mut code = vec![0; 0x200];
+    let at = Address(program.base().0 + place.0);
+    program.read(at, &mut code).unwrap();
+    program.detach().unwrap();
+    code
+}
+
+/// Neither may wait for the end of the step.
+#[test]
+fn a_running_step_can_be_paused_ended_and_left() {
+    for way in ["pause", "end", "leave"] {
+        let mut sample = Running::in_mode(sample_exe(), "rest");
+        let before = read_code(&sample);
+        let mut client = Client::new(sample_exe(), &[]);
+        stand_at(&mut client, &mut sample, 61);
+        // Nobody waits for the answer to the step.
+        let params = json!({ "name": "step", "arguments": {} });
+        client.send(
+            &json!({ "jsonrpc": "2.0", "id": 900, "method": "tools/call", "params": params }),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        if way != "leave" {
+            let params = json!({ "name": way, "arguments": {} });
+            client.send(
+                &json!({ "jsonrpc": "2.0", "id": 901, "method": "tools/call", "params": params }),
+            );
+            let mut answers = [client.receive(), client.receive()];
+            answers.sort_by_key(|answer| answer["id"].as_u64());
+            let part = if way == "pause" {
+                "na pauzie"
+            } else {
+                "jest odłączony"
+            };
+            for answer in &answers {
+                assert_contains(&answer.to_string(), &[part]);
+            }
+        }
+        client.leave();
+        assert_eq!(read_code(&sample), before, "{way}");
+        sample.go();
+        drop(sample.0.stdin.take());
+        assert_eq!(sample.finish(), Some(7), "{way}");
+    }
+}
+
+#[test]
+fn a_program_that_ends_during_a_step_is_an_ordinary_answer() {
+    let mut sample = Running::in_mode(sample_exe(), "rest");
+    let mut client = Client::new(sample_exe(), &[]);
+    stand_at(&mut client, &mut sample, 61);
+    let id = sample.0.id();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &id.to_string()])
+            .output();
+    });
+    let end = client.call_ok("step", json!({}));
+    assert_contains(&end, &["Program zakończył się z kodem 1"]);
+    killer.join().unwrap();
+    client.leave();
 }

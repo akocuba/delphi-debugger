@@ -50,6 +50,16 @@ impl Scene {
         answer.map(Option::unwrap_or_default)
     }
 
+    /// The answer that comes later than its call.
+    fn answer(&mut self) -> String {
+        for _ in 0..1000 {
+            if let Some(answer) = self.server.advance().pop() {
+                return answer["result"]["content"][0]["text"].to_string();
+            }
+        }
+        panic!("no answer");
+    }
+
     /// Lets the server work until something is true.
     fn advance_until(&mut self, what: &str, is_true: impl Fn(&Server) -> bool) {
         let started = Instant::now();
@@ -210,4 +220,40 @@ fn a_lasting_failure_without_a_client_ends_the_program() {
         assert!(started.elapsed() < Duration::from_secs(10), "still alive");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_refused_step_tells_why_and_can_be_repeated() {
+    for call in [Call::WriteContext, Call::ContinueEvent] {
+        let mut scene = Scene::new();
+        scene.stop();
+        plan(call, 0, 1);
+        scene.call("step").unwrap();
+        // The first turn refuses, the answer waits for no limit.
+        let answer = scene.answer();
+        for part in ["Sample.pas:11", "można go powtórzyć", "planned failure"] {
+            assert!(answer.contains(part), "{call:?} {answer}");
+        }
+        assert!(!answer.contains("może stać"), "{answer}");
+        scene.call("step").unwrap();
+        let answer = scene.answer();
+        assert!(answer.contains("Sample.pas:12."), "{call:?} {answer}");
+        scene.finish();
+    }
+}
+
+/// The limit begins only when the step is over.
+#[test]
+fn a_stop_after_a_step_that_nobody_noticed_ends_too() {
+    let mut scene = Scene::new();
+    scene.stop();
+    scene.call("step").unwrap();
+    // The client gave up before the answer.
+    scene.server.waiting = None;
+    scene.advance_until("stopped after the step", |server| server.stop.is_some());
+    scene.advance_until("running", |server| server.missed.is_some());
+    let status = scene.call("status").unwrap();
+    assert!(status.contains("Sample.pas:12"), "{status}");
+    scene.stop();
+    scene.finish();
 }

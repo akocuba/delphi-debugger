@@ -3,19 +3,22 @@
 mod debuggee;
 mod exceptions;
 mod stack;
+mod step;
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
-pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, ThreadId};
+pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, Stepped, ThreadId};
 pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
 pub use stack::{Call, Code, Stack, StackEnd};
+pub use step::{How, StepNote, StepProgress};
 pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{Address, Memory, Reason, Unreadable, Value};
 
 use exceptions::Exceptions;
-use stack::Walker;
+use stack::{OwnFilter, Walker};
+use step::Step;
 use symbols::{Rva, Storage, VariableInfo};
 use values::Place;
 
@@ -23,8 +26,6 @@ use values::Place;
 const CLOSING_LIMIT: Duration = Duration::from_secs(5);
 /// How many events may come between the wish to pause and the pause.
 const MOST_EVENTS_BEFORE_PAUSE: usize = 100;
-/// The main block of a program is there.
-const MAIN_FILE: &str = ".dpr";
 
 /// How the session began. It decides how it ends by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,14 @@ pub enum StopReason {
     Exception,
     /// Somebody asked for it.
     Pause,
+    /// A step is over.
+    Step {
+        thread: ThreadId,
+        at: Address,
+        /// The thread is back from a call. The line of the call is shown.
+        is_return: bool,
+        note: Option<StepNote>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +129,8 @@ pub enum Refused {
     /// trusted.
     DifferentCode,
     UnknownBreakpoint,
+    /// A step needs a known line, so it begins at a breakpoint or another step.
+    CannotStep,
     /// Nothing on the stack has line information.
     NoSource,
     /// There are only so many calls with line information.
@@ -150,6 +161,9 @@ pub struct Session<D> {
     exceptions: Exceptions,
     /// Whether exceptions that the program may handle stop it as well.
     stops_on_exceptions: bool,
+    step: Option<Step>,
+    /// How the last step ended if it has not stopped the program.
+    unstopped_step: Option<StepProgress>,
     /// The program should run but Windows refused to let it.
     resuming: bool,
     /// Why the last attempt to move the program failed.
@@ -190,6 +204,8 @@ impl<D: Debuggee> Session<D> {
             arming: Arming::Armed,
             exceptions: Exceptions::default(),
             stops_on_exceptions: false,
+            step: None,
+            unstopped_step: None,
             resuming: false,
             problem: None,
         }
@@ -333,6 +349,7 @@ impl<D: Debuggee> Session<D> {
             return Err(Refused::AlreadyRunning);
         }
         self.stops_on_exceptions = stop_on_exceptions;
+        self.unstopped_step = None;
         self.let_go()
     }
 
@@ -364,13 +381,19 @@ impl<D: Debuggee> Session<D> {
         self.let_go().and(silenced)
     }
 
-    /// Stops a running program where it is. A stopped one stays at its stop.
+    /// Stops a running program where it is, also in the middle of a step. A
+    /// stopped one stays at its stop.
     pub fn pause(&mut self) -> Result<&State, Refused> {
         self.require_alive()?;
         if matches!(self.state, State::Stopped(_)) {
             // It may have waited to be let go.
             self.resuming = false;
             self.problem = None;
+        }
+        let is_walking = self.step.as_ref().is_some_and(Step::is_walking);
+        self.forget_step();
+        if is_walking {
+            self.stop(StopReason::Pause);
         }
         for _ in 0..MOST_EVENTS_BEFORE_PAUSE {
             if self.state != State::Running {
@@ -390,9 +413,16 @@ impl<D: Debuggee> Session<D> {
     /// Handles at most one event. Call it repeatedly while the program runs.
     pub fn turn(&mut self, wait: Duration) -> Result<&State, Refused> {
         if matches!(self.state, State::Running | State::Closing) {
-            let handled = self.wait_for_event(wait);
+            let handled = match self.step.as_ref().is_some_and(Step::is_walking) {
+                true => self.walk(wait),
+                false => self.wait_for_event(wait),
+            };
             self.problem = handled.err();
             handled?;
+            let thread = self.step.as_ref().map(|step| step.thread);
+            if thread.is_some_and(|thread| !self.debuggee.threads().contains(&thread)) {
+                self.lose_step(StepProgress::Lost);
+            }
         }
         Ok(&self.state)
     }
@@ -404,20 +434,22 @@ impl<D: Debuggee> Session<D> {
         };
         match stop.reason {
             StopReason::Start => None,
-            StopReason::Breakpoint { at, .. } => {
-                let at = Rva(at.0.checked_sub(self.debuggee.base().0)?);
-                let place = self.symbols.locate(at)?;
-                Some(Nearest {
-                    place,
-                    is_certain: true,
-                })
-            }
+            StopReason::Breakpoint { at, .. } => self.locate(at, false),
+            StopReason::Step { at, is_return, .. } => self.locate(at, is_return),
             StopReason::Exception => self.exceptions.latest()?.place.clone(),
             StopReason::Pause => {
                 let (registers, is_return) = self.find_stop().ok()?;
                 self.find_nearest(registers, is_return)
             }
         }
+    }
+
+    fn locate(&self, at: Address, is_return: bool) -> Option<Nearest> {
+        let place = self.symbols.locate(self.to_rva(at, is_return))?;
+        Some(Nearest {
+            place,
+            is_certain: true,
+        })
     }
 
     /// Calls of the given thread, or of the one that stopped the program. A
@@ -486,7 +518,9 @@ impl<D: Debuggee> Session<D> {
         };
         match stop.reason {
             StopReason::Start => Err(Refused::NotStarted),
-            StopReason::Breakpoint { thread, .. } => Ok(Some(thread)),
+            StopReason::Breakpoint { thread, .. } | StopReason::Step { thread, .. } => {
+                Ok(Some(thread))
+            }
             StopReason::Exception => Ok(self.exceptions.latest().map(|latest| latest.thread)),
             StopReason::Pause => Ok(self.debuggee.threads().first().copied()),
         }
@@ -512,29 +546,34 @@ impl<D: Debuggee> Session<D> {
         if !threads.contains(&thread) {
             return Err(Refused::NoSuchThread(threads));
         }
-        Ok((self.debuggee.registers(thread)?, false))
+        let is_return = matches!(&self.state, State::Stopped(stop)
+            if is_stopped && matches!(stop.reason, StopReason::Step { is_return: true, .. }));
+        Ok((self.debuggee.registers(thread)?, is_return))
     }
 
-    /// The main block does not count when Windows stands between: the message
-    /// loop of a Delphi program is there, below everything the program does.
     fn find_nearest(&self, start: Registers, is_return: bool) -> Option<Nearest> {
         let mut nearest = None;
-        let mut is_behind_system = false;
+        let mut filter = OwnFilter::default();
         self.walker().walk(start, is_return, &mut |call| {
+            let is_own = filter.accepts(call);
             match &call.code {
-                Code::Own(place) if !(is_behind_system && is_main(place)) => {
+                Code::Own(place) if is_own => {
                     nearest = Some(Nearest {
                         place: place.clone(),
                         is_certain: call.is_certain,
                     });
-                    return ControlFlow::Break(());
+                    ControlFlow::Break(())
                 }
-                Code::System => is_behind_system = true,
-                Code::Own(_) | Code::Library(_) => {}
+                _ => ControlFlow::Continue(()),
             }
-            ControlFlow::Continue(())
         });
         nearest
+    }
+
+    /// The line of a call is the one the address behind it has just left.
+    fn to_rva(&self, at: Address, is_return: bool) -> Rva {
+        let inside = at.0.wrapping_sub(u32::from(is_return));
+        Rva(inside.wrapping_sub(self.debuggee.base().0))
     }
 
     fn walker(&self) -> Walker<'_> {
@@ -565,6 +604,7 @@ impl<D: Debuggee> Session<D> {
             End::Detach => false,
             End::AsFound => self.origin == Origin::Launched,
         };
+        self.forget_step();
         match self.state {
             State::Ended(_) => return Ok(()),
             State::Closing => {}
@@ -602,7 +642,8 @@ impl<D: Debuggee> Session<D> {
     /// Several breakpoints may share an address, a trap is there only once.
     fn trap_places(&self) -> BTreeSet<Address> {
         let places = self.breakpoints.iter().flat_map(|b| &b.places);
-        places.copied().collect()
+        let own = self.step.as_ref().map(Step::traps).unwrap_or_default();
+        places.copied().chain(own).collect()
     }
 
     /// Either all traps are inserted or none.
@@ -637,6 +678,7 @@ impl<D: Debuggee> Session<D> {
     fn handle_event(&mut self, event: Event) -> Result<(), DebuggeeError> {
         match event {
             Event::Exited { code } => {
+                self.step = None;
                 self.state = State::Ended(Ending::Exited { code });
                 Ok(())
             }
@@ -651,7 +693,12 @@ impl<D: Debuggee> Session<D> {
             return self.debuggee.resume();
         }
         let exception = self.examine(raised);
-        let is_wanted = self.stops_on_exceptions && exception.place.is_some();
+        // One in the thread of a step may lead past the end of the step. During
+        // a step others do not matter.
+        let is_wanted = match &self.step {
+            Some(step) => step.thread == raised.thread,
+            None => self.stops_on_exceptions && exception.place.is_some(),
+        };
         self.exceptions.add(exception);
         if self.is_silenced() || !(is_wanted || raised.is_unhandled) {
             return self.debuggee.resume();
@@ -685,6 +732,8 @@ impl<D: Debuggee> Session<D> {
     }
 
     fn stop(&mut self, reason: StopReason) {
+        self.forget_step();
+        self.unstopped_step = None;
         self.stops += 1;
         self.state = State::Stopped(Stop {
             number: self.stops,
@@ -697,6 +746,21 @@ impl<D: Debuggee> Session<D> {
         if self.is_silenced() {
             return self.debuggee.resume();
         }
+        // While closing, the program must run to its end whatever it meets.
+        if self.state != State::Running {
+            return self.debuggee.resume();
+        }
+        match self.count_hit(at) {
+            Some(id) => {
+                self.stop(StopReason::Breakpoint { id, thread, at });
+                Ok(())
+            }
+            None => self.handle_step_trap(thread, at),
+        }
+    }
+
+    /// Returns the first breakpoint at this address.
+    fn count_hit(&mut self, at: Address) -> Option<u32> {
         let mut hit = None;
         for breakpoint in &mut self.breakpoints {
             if breakpoint.places.contains(&at) {
@@ -704,13 +768,8 @@ impl<D: Debuggee> Session<D> {
                 hit = hit.or(Some(breakpoint.id));
             }
         }
-        // While closing, the program must run to its end whatever it meets.
-        let Some(id) = hit.filter(|_| self.state == State::Running) else {
-            return self.debuggee.resume();
-        };
-        self.hits += 1;
-        self.stop(StopReason::Breakpoint { id, thread, at });
-        Ok(())
+        self.hits += u32::from(hit.is_some());
+        hit
     }
 
     fn read_variable(&self, variable: &VariableInfo, frame: Option<Address>) -> Value {
@@ -726,12 +785,6 @@ impl<D: Debuggee> Session<D> {
         };
         values::show(&self.debuggee, &self.symbols, place)
     }
-}
-
-fn is_main(place: &CodePlace) -> bool {
-    let start = place.file.len().saturating_sub(MAIN_FILE.len());
-    let ending = place.file.get(start..);
-    ending.is_some_and(|ending| ending.eq_ignore_ascii_case(MAIN_FILE))
 }
 
 /// Removes as many traps as possible and returns the first error.

@@ -6,15 +6,22 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fixtures::MemoryPieces;
-use session::{Address, Debuggee, DebuggeeError, Event, Memory, Registers, ThreadId, Unreadable};
+use session::{
+    Address, Debuggee, DebuggeeError, Event, Memory, Registers, Stepped, ThreadId, Unreadable,
+};
 
 pub const BASE: u32 = 0x40_0000;
 
 pub struct Log {
     pub traps: BTreeSet<Address>,
     pub events: VecDeque<Event>,
+    /// Where the thread stands after each instruction it runs alone.
+    pub steps: VecDeque<Result<Stepped, DebuggeeError>>,
+    pub places: VecDeque<Registers>,
     pub calls: Vec<&'static str>,
     pub registers: Registers,
+    /// The second thread stands in Windows and has called nothing.
+    pub other: Registers,
     pub threads: Vec<ThreadId>,
     pub broken_trap: Option<Address>,
     pub ignores_terminate: bool,
@@ -27,9 +34,16 @@ impl Default for Log {
         Self {
             traps: BTreeSet::new(),
             events: VecDeque::new(),
+            steps: VecDeque::new(),
+            places: VecDeque::new(),
             calls: Vec::new(),
             registers: Registers {
                 instruction: Address(0),
+                frame: Address(0),
+                stack: Address(0),
+            },
+            other: Registers {
+                instruction: Address(0x7000_0000),
                 frame: Address(0),
                 stack: Address(0),
             },
@@ -71,6 +85,19 @@ impl Debuggee for Script {
         Ok(log.events.pop_front())
     }
 
+    /// Goes to the next prepared place, unless something else is prepared.
+    fn step(&mut self) -> Result<Stepped, DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        log.calls.push("step");
+        if let Some(prepared) = log.steps.pop_front() {
+            return prepared;
+        }
+        if let Some(place) = log.places.pop_front() {
+            log.registers = place;
+        }
+        Ok(Stepped::Done)
+    }
+
     fn threads(&self) -> Vec<ThreadId> {
         self.log.borrow().threads.clone()
     }
@@ -88,17 +115,12 @@ impl Debuggee for Script {
         Ok(())
     }
 
-    /// The second thread stands in Windows and has called nothing.
     fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError> {
-        let mut registers = self.log.borrow().registers;
-        if thread == ThreadId(8) {
-            registers = Registers {
-                instruction: Address(0x7000_0000),
-                frame: Address(0),
-                stack: Address(0),
-            };
-        }
-        Ok(registers)
+        let log = self.log.borrow();
+        Ok(match thread {
+            ThreadId(8) => log.other,
+            _ => log.registers,
+        })
     }
 
     fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {

@@ -46,6 +46,10 @@ _Unikaj_: log, zrzut pamięci
 Powód **Zatrzymania**, gdy agent zatrzymał działający **Program** bez **Breakpointu**.
 _Unikaj_: wstrzymanie
 
+**Krok** (`Step`):
+Wykonanie **Programu** do następnej linii tej samej procedury (`Over`), do procedury wywołanej z tej linii (`Into`) albo do wołającego (`Out`). Należy do jednego wątku i jednego wywołania.
+_Unikaj_: single step, trace
+
 **Wyjątek** (`Exception`):
 Błąd zgłoszony przez **Program**, zapisany z miejscem w chwili zgłoszenia. **Program** może go sam obsłużyć.
 _Unikaj_: awaria, crash

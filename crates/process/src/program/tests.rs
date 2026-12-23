@@ -459,3 +459,102 @@ fn a_pause_holds_threads_that_have_just_begun() {
     assert_eq!(program.detach(), Ok(None));
     sample.finish();
 }
+
+/// What handles the exception may take long, so others must not wait for it and
+/// no step may begin.
+#[test]
+fn a_trap_under_a_failed_instruction_leaves_the_exception_alone() {
+    let mut sample = Sample::new("fault");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    let raised = wait_for_exception(&mut program);
+    program.insert_trap(raised.at).unwrap();
+    plan(Call::WriteContext, 0, 1);
+    program.resume().unwrap();
+    assert!(!is_over(), "the thread was changed");
+    plan(Call::WriteContext, 0, 0);
+    assert_eq!(program.next_event(QUIET), Ok(None));
+    sample.go();
+    wait_for_hit(&mut program);
+    program.resume().unwrap();
+    assert_eq!(wait_for_exception(&mut program), raised);
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+fn step(program: &mut WindowsProgram) {
+    assert_eq!(program.step(), Ok(Stepped::Done));
+}
+
+fn read_place(program: &WindowsProgram) -> Address {
+    let thread = ThreadId(program.owed.as_ref().unwrap().thread);
+    program.registers(thread).unwrap().instruction
+}
+
+#[test]
+fn a_refused_step_runs_nothing_and_can_be_repeated() {
+    for (call, passed) in [
+        (Call::ReadContext, 0),
+        (Call::WriteContext, 0),
+        (Call::WriteCode, 0),
+        (Call::ContinueEvent, 0),
+    ] {
+        let mut sample = Sample::new("go");
+        let (mut program, at) = attach(&sample);
+        program.insert_trap(at).unwrap();
+        sample.go();
+        wait_for_hit(&mut program);
+        plan(call, passed, 1);
+        assert!(program.step().is_err(), "{call:?}");
+        assert!(is_over());
+        assert_eq!(read_place(&program), at, "{call:?}");
+        step(&mut program);
+        // `mov eax, [ebp-8]` has three bytes.
+        assert_eq!(read_place(&program).0, at.0 + 3);
+        assert_eq!(read_raw(&program, at), TRAP);
+        assert_eq!(program.detach(), Ok(None));
+        sample.finish();
+    }
+}
+
+#[test]
+fn others_stand_while_one_thread_steps() {
+    let mut sample = Sample::new("threads");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    sample.go();
+    for _ in 0..200 {
+        wait_for_hit(&mut program);
+        let thread = program.owed.as_ref().unwrap().thread;
+        for _ in 0..3 {
+            step(&mut program);
+            assert_eq!(program.owed.as_ref().unwrap().thread, thread);
+            assert!(program.held.is_empty());
+        }
+        program.resume().unwrap();
+    }
+    let detached = program.detach();
+    assert!(matches!(detached, Ok(None | Some(7))), "{detached:?}");
+}
+
+#[test]
+fn a_failed_instruction_is_reported_instead_of_a_step() {
+    let mut sample = Sample::new("fault");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    let raised = wait_for_exception(&mut program);
+    program.insert_trap(raised.at).unwrap();
+    program.resume().unwrap();
+    sample.go();
+    wait_for_hit(&mut program);
+    assert_eq!(
+        program.step(),
+        Ok(Stepped::Event(Event::Raised(raised.clone())))
+    );
+    program.resume().unwrap();
+    // The next round comes by again.
+    sample.go();
+    wait_for_hit(&mut program);
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}

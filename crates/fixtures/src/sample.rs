@@ -7,7 +7,7 @@ use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
 
 const MARK: &[u8] = b"DELPHI-DBG-TEST:";
 /// The length of the table behind the mark.
-const WORDS: usize = 15;
+const WORDS: usize = 24;
 pub const SAMPLE_FILE: &str = "Sample.pas";
 pub const SAMPLE_CLASS: &str = "@Sample@TSample";
 
@@ -29,6 +29,15 @@ impl SampleLines {
     pub const FAIL: u16 = 40;
     pub const RAISE: u16 = 41;
     pub const FAIL_END: u16 = 42;
+    /// `begin` of `Sample.TSample.Descend`, which calls itself.
+    pub const DESCEND: u16 = 50;
+    pub const DEEPER: u16 = 51;
+    pub const COUNT_LEVEL: u16 = 52;
+    pub const DESCEND_END: u16 = 53;
+    /// `begin` of `Sample.TSample.Rest`, which waits in Windows.
+    pub const REST: u16 = 60;
+    pub const WAIT: u16 = 61;
+    pub const REST_END: u16 = 62;
 }
 
 /// Returns the sample with debug information, or `None` if it has no table.
@@ -41,6 +50,9 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         [word(5)?, word(6)?, word(7)?, word(8)?, word(9)?];
     let [raise, fail, line41, line42, fail_length] =
         [word(10)?, word(11)?, word(12)?, word(13)?, word(14)?];
+    let [descend, line51, line52, line53, descend_length] =
+        [word(15)?, word(16)?, word(17)?, word(18)?, word(19)?];
+    let [rest, line61, line62, rest_length] = [word(20)?, word(21)?, word(22)?, word(23)?];
     let code = u32::try_from(mark + MARK.len() + 4 * WORDS).ok()?;
     let sections = read_sections(sample)?;
     let find = |matches: &dyn Fn(&Section) -> bool| {
@@ -112,6 +124,26 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         locals: &[("Reason", -4, INTEGER)],
         registers: &[],
     });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Descend$qqri",
+        section: text,
+        distance: start + descend,
+        length: descend_length,
+        frame_start: line51,
+        frame_end: line53,
+        locals: &[("Depth", -4, INTEGER)],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Rest$qqrv",
+        section: text,
+        distance: start + rest,
+        length: rest_length,
+        frame_start: line61,
+        frame_end: line62,
+        locals: &[],
+        registers: &[],
+    });
     info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
     info.line(text, start, SampleLines::BEGIN);
     info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
@@ -123,6 +155,13 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     info.line(text, start + fail, SampleLines::FAIL);
     info.line(text, start + fail + line41, SampleLines::RAISE);
     info.line(text, start + fail + line42, SampleLines::FAIL_END);
+    info.line(text, start + descend, SampleLines::DESCEND);
+    info.line(text, start + descend + line51, SampleLines::DEEPER);
+    info.line(text, start + descend + line52, SampleLines::COUNT_LEVEL);
+    info.line(text, start + descend + line53, SampleLines::DESCEND_END);
+    info.line(text, start + rest, SampleLines::REST);
+    info.line(text, start + rest + line61, SampleLines::WAIT);
+    info.line(text, start + rest + line62, SampleLines::REST_END);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

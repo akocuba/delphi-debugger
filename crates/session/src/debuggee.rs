@@ -38,6 +38,17 @@ pub enum Event {
     },
 }
 
+/// What came of one instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stepped {
+    /// The program stands behind it.
+    Done,
+    /// Something else happened, as in [`Debuggee::next_event`].
+    Event(Event),
+    /// It did not finish in time, so the program runs.
+    Running,
+}
+
 /// A program under control of the debugger.
 ///
 /// There is deliberately no way to write memory or registers. Traps are the
@@ -58,6 +69,10 @@ pub trait Debuggee: Memory {
     /// Lets the program run, also from an instruction under a trap. An exception
     /// goes to the program.
     fn resume(&mut self) -> Result<(), DebuggeeError>;
+
+    /// Runs one instruction of the thread that stopped the program, while the
+    /// others stand. After an error nothing has run.
+    fn step(&mut self) -> Result<Stepped, DebuggeeError>;
 
     /// Threads that exist now, the main one first.
     fn threads(&self) -> Vec<ThreadId>;

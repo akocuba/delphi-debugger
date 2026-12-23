@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use process::WindowsProgram;
 use serde_json::Value;
-use session::{End, Origin, Refused, Session, State, StopReason, ThreadId};
+use session::{End, How, Origin, Refused, Session, State, StepProgress, StopReason, ThreadId};
 
 use crate::options::{self, Options};
 use crate::protocol::{self, Incoming};
@@ -23,6 +23,8 @@ use crate::tools::{self, Request};
 const TURN: Duration = Duration::from_millis(20);
 const IDLE: Duration = Duration::from_millis(200);
 /// Each attempt already repeats what fails for a few seconds.
+/// How long an answer may wait for the end of a step.
+const STEP_WAIT: Duration = Duration::from_secs(5);
 const CLOSE_ATTEMPTS: u32 = 3;
 /// How long the client may still read answers after closing the input.
 const LAST_ANSWERS: Duration = Duration::from_secs(3);
@@ -149,6 +151,8 @@ struct Missed {
 struct Waiting {
     id: Value,
     deadline: Instant,
+    /// Set when a step waits: how many exceptions there were before it.
+    step: Option<u32>,
 }
 
 /// Numbers for a report that says nothing about the debugged program.
@@ -278,6 +282,7 @@ impl Server {
             Request::RemoveBreakpoint { id } => self.remove_breakpoint(id),
             Request::Continue { stop_on_exception } => self.resume(stop_on_exception),
             Request::Pause => self.pause(),
+            Request::Step(how) => return self.step(id, how).map(|()| None),
             Request::Wait { seconds } => return self.wait(id, seconds).map(|()| None),
             Request::Stack { thread } => self.show_stack(thread),
             Request::Variables { name, frame } => self.show_variables(name.as_deref(), frame),
@@ -429,6 +434,28 @@ impl Server {
         self.waiting = Some(Waiting {
             id: id.clone(),
             deadline: Instant::now() + Duration::from_secs(u64::from(seconds)),
+            step: None,
+        });
+        Ok(())
+    }
+
+    fn step(&mut self, id: &Value, how: How) -> Result<(), String> {
+        let is_waiting = self.waiting.is_some();
+        let session = self.require_session()?;
+        if is_waiting {
+            return Err("Poprzednie wait jeszcze trwa.".to_owned());
+        }
+        let before = session.exception_count();
+        let begun = session.step(how);
+        begun.map_err(|refused| text::describe_refusal(&refused))?;
+        // It may stand again at once, because Windows has refused.
+        self.stop = None;
+        self.note_running();
+        self.note_stop();
+        self.waiting = Some(Waiting {
+            id: id.clone(),
+            deadline: Instant::now() + STEP_WAIT,
+            step: Some(before),
         });
         Ok(())
     }
@@ -503,7 +530,10 @@ impl Server {
 
     fn answer_wait(&mut self) -> Option<Value> {
         let due = self.waiting.as_ref()?.deadline <= Instant::now();
-        if !due && self.missed.is_none() && self.is_program_running() {
+        let progress = self.session().and_then(Session::step_progress);
+        let is_over = matches!(progress, Some(StepProgress::NoCaller | StepProgress::Lost));
+        let is_step = self.waiting.as_ref()?.step.is_some();
+        if !due && self.missed.is_none() && self.is_program_running() && !(is_step && is_over) {
             return None;
         }
         let waiting = self.waiting.take()?;
@@ -516,20 +546,24 @@ impl Server {
         answer.push_str(&self.describe_state());
         if let Some(stop) = &mut self.stop {
             let stood = stop.since.elapsed();
-            answer.push_str(&format!(
-                " Od zatrzymania minęło {}.",
-                text::describe_time(stood)
-            ));
-            if !stop.reported {
+            if !is_step {
+                answer.push_str(&format!(
+                    " Od zatrzymania minęło {}.",
+                    text::describe_time(stood)
+                ));
+            }
+            if !(is_step || stop.reported) {
                 self.numbers.count_wait(stood);
             }
             stop.noticed = true;
             stop.reported = true;
         }
-        if !self.is_program_running() {
-            let exceptions = self.describe_exceptions();
-            answer.extend(exceptions.map(|exceptions| format!("\n{exceptions}")));
-        }
+        let exceptions = match waiting.step {
+            Some(before) => self.describe_step_exceptions(before),
+            None if self.is_program_running() => None,
+            None => self.describe_exceptions(),
+        };
+        answer.extend(exceptions.map(|exceptions| format!("\n{exceptions}")));
         Some(protocol::answer_call(&waiting.id, &Ok(answer)))
     }
 
@@ -608,7 +642,10 @@ impl Server {
             return "Nie ma sesji.".to_owned();
         };
         match session.state() {
-            State::Running => "Program działa.".to_owned(),
+            State::Running => match session.step_progress() {
+                Some(progress) => text::describe_step_progress(progress),
+                None => "Program działa.".to_owned(),
+            },
             State::Closing => "Program jest zamykany, ale jeszcze nie zniknął.".to_owned(),
             State::Ended(ending) => {
                 let lasted = self.lasted.unwrap_or_default();
@@ -635,6 +672,15 @@ impl Server {
                     )
                 }
                 StopReason::Pause => format!("Zatrzymanie {} na pauzie.", stop.number),
+                StopReason::Step { note, .. } => {
+                    let note = note.as_ref().map(text::describe_step_note);
+                    format!(
+                        "Zatrzymanie {} po kroku: {}.{}",
+                        stop.number,
+                        text::describe_nearest(session.place().as_ref()),
+                        note.map(|note| format!(" {note}")).unwrap_or_default()
+                    )
+                }
             },
         }
     }
@@ -642,6 +688,12 @@ impl Server {
     fn describe_exceptions(&self) -> Option<String> {
         let session = self.session()?;
         text::describe_exceptions(session.exceptions(), session.exception_count())
+    }
+
+    fn describe_step_exceptions(&self, before: u32) -> Option<String> {
+        let session = self.session()?;
+        let during = session.exception_count().saturating_sub(before);
+        text::describe_step_exceptions(session.exceptions(), during)
     }
 
     fn describe_status(&mut self) -> String {

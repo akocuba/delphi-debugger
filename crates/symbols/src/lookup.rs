@@ -99,6 +99,12 @@ impl Symbols {
         Ok(found.into_iter().map(|(_, place)| place).collect())
     }
 
+    /// Where to stop in a procedure that begins here. Nothing without source.
+    pub fn enter_procedure(&self, start: Rva) -> Option<StopPlace> {
+        let procedure = self.procedure_at(start).filter(|p| p.start == start)?;
+        self.skip_entry(procedure, self.line_at(procedure, start)?)
+    }
+
     /// The source line of an instruction.
     pub fn locate(&self, at: Rva) -> Option<CodePlace> {
         let procedure = self.procedure_at(at)?;

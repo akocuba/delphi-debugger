@@ -19,6 +19,8 @@ const SEARCH_LIMIT: u32 = 0x1_0000;
 /// The longest call instruction.
 const CALL_LENGTH: u32 = 7;
 const PAGE: u32 = 4096;
+/// The main block of a program is there.
+const MAIN_FILE: &str = ".dpr";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stack {
@@ -38,6 +40,8 @@ pub struct Call {
     pub(crate) frame: Option<Address>,
     /// An address inside the instruction that runs now or made the call.
     pub(crate) at: Rva,
+    /// Where the address behind the call lies on the stack.
+    pub(crate) slot: Option<Address>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +93,45 @@ struct Found {
     caller: Step,
     /// The next frame, if it is known.
     frame: Option<Address>,
+}
+
+/// Where a thread may come back to own code.
+pub(crate) struct Callers {
+    /// Ordered by their place on the stack. At most the last one is certain.
+    pub own: Vec<Return>,
+    /// A library procedure further out. Back there, nothing in `own` is left.
+    pub last: Option<Return>,
+    /// A nearer own caller may be missing.
+    pub has_gap: bool,
+}
+
+pub(crate) struct Return {
+    /// The address behind the call.
+    pub at: Address,
+    pub slot: Address,
+    pub is_certain: bool,
+}
+
+/// Recognizes own calls. The main block does not count when Windows stands
+/// between: the message loop of a Delphi program is there, below everything the
+/// program does.
+#[derive(Default)]
+pub(crate) struct OwnFilter {
+    is_behind_system: bool,
+}
+
+impl OwnFilter {
+    /// Must see all calls in order.
+    pub fn accepts(&mut self, call: &Call) -> bool {
+        match &call.code {
+            Code::Own(place) => !(self.is_behind_system && is_main(place)),
+            Code::Library(_) => false,
+            Code::System => {
+                self.is_behind_system = true;
+                false
+            }
+        }
+    }
 }
 
 pub(crate) struct Walker<'a> {
@@ -162,6 +205,7 @@ impl Walker<'_> {
                 });
             };
             let mut caller = self.describe(back, true);
+            caller.call.slot = Some(offset(frame, 4));
             caller.call.follows_gap = is_lost || !self.can_lead_to(kind, &current);
             let goes_on = next > frame;
             if goes_on {
@@ -182,6 +226,70 @@ impl Walker<'_> {
         }
     }
 
+    /// Finds everything in own code that this place may return to. An address
+    /// too many does no harm, because the thread never comes back there.
+    pub fn find_callers(&self, start: Registers, is_return: bool) -> Callers {
+        let mut calls: Vec<Call> = Vec::new();
+        let mut owners = Vec::new();
+        let mut filter = OwnFilter::default();
+        self.walk(start, is_return, &mut |call| {
+            let is_own = filter.accepts(call) && !calls.is_empty();
+            calls.push(call.clone());
+            if is_own {
+                owners.extend(call.slot.map(|slot| (slot, call.is_certain)));
+            }
+            match (is_own && call.is_certain) || calls.len() >= MOST_CALLS {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        });
+        let certain = owners.last().filter(|(_, is_certain)| *is_certain);
+        let certain = certain.map(|(slot, _)| *slot);
+        // Behind Windows only what the walk has found counts.
+        let system = calls.iter().skip(1).find(|call| call.code == Code::System);
+        let system = system.and_then(|call| call.slot);
+        let end = calls.last().and_then(|call| call.slot);
+        let nearest_end = owners.last().map(|(slot, _)| *slot).or(system).or(end);
+        let from = match calls.first().and_then(|call| call.frame) {
+            Some(frame) => offset(frame, 4),
+            None => start.stack,
+        };
+        let mut own: Vec<Return> = Vec::new();
+        let to = nearest_end.map_or(from, |slot| offset(slot, 4));
+        for (slot, at) in self.read_words(from, to) {
+            let is_certain = certain == Some(slot);
+            let code = self.describe(at, true).call.code;
+            let is_own = matches!(&code, Code::Own(place) if is_certain || !is_main(place));
+            // The lowest place on the stack is enough for each address.
+            if is_own && self.follows_call(at) && own.iter().all(|known| known.at != at) {
+                own.push(Return {
+                    at,
+                    slot,
+                    is_certain,
+                });
+            }
+        }
+        let highest = own.last().map(|place| place.slot);
+        let last = calls.iter().skip(1).find_map(|call| {
+            let slot = call.slot.filter(|slot| Some(*slot) > highest)?;
+            let is_usable = call.is_certain && matches!(call.code, Code::Library(_));
+            is_usable.then(|| Return {
+                at: self.to_address(Rva(call.at.0.wrapping_add(1))),
+                slot,
+                is_certain: true,
+            })
+        });
+        Callers {
+            own,
+            last: last.filter(|_| certain.is_none()),
+            has_gap: calls.iter().any(|call| call.follows_gap),
+        }
+    }
+
+    pub fn follows_call(&self, at: Address) -> bool {
+        self.read_call(at).is_some()
+    }
+
     fn describe(&self, at: Address, is_return: bool) -> Step {
         // The line of a call is the one the return address has just left.
         let inside = at.0.wrapping_sub(u32::from(is_return));
@@ -199,6 +307,7 @@ impl Walker<'_> {
                 follows_gap: false,
                 frame: None,
                 at,
+                slot: None,
             },
             procedure,
             owns_frame: false,
@@ -258,6 +367,7 @@ impl Walker<'_> {
         let mut caller = self.describe(back, true);
         caller.call.is_certain = false;
         caller.call.follows_gap = true;
+        caller.call.slot = Some(slot);
         let mut owned = frame;
         if self.has_frame(&caller) {
             match frame {
@@ -411,6 +521,12 @@ impl Walker<'_> {
     fn to_address(&self, at: Rva) -> Address {
         offset(self.base, at.0)
     }
+}
+
+fn is_main(place: &CodePlace) -> bool {
+    let start = place.file.len().saturating_sub(MAIN_FILE.len());
+    let ending = place.file.get(start..);
+    ending.is_some_and(|ending| ending.eq_ignore_ascii_case(MAIN_FILE))
 }
 
 fn offset(at: Address, distance: u32) -> Address {
