@@ -48,6 +48,7 @@ def main():
         code = clicked.wait(10)
     finally:
         clicked.kill()
+    sys.stdout.reconfigure(encoding="utf-8")
     print(text)
     if code != 0:
         sys.exit(f"Enter ended the debugger with {code}.")
