@@ -45,6 +45,8 @@ pub trait Debuggee: Memory {
     /// The frame address of a stopped thread.
     fn frame(&self, thread: ThreadId) -> Result<Address, DebuggeeError>;
 
+    /// Inserting a trap twice is the same as once. A change that fails is
+    /// undone or finished by later calls of `next_event`.
     fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError>;
 
     fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError>;
@@ -52,6 +54,8 @@ pub trait Debuggee: Memory {
     /// Ends the program. [`Event::Exited`] follows.
     fn terminate(&mut self) -> Result<(), DebuggeeError>;
 
-    /// Removes every trap and leaves the program running on its own.
-    fn detach(&mut self) -> Result<(), DebuggeeError>;
+    /// Removes every trap and leaves the program running on its own. Returns the
+    /// exit code if the program ended meanwhile. After an error the program runs,
+    /// is still debugged and may have lost some traps.
+    fn detach(&mut self) -> Result<Option<u32>, DebuggeeError>;
 }

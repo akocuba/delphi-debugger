@@ -16,6 +16,7 @@ symbols = { path = "../symbols" }
 
 [dev-dependencies]
 fixtures = { path = "../fixtures" }
+process = { path = "../process", features = ["faults"] }
 
 [lints]
 workspace = true

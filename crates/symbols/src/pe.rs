@@ -16,12 +16,14 @@ pub struct ExeIdentity {
     pub image_size: u32,
 }
 
+#[derive(Debug)]
 pub(crate) struct Headers {
     pub identity: ExeIdentity,
     pub sections: Vec<Section>,
     imports: u32,
 }
 
+#[derive(Debug)]
 pub(crate) struct Section {
     pub is_debug: bool,
     pub rva: u32,
@@ -92,7 +94,7 @@ impl Headers {
             })
     }
 
-    fn to_position(&self, rva: u32) -> Result<usize, Damage> {
+    pub fn to_position(&self, rva: u32) -> Result<usize, Damage> {
         self.sections
             .iter()
             .filter_map(|section| {

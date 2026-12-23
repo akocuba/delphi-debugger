@@ -179,7 +179,8 @@ fn leaves_the_code_exactly_as_it_was() {
     let before = read(&program);
     program.insert_trap(at).unwrap();
     assert_eq!(read(&program), before, "the trap must not be visible");
-    assert!(program.insert_trap(at).is_err(), "no second trap");
+    program.insert_trap(at).unwrap();
+    assert_eq!(read(&program), before, "inserted twice is inserted once");
     program.detach().unwrap();
 
     let again = WindowsProgram::attach(running.child.id(), symbols.identity());
@@ -220,6 +221,32 @@ fn detaches_in_the_middle_of_busy_threads() {
         session.end(End::Detach).unwrap();
         assert_eq!(running.finish(), 7, "after {hits} hits");
     }
+}
+
+#[test]
+fn detaches_from_a_program_that_never_stops_reporting() {
+    let mut running = Running::new("noise");
+    let mut session = running.attach();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    running.go();
+    assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+    let started = Instant::now();
+    session.end(End::Detach).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    running.go();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn a_wrong_handle_does_no_more_harm_than_without_a_debugger() {
+    let mut running = Running::new("misuse");
+    let mut session = running.attach();
+    running.go();
+    running.go();
+    drop(running.input.take());
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(wait_for_change(&mut session), ended);
 }
 
 #[test]

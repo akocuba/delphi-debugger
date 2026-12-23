@@ -44,6 +44,11 @@ pub fn describe_attach(error: AttachError) -> String {
              Uruchom go ponownie."
                 .to_owned()
         }
+        AttachError::NotReleased(error) => format!(
+            "Podłączenie się nie udało, a debugger nie może się odłączyć. Program może stać. \
+             Gdy debugger się zakończy, Windows zamknie też program. {}",
+            describe_system_error(&error)
+        ),
         AttachError::Debuggee(error) => describe_system_error(&error),
     }
 }
@@ -71,6 +76,11 @@ pub fn describe_refusal(refused: &Refused) -> String {
                 "Ta linia nie ma kodu. Najbliższe linie z kodem: {}.",
                 nearest.join(" i ")
             )
+        }
+        Refused::DifferentCode => {
+            "Program w pamięci ma w tym miejscu inny kod niż plik exe, więc numery linii mogą \
+             być błędne. Breakpoint nie jest ustawiony."
+                .to_owned()
         }
         Refused::UnknownBreakpoint => "Nie ma takiego breakpointa.".to_owned(),
         Refused::NoSource => "Program nie stoi w kodzie z informacjami o liniach.".to_owned(),

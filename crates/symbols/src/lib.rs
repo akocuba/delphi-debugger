@@ -75,7 +75,7 @@ impl From<Damage> for SymbolsError {
 #[derive(Debug)]
 pub struct Symbols {
     image: Vec<u8>,
-    identity: ExeIdentity,
+    headers: pe::Headers,
     tables: Tables,
 }
 
@@ -86,7 +86,7 @@ impl Symbols {
         let headers = pe::read_headers(bytes)?;
         let tables = td32::read_tables(bytes, &headers)?;
         Ok(Self {
-            identity: headers.identity,
+            headers,
             image,
             tables,
         })
@@ -94,7 +94,7 @@ impl Symbols {
 
     /// Tells two builds of the same program apart.
     pub fn identity(&self) -> ExeIdentity {
-        self.identity
+        self.headers.identity
     }
 
     /// Records of an unknown kind that were skipped.

@@ -4,13 +4,18 @@
 //! `go` does the same once for every line on its input. `threads` calls the
 //! procedure 2000 times in each of four threads after the first line. `helper`
 //! starts a second copy of itself, the way browser engines do, and then works
-//! like `go`.
+//! like `go`. `misuse` closes a wrong handle before every call, which only a
+//! debugger turns into an exception. `noise` also works like `go`, but sends
+//! debug messages and starts threads all the time.
 #![windows_subsystem = "windows"]
 
 use std::io::{BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use sample_program::compute;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringA;
 
 const SUCCESS: u8 = 7;
 const WRONG_RESULT: u8 = 1;
@@ -19,6 +24,16 @@ fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let correct = match mode.as_str() {
         "go" => {
+            announce();
+            std::io::stdin().lock().lines().all(|_| compute(21) == 42)
+        }
+        "misuse" => {
+            announce();
+            let mut lines = std::io::stdin().lock().lines();
+            lines.all(|_| !close_wrong_handle() && compute(21) == 42)
+        }
+        "noise" => {
+            std::thread::spawn(make_noise);
             announce();
             std::io::stdin().lock().lines().all(|_| compute(21) == 42)
         }
@@ -37,6 +52,21 @@ fn main() -> ExitCode {
 fn announce() {
     println!("ready");
     let _ = std::io::stdout().flush();
+}
+
+fn close_wrong_handle() -> bool {
+    let wrong = std::ptr::without_provenance_mut(0x1234_5678);
+    // SAFETY: the value belongs to no object, so nothing in use gets closed.
+    unsafe { CloseHandle(wrong) != 0 }
+}
+
+fn make_noise() {
+    loop {
+        // SAFETY: the text ends with zero.
+        unsafe { OutputDebugStringA(c"noise".as_ptr().cast()) };
+        let _ = std::thread::spawn(|| ()).join();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn compute_in_threads() -> bool {

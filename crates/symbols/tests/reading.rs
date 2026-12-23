@@ -61,6 +61,7 @@ fn finds_a_line_once_per_procedure() {
     let place = StopPlace {
         at: Rva(0x1019),
         line: 21,
+        code: 0,
     };
     let symbols = read_basket();
     assert_eq!(symbols.find_line("Basket.pas", 21), Ok(vec![place]));
@@ -75,6 +76,7 @@ fn moves_a_begin_line_behind_the_frame_setup() {
     let place = StopPlace {
         at: Rva(0x1019),
         line: 21,
+        code: 0,
     };
     assert_eq!(read_basket().find_line("Basket.pas", 20), Ok(vec![place]));
 }

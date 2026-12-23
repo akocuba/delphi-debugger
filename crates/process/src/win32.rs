@@ -22,6 +22,7 @@ pub use dbg::WOW64_CONTEXT as Context;
 
 /// The wait for a debug event ended without one.
 const TIMEOUT: u32 = 121;
+pub const ACCESS_DENIED: u32 = 5;
 
 /// An open process or thread, closed on drop.
 pub struct Handle(HANDLE);
@@ -33,17 +34,38 @@ impl Drop for Handle {
     }
 }
 
+/// A thread handle that came with a debug event. It has full access whatever
+/// the thread is allowed itself. Windows closes it after the thread exits.
+pub struct ThreadHandle(HANDLE);
+
+impl ThreadHandle {
+    fn new(handle: HANDLE) -> Option<Self> {
+        (!handle.is_null()).then_some(Self(handle))
+    }
+}
+
 pub struct DebugEvent {
+    pub process: u32,
     pub thread: u32,
     pub kind: EventKind,
 }
 
 pub enum EventKind {
-    ProcessCreated { base: u32 },
-    ThreadCreated,
+    ProcessCreated {
+        base: u32,
+        thread: Option<ThreadHandle>,
+    },
+    ThreadCreated {
+        thread: Option<ThreadHandle>,
+    },
     ThreadExited,
-    ProcessExited { code: u32 },
-    Exception { code: i32, at: u32 },
+    ProcessExited {
+        code: u32,
+    },
+    Exception {
+        code: i32,
+        at: u32,
+    },
     Other,
 }
 
@@ -109,7 +131,18 @@ pub fn launch(exe: &Path, folder: &Path) -> Result<(Handle, u32), DebuggeeError>
     Ok((Handle(created.hProcess), created.dwProcessId))
 }
 
+/// The special right is used only for a program that is out of reach otherwise.
 pub fn open_process(id: u32, for_debugging: bool) -> Result<Handle, DebuggeeError> {
+    open_with_own_rights(id, for_debugging).or_else(|error| {
+        if error.code != ACCESS_DENIED {
+            return Err(error);
+        }
+        enable_debug_right()?;
+        open_with_own_rights(id, for_debugging)
+    })
+}
+
+fn open_with_own_rights(id: u32, for_debugging: bool) -> Result<Handle, DebuggeeError> {
     let rights = match for_debugging {
         true => threading::PROCESS_ALL_ACCESS,
         false => threading::PROCESS_QUERY_LIMITED_INFORMATION,
@@ -122,7 +155,7 @@ pub fn open_process(id: u32, for_debugging: bool) -> Result<Handle, DebuggeeErro
 /// Uses the right of an administrator to debug programs of other accounts, such
 /// as services. Windows leaves it off even in an elevated program. Has no
 /// effect for anybody who was not given this right.
-pub fn enable_debug_right() -> Result<(), DebuggeeError> {
+fn enable_debug_right() -> Result<(), DebuggeeError> {
     let operation = "use the right to debug other accounts";
     let mut token = null_mut();
     // SAFETY: no pointers are passed.
@@ -152,18 +185,14 @@ pub fn enable_debug_right() -> Result<(), DebuggeeError> {
     check(adjusted, operation)
 }
 
-pub fn open_thread(id: u32) -> Result<Handle, DebuggeeError> {
-    // SAFETY: no pointers are passed.
-    let handle = unsafe { threading::OpenThread(threading::THREAD_ALL_ACCESS, 0, id) };
-    own(handle, "open a thread")
-}
-
 pub fn attach(id: u32) -> Result<(), DebuggeeError> {
     // SAFETY: no pointers are passed.
     check(unsafe { dbg::DebugActiveProcess(id) }, "attach")
 }
 
 pub fn detach(id: u32) -> Result<(), DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::Detach)?;
     // SAFETY: no pointers are passed.
     check(unsafe { dbg::DebugActiveProcessStop(id) }, "detach")
 }
@@ -192,6 +221,7 @@ pub fn wait_event(wait: Duration) -> Result<Option<DebugEvent>, DebuggeeError> {
         };
     }
     Ok(Some(DebugEvent {
+        process: event.dwProcessId,
         thread: event.dwThreadId,
         kind: read_kind(&event),
     }))
@@ -205,6 +235,7 @@ fn read_kind(event: &dbg::DEBUG_EVENT) -> EventKind {
             close_file(info.hFile);
             EventKind::ProcessCreated {
                 base: info.lpBaseOfImage as usize as u32,
+                thread: ThreadHandle::new(info.hThread),
             }
         }
         dbg::LOAD_DLL_DEBUG_EVENT => {
@@ -228,7 +259,13 @@ fn read_kind(event: &dbg::DEBUG_EVENT) -> EventKind {
                 at: info.ExceptionRecord.ExceptionAddress as usize as u32,
             }
         }
-        dbg::CREATE_THREAD_DEBUG_EVENT => EventKind::ThreadCreated,
+        dbg::CREATE_THREAD_DEBUG_EVENT => {
+            // SAFETY: the event code says which member is filled.
+            let info = unsafe { event.u.CreateThread };
+            EventKind::ThreadCreated {
+                thread: ThreadHandle::new(info.hThread),
+            }
+        }
         dbg::EXIT_THREAD_DEBUG_EVENT => EventKind::ThreadExited,
         _ => EventKind::Other,
     }
@@ -245,6 +282,8 @@ pub fn continue_event(process: u32, thread: u32, handled: bool) -> Result<(), De
         true => DBG_CONTINUE,
         false => DBG_EXCEPTION_NOT_HANDLED,
     };
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::ContinueEvent)?;
     // SAFETY: no pointers are passed.
     let result = unsafe { dbg::ContinueDebugEvent(process, thread, status) };
     check(result, "continue the program")
@@ -267,6 +306,8 @@ pub fn read_memory(process: &Handle, at: u32, into: &mut [u8]) -> Result<(), Deb
 
 /// Replaces one byte of code.
 pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::WriteCode)?;
     let target = at as usize as *const c_void;
     // SAFETY: the source is one valid byte. Windows checks the target.
     let result = unsafe {
@@ -279,7 +320,7 @@ pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeErr
 }
 
 /// Registers of a 32-bit thread.
-pub fn read_context(thread: &Handle) -> Result<Context, DebuggeeError> {
+pub fn read_context(thread: &ThreadHandle) -> Result<Context, DebuggeeError> {
     let mut context = Context {
         ContextFlags: dbg::WOW64_CONTEXT_CONTROL,
         ..Default::default()
@@ -290,19 +331,21 @@ pub fn read_context(thread: &Handle) -> Result<Context, DebuggeeError> {
     Ok(context)
 }
 
-pub fn write_context(thread: &Handle, context: &Context) -> Result<(), DebuggeeError> {
+pub fn write_context(thread: &ThreadHandle, context: &Context) -> Result<(), DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::WriteContext)?;
     // SAFETY: `context` is valid and says which part to use.
     let result = unsafe { dbg::Wow64SetThreadContext(thread.0, context) };
     check(result, "write registers")
 }
 
 /// False when the thread is already gone.
-pub fn suspend(thread: &Handle) -> bool {
+pub fn suspend(thread: &ThreadHandle) -> bool {
     // SAFETY: no pointers are passed.
     unsafe { threading::SuspendThread(thread.0) != u32::MAX }
 }
 
-pub fn unsuspend(thread: &Handle) {
+pub fn unsuspend(thread: &ThreadHandle) {
     // SAFETY: no pointers are passed. A thread that is gone needs no resuming.
     unsafe { threading::ResumeThread(thread.0) };
 }
@@ -387,4 +430,65 @@ pub fn list_processes() -> Result<Vec<ListedProcess>, DebuggeeError> {
         more = unsafe { list::Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)
+}
+
+/// Refuses chosen calls, so that tests see what a failure leaves behind. Absent
+/// from the built program.
+#[cfg(any(test, feature = "faults"))]
+pub mod faults {
+    use std::cell::Cell;
+
+    use session::DebuggeeError;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Call {
+        ContinueEvent,
+        WriteCode,
+        WriteContext,
+        Detach,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Plan {
+        call: Call,
+        passed: u32,
+        failed: u32,
+    }
+
+    thread_local! {
+        static PLAN: Cell<Option<Plan>> = const { Cell::new(None) };
+    }
+
+    /// After `passed` successful calls refuses the next `failed` ones.
+    pub fn plan(call: Call, passed: u32, failed: u32) {
+        PLAN.set(Some(Plan {
+            call,
+            passed,
+            failed,
+        }));
+    }
+
+    /// Whether the planned failures have really happened.
+    pub fn is_over() -> bool {
+        PLAN.get().is_none_or(|plan| plan.failed == 0)
+    }
+
+    pub(super) fn fail_on_demand(call: Call) -> Result<(), DebuggeeError> {
+        let Some(mut plan) = PLAN.get().filter(|plan| plan.call == call) else {
+            return Ok(());
+        };
+        let fails = plan.passed == 0 && plan.failed > 0;
+        if fails {
+            plan.failed -= 1;
+        }
+        plan.passed = plan.passed.saturating_sub(1);
+        PLAN.set(Some(plan));
+        match fails {
+            true => Err(DebuggeeError {
+                operation: "planned failure",
+                code: 1,
+            }),
+            false => Ok(()),
+        }
+    }
 }

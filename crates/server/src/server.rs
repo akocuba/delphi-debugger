@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use process::WindowsProgram;
 use serde_json::Value;
-use session::{End, Origin, Session, State, StopReason};
+use session::{End, Origin, Refused, Session, State, StopReason};
 
 use crate::options::{self, Options};
 use crate::protocol::{self, Incoming};
@@ -21,6 +21,8 @@ use crate::tools::{self, Request};
 /// The longest delay of an answer while the program runs.
 const TURN: Duration = Duration::from_millis(20);
 const IDLE: Duration = Duration::from_millis(200);
+/// Each attempt already repeats what fails for a few seconds.
+const CLOSE_ATTEMPTS: u32 = 3;
 
 /// Serves requests until the client closes the input.
 pub fn serve(options: Options) -> std::io::Result<()> {
@@ -95,6 +97,11 @@ struct Server {
     stop: Option<Watch>,
     /// What the program showed before it went on by itself.
     missed: Option<String>,
+    /// The program should run but Windows refused to let it. Tried again until
+    /// it works.
+    resuming: bool,
+    /// Why the last attempt to move the program failed.
+    problem: Option<String>,
     numbers: Numbers,
 }
 
@@ -129,6 +136,8 @@ impl Server {
             waiting: None,
             stop: None,
             missed: None,
+            resuming: false,
+            problem: None,
             numbers: Numbers::default(),
         }
     }
@@ -178,7 +187,10 @@ impl Server {
         arguments: &Value,
     ) -> Result<Option<String>, String> {
         let request = tools::read_request(tool, arguments)?;
-        self.arm_breakpoints()?;
+        // Leaving and asking must work even when Windows refuses the traps.
+        if !matches!(request, Request::End(_) | Request::Status) {
+            self.arm_breakpoints()?;
+        }
         match request {
             Request::Start { program } => self.start(program.as_deref()),
             Request::Attach { program, id } => self.attach(program.as_deref(), id),
@@ -228,6 +240,8 @@ impl Server {
         self.opened = Some(opened);
         self.stop = None;
         self.missed = None;
+        self.resuming = false;
+        self.problem = None;
     }
 
     fn set_breakpoint(&mut self, file: &str, line: u32) -> Result<String, String> {
@@ -252,9 +266,28 @@ impl Server {
 
     fn resume(&mut self) -> Result<String, String> {
         let resumed = self.require_session()?.resume();
-        resumed.map_err(|refused| text::describe_refusal(&refused))?;
-        self.stop = None;
+        self.note_resumed(resumed)?;
         Ok("Program działa.".to_owned())
+    }
+
+    /// A refusal by Windows does not change that the program should run.
+    fn note_resumed(&mut self, resumed: Result<(), Refused>) -> Result<(), String> {
+        self.resuming = matches!(resumed, Err(Refused::Debuggee(_)));
+        match resumed {
+            Ok(()) => {
+                self.stop = None;
+                self.problem = None;
+                Ok(())
+            }
+            Err(refused) if self.resuming => {
+                let problem = text::describe_refusal(&refused);
+                self.problem = Some(problem.clone());
+                Err(format!(
+                    "Program jeszcze stoi, debugger próbuje dalej. {problem}"
+                ))
+            }
+            Err(refused) => Err(text::describe_refusal(&refused)),
+        }
     }
 
     fn wait(&mut self, id: &Value, seconds: u32) -> Result<(), String> {
@@ -286,31 +319,39 @@ impl Server {
     }
 
     fn end(&mut self, how: End) -> Result<String, String> {
-        let ended = self.require_session()?.end(how);
-        ended.map_err(|refused| text::describe_refusal(&refused))?;
-        self.stop = None;
-        Ok(self.describe_state())
+        let ended = self.require_session()?.end(how).map(|_| ());
+        let is_stopped = matches!(self.session().map(Session::state), Some(State::Stopped(_)));
+        if !is_stopped {
+            self.stop = None;
+            self.resuming = false;
+        }
+        self.problem = ended.err().map(|refused| text::describe_refusal(&refused));
+        match &self.problem {
+            Some(problem) => Err(format!("Sesja jeszcze trwa, spróbuj ponownie. {problem}")),
+            None => Ok(self.describe_state()),
+        }
     }
 
     /// Moves the program and pending answers forward by one step.
     fn advance(&mut self) -> Vec<Value> {
-        let mut answers = Vec::new();
-        if let Err(problem) = self.take_turn() {
-            // The same error may return at once.
-            std::thread::sleep(TURN);
-            if let Some(waiting) = self.waiting.take() {
-                answers.push(protocol::answer_call(&waiting.id, &Err(problem)));
+        if self.is_program_running() {
+            self.problem = self.take_turn().err();
+            if self.problem.is_some() {
+                // The same error may return at once.
+                std::thread::sleep(TURN);
             }
         }
-        answers.extend(self.answer_wait());
-        self.resume_unattended();
-        answers
+        let answer = self.answer_wait();
+        if self.resuming {
+            // The reason stays in `problem`.
+            let _ = self.resume();
+        } else {
+            self.resume_unattended();
+        }
+        answer.into_iter().collect()
     }
 
     fn take_turn(&mut self) -> Result<(), String> {
-        if !self.is_program_running() {
-            return Ok(());
-        }
         let session = self.require_session()?;
         let state = session.turn(TURN);
         let state = state.map_err(|refused| text::describe_refusal(&refused))?;
@@ -364,17 +405,18 @@ impl Server {
             Ok(variables) => text::describe_variables(&variables),
             Err(refused) => text::describe_refusal(&refused),
         };
-        let silenced = session.silence_breakpoints();
-        if silenced.and_then(|()| session.resume()).is_err() {
-            // The agent will see the state and the reason in its next call.
-            stop.noticed = true;
-            return;
-        }
+        // A trap that stays for a while is skipped, so the program can go on.
+        let _ = session.silence_breakpoints();
+        let resumed = session.resume();
         let stood = stop.since.elapsed();
-        self.stop = None;
+        // After an error the program is let go as soon as Windows allows.
+        let outcome = match self.note_resumed(resumed) {
+            Ok(()) => "został wznowiony",
+            Err(_) => "powinien ruszyć, ale Windows na razie odmawia",
+        };
         self.numbers.resumed_unattended += 1;
         self.missed = Some(format!(
-            "Program stał {} bez żadnego pytania i został wznowiony. Zapis z tego zatrzymania \
+            "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania \
              obejmuje tylko bieżącą procedurę, bez reszty stosu:\n{place}\n{variables}\n\
              Breakpointy znów działają.\n\n",
             text::describe_time(stood)
@@ -391,6 +433,17 @@ impl Server {
     }
 
     fn describe_state(&self) -> String {
+        let state = self.describe_plain_state();
+        match &self.problem {
+            Some(problem) => format!(
+                "{state} Uwaga: debugger ma kłopot z prowadzeniem programu, więc program może \
+                 stać. Próbuje dalej. {problem}"
+            ),
+            None => state,
+        }
+    }
+
+    fn describe_plain_state(&self) -> String {
         let Some(session) = self.session() else {
             return "Nie ma sesji.".to_owned();
         };
@@ -435,10 +488,18 @@ impl Server {
 
     /// The client is gone. Leaves the program the way it was found.
     fn close(&mut self) {
-        if let Some(opened) = &mut self.opened
-            && let Err(refused) = opened.session.end(End::AsFound)
-        {
-            eprintln!("{}", text::describe_refusal(&refused));
+        let Some(opened) = &mut self.opened else {
+            return;
+        };
+        // Giving up means that Windows ends the program together with us.
+        for _ in 0..CLOSE_ATTEMPTS {
+            match opened.session.end(End::AsFound) {
+                Ok(_) => return,
+                Err(refused) => eprintln!("{}", text::describe_refusal(&refused)),
+            }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -18,13 +18,26 @@ const FRAME: u32 = 0x10_0000;
 const LINE_21: Address = Address(BASE + 0x1019);
 const LINE_22: Address = Address(BASE + 0x1020);
 
-#[derive(Default)]
 struct Log {
     traps: BTreeSet<Address>,
     events: VecDeque<Event>,
     calls: Vec<&'static str>,
     broken_trap: Option<Address>,
     ignores_terminate: bool,
+    detached: Result<Option<u32>, DebuggeeError>,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            traps: BTreeSet::new(),
+            events: VecDeque::new(),
+            calls: Vec::new(),
+            broken_trap: None,
+            ignores_terminate: false,
+            detached: Ok(None),
+        }
+    }
 }
 
 /// Plays back events and writes down what it was asked for.
@@ -67,7 +80,7 @@ impl Debuggee for Script {
                 code: 5,
             });
         }
-        assert!(log.traps.insert(at), "trap inserted twice");
+        log.traps.insert(at);
         Ok(())
     }
 
@@ -85,14 +98,17 @@ impl Debuggee for Script {
         Ok(())
     }
 
-    fn detach(&mut self) -> Result<(), DebuggeeError> {
-        self.log.borrow_mut().calls.push("detach");
-        Ok(())
+    fn detach(&mut self) -> Result<Option<u32>, DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        log.calls.push("detach");
+        log.detached
     }
 }
 
 fn open(origin: Origin) -> (Session<Script>, Rc<RefCell<Log>>) {
     let mut memory = MemoryPieces::default();
+    // The code section of the built file holds only zeros.
+    memory.put(BASE + 0x1000, &[0; 0x100]);
     memory.put(FRAME - 8, &3_i32.to_le_bytes());
     memory.put(BASE + 0x2008, &2.5_f64.to_le_bytes());
     let log = Rc::new(RefCell::new(Log::default()));
@@ -253,6 +269,45 @@ fn a_session_ends_the_way_it_began() {
         assert!(matches!(session.state(), State::Ended(_)));
         assert_eq!(log.borrow().calls.last(), Some(&call), "{origin:?} {how:?}");
     }
+}
+
+#[test]
+fn a_program_that_ends_while_detaching_is_not_reported_as_running() {
+    let (mut session, log) = stop_at_line_21(Origin::Attached);
+    log.borrow_mut().detached = Ok(Some(3));
+    let ended = State::Ended(Ending::Exited { code: 3 });
+    assert_eq!(session.end(End::AsFound), Ok(&ended));
+}
+
+#[test]
+fn a_failed_detach_can_be_repeated() {
+    let (mut session, log) = stop_at_line_21(Origin::Attached);
+    log.borrow_mut().detached = Err(DebuggeeError {
+        operation: "detach",
+        code: 5,
+    });
+    assert!(session.end(End::AsFound).is_err());
+    assert_eq!(*session.state(), State::Running);
+    log.borrow_mut().detached = Ok(None);
+    assert_eq!(
+        session.end(End::AsFound),
+        Ok(&State::Ended(Ending::Detached))
+    );
+}
+
+#[test]
+fn a_program_with_other_code_gets_no_trap() {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut memory = MemoryPieces::default();
+    memory.put(LINE_21.0, &[0x90]);
+    let script = Script {
+        log: Rc::clone(&log),
+        memory,
+    };
+    let mut session = Session::new(script, read_symbols(), Origin::Attached);
+    let refused = session.set_breakpoint("Basket.pas", 21).unwrap_err();
+    assert_eq!(refused, Refused::DifferentCode);
+    assert!(log.borrow().traps.is_empty());
 }
 
 #[test]

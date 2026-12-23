@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Lets tests refuse chosen Windows calls. Never part of the built program.
+faults = []
+
 [dependencies]
 session = { path = "../session" }
 

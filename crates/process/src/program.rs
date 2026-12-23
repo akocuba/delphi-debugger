@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use session::{Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, ThreadId, Unreadable};
 
-use crate::win32::{self, DebugEvent, EventKind, Handle};
+use crate::win32::{self, DebugEvent, EventKind, Handle, ThreadHandle};
 
 /// The instruction that stops a thread.
 const TRAP: u8 = 0xcc;
@@ -19,12 +19,20 @@ const SYSTEM_BREAK: i32 = 0x8000_0003_u32.cast_signed();
 const TRAP_REACHED: i32 = 0x4000_001f;
 const STEP_DONE: i32 = 0x4000_001e;
 
+/// Exceptions that exist only because a debugger is present, among them closing
+/// a wrong or a protected handle. Alone, the program would never see them.
+const RAISED_BY_WINDOWS: [i32; 3] = [
+    SYSTEM_BREAK,
+    0xc000_0008_u32.cast_signed(),
+    0xc000_0235_u32.cast_signed(),
+];
+
 const START_LIMIT: Duration = Duration::from_secs(30);
 const STEP_LIMIT: Duration = Duration::from_secs(5);
-/// Events already on their way arrive within this time.
+const DETACH_LIMIT: Duration = Duration::from_secs(5);
+/// Events already on their way usually arrive within this time.
 const QUIET: Duration = Duration::from_millis(50);
 
-const ACCESS_DENIED: u32 = 5;
 const NO_SUCH_PROCESS: u32 = 87;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +44,9 @@ pub enum AttachError {
     AlreadyDebugged,
     /// The running program was built from other sources than the given file.
     DifferentBuild,
+    /// Attaching failed halfway and so did letting the program go. It may stand
+    /// until the debugger ends, and then Windows ends it too.
+    NotReleased(DebuggeeError),
     Debuggee(DebuggeeError),
 }
 
@@ -45,21 +56,46 @@ impl From<DebuggeeError> for AttachError {
     }
 }
 
+/// An event Windows delivered and we have not answered. The whole program
+/// stands until the answer, so every event is written down the moment it comes.
+struct Owed {
+    thread: u32,
+    /// False lets the program deal with its own exception.
+    handled: bool,
+    /// The trap the thread has just passed and must be moved back to.
+    trap: Option<u32>,
+}
+
+/// What the memory holds at the address of a trap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrapState {
+    /// The trap is there.
+    Set,
+    /// The trap belongs there, but the original byte is there for now.
+    Lifted,
+    /// The trap is no longer wanted, but may still be there.
+    Leaving,
+}
+
+struct Trap {
+    original: u8,
+    state: TrapState,
+}
+
 pub struct WindowsProgram {
     process: Handle,
     id: u32,
     base: u32,
-    threads: BTreeMap<u32, Handle>,
-    /// Original bytes under the traps.
-    traps: BTreeMap<u32, u8>,
+    threads: BTreeMap<u32, ThreadHandle>,
+    traps: BTreeMap<u32, Trap>,
     /// Places without a trap now. A thread may have run into one earlier and
     /// its event may still be waiting.
     former_traps: BTreeSet<u32>,
-    /// The thread whose event has not been answered. The program stands.
-    stopped: Option<u32>,
+    owed: Option<Owed>,
+    /// Threads told to stop after one instruction. A flag left behind would
+    /// end the program once nobody debugs it.
+    stepping: BTreeSet<u32>,
     exit_code: Option<u32>,
-    /// A step that took too long and may still finish.
-    late_step: Option<u32>,
 }
 
 impl WindowsProgram {
@@ -71,15 +107,16 @@ impl WindowsProgram {
             .and_then(|()| program.run_to_first_break(TRAP_REACHED));
         if prepared.is_err() {
             // The first error says more than a failed cleanup.
-            let _ = win32::terminate(&program.process);
+            let _ = program.terminate();
+            let _ = program.next_event(QUIET);
         }
         prepared.map(|()| program)
     }
 
     /// Takes over a running program. It keeps running.
     pub fn attach(id: u32, expected: ExeIdentity) -> Result<Self, AttachError> {
-        let process = open_for_debugging(id).map_err(|error| match error.code {
-            ACCESS_DENIED => AttachError::AccessDenied,
+        let process = win32::open_process(id, true).map_err(|error| match error.code {
+            win32::ACCESS_DENIED => AttachError::AccessDenied,
             NO_SUCH_PROCESS => AttachError::NotRunning,
             _ => AttachError::Debuggee(error),
         })?;
@@ -99,10 +136,10 @@ impl WindowsProgram {
         let mut program = Self::new(process, id);
         let prepared = win32::end_programs_with_debugger()
             .and_then(|()| program.run_to_first_break(SYSTEM_BREAK))
-            .and_then(|()| program.answer_stop(true));
+            .and_then(|()| program.answer());
         if let Err(error) = prepared {
             // Nothing was changed yet, so the program can go on without us.
-            let _ = win32::detach(id);
+            program.detach().map_err(AttachError::NotReleased)?;
             return Err(error.into());
         }
         Ok(program)
@@ -116,9 +153,9 @@ impl WindowsProgram {
             threads: BTreeMap::new(),
             traps: BTreeMap::new(),
             former_traps: BTreeSet::new(),
-            stopped: None,
+            owed: None,
+            stepping: BTreeSet::new(),
             exit_code: None,
-            late_step: None,
         }
     }
 
@@ -127,14 +164,13 @@ impl WindowsProgram {
         while let Some(event) = self.wait_until(deadline)? {
             match event.kind {
                 EventKind::Exception { code, .. } if code == wanted => {
-                    self.stopped = Some(event.thread);
+                    if let Some(owed) = &mut self.owed {
+                        owed.handled = true;
+                    }
                     return Ok(());
                 }
                 EventKind::ProcessExited { .. } => break,
-                EventKind::Exception { code, .. } => {
-                    self.answer(event.thread, code == SYSTEM_BREAK)?;
-                }
-                _ => self.answer(event.thread, true)?,
+                _ => self.answer()?,
             }
         }
         Err(DebuggeeError {
@@ -143,70 +179,113 @@ impl WindowsProgram {
         })
     }
 
-    /// Waits for one event and keeps the list of threads current.
+    /// Waits for one event and writes down that it needs an answer.
     fn wait_until(&mut self, deadline: Instant) -> Result<Option<DebugEvent>, DebuggeeError> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Some(event) = win32::wait_event(left)? else {
-            return Ok(None);
-        };
-        match event.kind {
-            EventKind::ProcessCreated { base } => {
-                self.base = base;
-                self.add_thread(event.thread)?;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(event) = win32::wait_event(left)? else {
+                return Ok(None);
+            };
+            if event.process == self.id {
+                return Ok(Some(self.note(event)));
             }
-            EventKind::ThreadCreated => self.add_thread(event.thread)?,
+            // Left over from a program whose start has failed.
+            let handled = !matches!(event.kind, EventKind::Exception { .. });
+            win32::continue_event(event.process, event.thread, handled)?;
+        }
+    }
+
+    fn note(&mut self, mut event: DebugEvent) -> DebugEvent {
+        let mut owed = Owed {
+            thread: event.thread,
+            handled: true,
+            trap: None,
+        };
+        match &mut event.kind {
+            EventKind::ProcessCreated { base, thread } => {
+                self.base = *base;
+                self.threads
+                    .extend(thread.take().map(|own| (event.thread, own)));
+            }
+            EventKind::ThreadCreated { thread } => {
+                self.threads
+                    .extend(thread.take().map(|own| (event.thread, own)));
+            }
             EventKind::ThreadExited => {
                 self.threads.remove(&event.thread);
+                self.stepping.remove(&event.thread);
+            }
+            EventKind::Exception {
+                code: TRAP_REACHED,
+                at,
+            } if self.is_own_trap(*at) => owed.trap = Some(*at),
+            EventKind::Exception { code, .. } => {
+                let own_step = *code == STEP_DONE && self.stepping.remove(&event.thread);
+                owed.handled = own_step || RAISED_BY_WINDOWS.contains(code);
             }
             EventKind::ProcessExited { code } => {
-                self.exit_code = Some(code);
-                self.answer(event.thread, true)?;
+                self.exit_code = Some(*code);
+                self.threads.clear();
             }
-            EventKind::Exception { .. } | EventKind::Other => {}
+            EventKind::Other => {}
         }
-        Ok(Some(event))
+        self.owed = Some(owed);
+        if self.exit_code.is_some() {
+            // Nothing is left that could go wrong in the program.
+            let _ = self.answer();
+        }
+        event
     }
 
-    fn add_thread(&mut self, thread: u32) -> Result<(), DebuggeeError> {
-        self.threads.insert(thread, win32::open_thread(thread)?);
-        Ok(())
-    }
-
-    fn thread(&self, thread: u32) -> Result<&Handle, DebuggeeError> {
+    fn thread(&self, thread: u32) -> Result<&ThreadHandle, DebuggeeError> {
         self.threads.get(&thread).ok_or(DebuggeeError {
             operation: "find a thread",
             code: 0,
         })
     }
 
-    fn answer(&self, thread: u32, handled: bool) -> Result<(), DebuggeeError> {
-        win32::continue_event(self.id, thread, handled)
-    }
-
-    fn answer_stop(&mut self, handled: bool) -> Result<(), DebuggeeError> {
-        match self.stopped.take() {
-            Some(thread) => self.answer(thread, handled),
-            None => Ok(()),
+    /// Lets the program go on after the event that stopped it. After an error
+    /// the answer is still owed and can be tried again.
+    fn answer(&mut self) -> Result<(), DebuggeeError> {
+        self.move_back()?;
+        if let Some(owed) = &self.owed {
+            win32::continue_event(self.id, owed.thread, owed.handled)?;
+            self.owed = None;
         }
+        Ok(())
     }
 
     /// The processor has already passed the trap. Moves the thread back to the
     /// instruction that belongs there.
-    fn move_back(&self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
-        let thread = self.thread(thread)?;
-        let mut context = win32::read_context(thread)?;
+    fn move_back(&mut self) -> Result<(), DebuggeeError> {
+        let Some((thread, at)) = self.owed.as_ref().and_then(|o| Some((o.thread, o.trap?))) else {
+            return Ok(());
+        };
+        let handle = self.thread(thread)?;
+        let mut context = win32::read_context(handle)?;
         context.Eip = at;
-        win32::write_context(thread, &context)
+        win32::write_context(handle, &context)?;
+        if let Some(owed) = &mut self.owed {
+            owed.trap = None;
+        }
+        Ok(())
     }
 
-    fn set_step_flag(&self, thread: u32, on: bool) -> Result<(), DebuggeeError> {
-        let thread = self.thread(thread)?;
-        let mut context = win32::read_context(thread)?;
+    fn set_step_flag(&mut self, thread: u32, on: bool) -> Result<(), DebuggeeError> {
+        if on {
+            self.stepping.insert(thread);
+        }
+        let handle = self.thread(thread)?;
+        let mut context = win32::read_context(handle)?;
         context.EFlags = match on {
             true => context.EFlags | STEP_FLAG,
             false => context.EFlags & !STEP_FLAG,
         };
-        win32::write_context(thread, &context)
+        win32::write_context(handle, &context)?;
+        if !on {
+            self.stepping.remove(&thread);
+        }
+        Ok(())
     }
 
     fn is_own_trap(&self, at: u32) -> bool {
@@ -215,138 +294,194 @@ impl WindowsProgram {
 
     /// Runs the original instruction under a trap. Other threads must not run
     /// meanwhile, because they would pass the place without stopping.
-    fn step_over_trap(&mut self, thread: u32, at: u32, original: u8) -> Result<(), DebuggeeError> {
+    ///
+    /// Returns an error only while the program still stands at the trap. What
+    /// fails later is tried again by [`Debuggee::next_event`].
+    fn step_over_trap(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
         let others = self.threads.iter().filter(|(id, _)| **id != thread);
         let mut suspended: Vec<u32> = others
             .filter(|(_, handle)| win32::suspend(handle))
             .map(|(id, _)| *id)
             .collect();
-        let stepped = self.step(thread, at, original, &mut suspended);
+        let begun = self.begin_step(thread, at);
+        if begun.is_ok() {
+            let _ = self.wait_for_step(thread, &mut suspended);
+        }
+        // The second attempt is still in time: nobody has passed the place yet.
+        let _ = self.put_trap_back(at).or_else(|_| self.put_trap_back(at));
         for id in suspended {
             if let Some(handle) = self.threads.get(&id) {
                 win32::unsuspend(handle);
             }
         }
-        // The trap is back and every thread is free. Only now the stepped
-        // thread goes on.
-        match stepped? {
-            Some(handled) => self.answer(thread, handled),
-            None => Ok(()),
-        }
+        begun?;
+        // Every thread is free. Only now the stepped thread goes on.
+        let _ = self.answer();
+        Ok(())
     }
 
-    /// Returns how to answer the event that ended the step, if one is waiting.
-    fn step(
-        &mut self,
-        thread: u32,
-        at: u32,
-        original: u8,
-        suspended: &mut Vec<u32>,
-    ) -> Result<Option<bool>, DebuggeeError> {
-        self.set_step_flag(thread, true)?;
-        win32::write_code(&self.process, at, original)?;
-        self.answer_stop(true)?;
-        let ended = self.wait_for_step(thread, suspended);
-        if self.exit_code.is_none() {
-            win32::write_code(&self.process, at, TRAP)?;
+    fn begin_step(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
+        let begun = self
+            .set_step_flag(thread, true)
+            .and_then(|()| self.lift_trap(at))
+            .and_then(|()| self.answer());
+        if begun.is_err() {
+            // If this fails too, the flag stays on the list of `stepping`.
+            let _ = self.set_step_flag(thread, false);
         }
-        ended
+        begun
+    }
+
+    fn lift_trap(&mut self, at: u32) -> Result<(), DebuggeeError> {
+        if let Some(trap) = self.traps.get_mut(&at) {
+            win32::write_code(&self.process, at, trap.original)?;
+            if trap.state == TrapState::Set {
+                trap.state = TrapState::Lifted;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_trap_back(&mut self, at: u32) -> Result<(), DebuggeeError> {
+        if self.exit_code.is_none()
+            && let Some(trap) = self.traps.get_mut(&at)
+            && trap.state == TrapState::Lifted
+        {
+            win32::write_code(&self.process, at, TRAP)?;
+            trap.state = TrapState::Set;
+        }
+        Ok(())
+    }
+
+    /// Finishes changes to the code that failed before. Tries all of them and
+    /// returns the first error.
+    fn repair_traps(&mut self) -> Result<(), DebuggeeError> {
+        let mut result = Ok(());
+        let broken = self
+            .traps
+            .iter()
+            .filter(|(_, trap)| trap.state != TrapState::Set);
+        for (at, state) in broken
+            .map(|(at, trap)| (*at, trap.state))
+            .collect::<Vec<_>>()
+        {
+            result = result.and(match state {
+                TrapState::Leaving => self.remove_trap(Address(at)),
+                _ => self.put_trap_back(at),
+            });
+        }
+        result
     }
 
     fn wait_for_step(
         &mut self,
         thread: u32,
         suspended: &mut Vec<u32>,
-    ) -> Result<Option<bool>, DebuggeeError> {
+    ) -> Result<(), DebuggeeError> {
         let deadline = Instant::now() + STEP_LIMIT;
         while let Some(event) = self.wait_until(deadline)? {
             match event.kind {
-                EventKind::ProcessExited { .. } => return Ok(None),
-                EventKind::ThreadExited if event.thread == thread => return Ok(Some(true)),
+                EventKind::ProcessExited { .. } => return Ok(()),
+                EventKind::ThreadExited if event.thread == thread => return Ok(()),
                 EventKind::Exception { code, .. } if event.thread == thread => {
-                    if code != STEP_DONE {
+                    return match code {
+                        STEP_DONE => Ok(()),
                         // The instruction failed. That is the program's business.
-                        self.set_step_flag(thread, false)?;
-                    }
-                    return Ok(Some(code == STEP_DONE));
+                        _ => self.set_step_flag(thread, false),
+                    };
                 }
-                EventKind::Exception { code, at } => {
-                    // Another thread reached a trap just before it was
-                    // suspended. Moved back, it will reach the trap again.
-                    let own = code == TRAP_REACHED && self.is_own_trap(at);
-                    if own {
-                        self.move_back(event.thread, at)?;
-                    }
-                    self.answer(event.thread, own || code == SYSTEM_BREAK)?;
+                EventKind::ThreadCreated { .. }
+                    if self.threads.get(&event.thread).is_some_and(win32::suspend) =>
+                {
+                    suspended.push(event.thread);
                 }
-                EventKind::ThreadCreated => {
-                    if win32::suspend(self.thread(event.thread)?) {
-                        suspended.push(event.thread);
-                    }
-                    self.answer(event.thread, true)?;
-                }
-                _ => self.answer(event.thread, true)?,
+                // Also another thread that reached a trap just before it was
+                // suspended. Moved back, it will reach the trap again.
+                _ => {}
             }
+            self.answer()?;
         }
-        self.late_step = Some(thread);
-        Ok(None)
+        Ok(())
     }
 
     /// Answers one event of a running program. Returns what the session needs.
     fn handle(&mut self, event: &DebugEvent) -> Result<Option<Event>, DebuggeeError> {
-        let handled = match event.kind {
+        match event.kind {
             EventKind::ProcessExited { code } => return Ok(Some(Event::Exited { code })),
             EventKind::Exception {
                 code: TRAP_REACHED,
                 at,
-            } if self.is_own_trap(at) => {
-                self.move_back(event.thread, at)?;
-                if self.traps.contains_key(&at) {
-                    self.stopped = Some(event.thread);
-                    return Ok(Some(Event::TrapHit {
-                        thread: ThreadId(event.thread),
-                        at: Address(at),
-                    }));
-                }
-                true
+            } if self.traps.contains_key(&at) => {
+                self.move_back()?;
+                return Ok(Some(Event::TrapHit {
+                    thread: ThreadId(event.thread),
+                    at: Address(at),
+                }));
             }
-            EventKind::Exception {
-                code: STEP_DONE, ..
-            } if self.late_step == Some(event.thread) => {
-                self.late_step = None;
-                true
-            }
-            EventKind::Exception { code, .. } => code == SYSTEM_BREAK,
-            _ => true,
-        };
-        self.answer(event.thread, handled)?;
+            _ => self.answer()?,
+        }
         Ok(None)
     }
 
-    /// Answers events until none arrives for a moment.
+    /// Takes back every change made to the program and lets it run. Does as
+    /// much as possible and returns the first error.
+    fn clean(&mut self) -> Result<(), DebuggeeError> {
+        let mut result = Ok(());
+        for at in self.traps.keys().copied().collect::<Vec<_>>() {
+            result = result.and(self.remove_trap(Address(at)));
+        }
+        for thread in self.stepping.iter().copied().collect::<Vec<_>>() {
+            self.cancel_step(thread);
+        }
+        result.and(self.answer())
+    }
+
+    /// A thread whose flag is already gone has finished the step. Its event
+    /// must still be answered, so it stays on the list.
+    fn cancel_step(&mut self, thread: u32) {
+        let Some(handle) = self.threads.get(&thread) else {
+            self.stepping.remove(&thread);
+            return;
+        };
+        if !win32::suspend(handle) {
+            return;
+        }
+        if win32::read_context(handle).is_ok_and(|context| context.EFlags & STEP_FLAG != 0) {
+            // A failure leaves the thread on the list for the next attempt.
+            let _ = self.set_step_flag(thread, false);
+        }
+        if let Some(handle) = self.threads.get(&thread) {
+            win32::unsuspend(handle);
+        }
+    }
+
+    /// Finds a thread that ran into a trap or finished a step but whose event
+    /// has not been answered. Windows can hold a thread before it sends the
+    /// event, so waiting for silence proves nothing.
+    fn is_event_on_its_way(&self) -> bool {
+        !self.stepping.is_empty()
+            || self.threads.values().any(|thread| {
+                if !win32::suspend(thread) {
+                    return false;
+                }
+                let context = win32::read_context(thread);
+                win32::unsuspend(thread);
+                context.is_ok_and(|context| {
+                    let trap = context.Eip.checked_sub(1);
+                    trap.is_some_and(|trap| self.former_traps.contains(&trap))
+                })
+            })
+    }
+
+    /// Answers events for a moment.
     fn drain(&mut self) -> Result<(), DebuggeeError> {
-        while let Some(event) = self.wait_until(Instant::now() + QUIET)? {
+        let deadline = Instant::now() + QUIET;
+        while let Some(event) = self.wait_until(deadline)? {
             if self.handle(&event)?.is_some() {
                 break;
             }
         }
         Ok(())
-    }
-
-    /// Finds a thread that ran into a trap but whose event is not there yet.
-    /// Windows can hold a thread between the two, so an empty queue is no proof.
-    fn is_hit_on_its_way(&self) -> bool {
-        self.threads.values().any(|thread| {
-            if !win32::suspend(thread) {
-                return false;
-            }
-            let context = win32::read_context(thread);
-            win32::unsuspend(thread);
-            context.is_ok_and(|context| {
-                let trap = context.Eip.checked_sub(1);
-                trap.is_some_and(|trap| self.former_traps.contains(&trap))
-            })
-        })
     }
 }
 
@@ -355,8 +490,8 @@ impl Memory for WindowsProgram {
         win32::read_memory(&self.process, at.0, into).map_err(|_| Unreadable(at))?;
         for (offset, byte) in (0_u32..).zip(into.iter_mut()) {
             let place = at.0.checked_add(offset);
-            if let Some(original) = place.and_then(|place| self.traps.get(&place)) {
-                *byte = *original;
+            if let Some(trap) = place.and_then(|place| self.traps.get(&place)) {
+                *byte = trap.original;
             }
         }
         Ok(())
@@ -373,23 +508,28 @@ impl Debuggee for WindowsProgram {
         if let Some(code) = self.exit_code {
             return Ok(Some(Event::Exited { code }));
         }
+        // Still owed after an earlier error.
+        self.answer()?;
+        let repaired = self.repair_traps();
         let deadline = Instant::now() + wait;
         while let Some(event) = self.wait_until(deadline)? {
             if let Some(event) = self.handle(&event)? {
                 return Ok(Some(event));
             }
         }
-        Ok(None)
+        // Reported last: without answers to events the program would stand.
+        repaired.map(|()| None)
     }
 
     fn resume(&mut self) -> Result<(), DebuggeeError> {
-        let Some(thread) = self.stopped else {
+        self.move_back()?;
+        let Some(thread) = self.owed.as_ref().map(|owed| owed.thread) else {
             return Ok(());
         };
         let at = win32::read_context(self.thread(thread)?)?.Eip;
-        match self.traps.get(&at).copied() {
-            Some(original) => self.step_over_trap(thread, at, original),
-            None => self.answer_stop(true),
+        match self.traps.contains_key(&at) {
+            true => self.step_over_trap(thread, at),
+            false => self.answer(),
         }
     }
 
@@ -399,23 +539,46 @@ impl Debuggee for WindowsProgram {
     }
 
     fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
-        let mut original = [0];
-        win32::read_memory(&self.process, at.0, &mut original)?;
-        if original == [TRAP] {
-            return Err(DebuggeeError {
-                operation: "insert a trap where the program already has one",
-                code: 0,
-            });
+        if self
+            .traps
+            .get(&at.0)
+            .is_some_and(|trap| trap.state == TrapState::Set)
+        {
+            return Ok(());
         }
-        win32::write_code(&self.process, at.0, TRAP)?;
-        self.traps.insert(at.0, original[0]);
-        self.former_traps.remove(&at.0);
-        Ok(())
+        let is_new = !self.traps.contains_key(&at.0);
+        if is_new {
+            let mut original = [0];
+            win32::read_memory(&self.process, at.0, &mut original)?;
+            if original == [TRAP] {
+                return Err(DebuggeeError {
+                    operation: "insert a trap where the program already has one",
+                    code: 0,
+                });
+            }
+            // Known before it exists: an error does not prove that nothing was
+            // written.
+            let trap = Trap {
+                original: original[0],
+                state: TrapState::Leaving,
+            };
+            self.traps.insert(at.0, trap);
+            self.former_traps.remove(&at.0);
+        }
+        let written = win32::write_code(&self.process, at.0, TRAP);
+        match self.traps.get_mut(&at.0) {
+            Some(trap) if written.is_ok() => trap.state = TrapState::Set,
+            // If this fails too, it is tried again later.
+            _ if is_new => drop(self.remove_trap(at)),
+            _ => {}
+        }
+        written
     }
 
     fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
-        if let Some(original) = self.traps.get(&at.0) {
-            win32::write_code(&self.process, at.0, *original)?;
+        if let Some(trap) = self.traps.get_mut(&at.0) {
+            trap.state = TrapState::Leaving;
+            win32::write_code(&self.process, at.0, trap.original)?;
             self.traps.remove(&at.0);
             self.former_traps.insert(at.0);
         }
@@ -426,40 +589,41 @@ impl Debuggee for WindowsProgram {
         if self.exit_code.is_none() {
             win32::terminate(&self.process)?;
         }
-        self.answer_stop(true)
+        // Where its threads stand no longer matters.
+        if let Some(owed) = &mut self.owed {
+            owed.trap = None;
+        }
+        // After an error `next_event` answers.
+        let _ = self.answer();
+        Ok(())
     }
 
     /// Threads keep running, so that late hits can arrive and be undone. A hit
     /// delivered after detaching would end the program.
-    fn detach(&mut self) -> Result<(), DebuggeeError> {
-        let places: Vec<u32> = self.traps.keys().copied().collect();
-        for at in places {
-            self.remove_trap(Address(at))?;
-        }
-        self.answer_stop(true)?;
-        self.drain()?;
-        // A thread may also stand right behind a former trap in the ordinary
-        // way. Then the limit ends the waiting.
-        let deadline = Instant::now() + STEP_LIMIT;
-        while self.exit_code.is_none() && self.is_hit_on_its_way() && Instant::now() < deadline {
-            self.drain()?;
-        }
-        match self.exit_code {
-            Some(_) => Ok(()),
-            None => win32::detach(self.id),
+    fn detach(&mut self) -> Result<Option<u32>, DebuggeeError> {
+        let deadline = Instant::now() + DETACH_LIMIT;
+        loop {
+            let cleaned = self.clean();
+            if self.exit_code.is_some() {
+                return Ok(self.exit_code);
+            }
+            let is_late = Instant::now() >= deadline;
+            // A thread may also stand right behind a former trap in the
+            // ordinary way. Then the limit ends the waiting.
+            let released = match cleaned {
+                Ok(()) if !is_late && self.is_event_on_its_way() => None,
+                Ok(()) => Some(win32::detach(self.id)),
+                Err(error) => Some(Err(error)),
+            };
+            match released {
+                Some(Ok(())) => return Ok(None),
+                Some(Err(error)) if is_late => return Err(error),
+                _ => {}
+            }
+            // An error comes back in the next round.
+            let _ = self.drain();
         }
     }
-}
-
-/// The special right is used only for a program that is out of reach otherwise.
-fn open_for_debugging(id: u32) -> Result<Handle, DebuggeeError> {
-    win32::open_process(id, true).or_else(|error| {
-        if error.code != ACCESS_DENIED {
-            return Err(error);
-        }
-        win32::enable_debug_right()?;
-        win32::open_process(id, true)
-    })
 }
 
 /// Reads from memory what [`session::Symbols::identity`] reads from the file.
@@ -475,3 +639,6 @@ fn read_identity(process: &Handle) -> Result<ExeIdentity, DebuggeeError> {
         image_size: read(headers.wrapping_add(80))?,
     })
 }
+
+#[cfg(test)]
+mod tests;

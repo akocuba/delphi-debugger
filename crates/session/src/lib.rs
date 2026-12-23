@@ -95,6 +95,9 @@ pub enum Refused {
     Closing,
     Ended,
     Line(LineError),
+    /// The program in memory differs from the file, so its lines cannot be
+    /// trusted.
+    DifferentCode,
     UnknownBreakpoint,
     /// The program stands in code without line information.
     NoSource,
@@ -175,6 +178,13 @@ impl<D: Debuggee> Session<D> {
                 .collect(),
             hits: 0,
         };
+        for (place, at) in found.iter().zip(&breakpoint.places) {
+            let mut code = [0];
+            let read = self.debuggee.read(*at, &mut code);
+            if read.is_err() || code != [place.code] {
+                return Err(Refused::DifferentCode);
+            }
+        }
         if !self.silenced {
             self.insert_traps(&breakpoint.places)?;
         }
@@ -193,19 +203,17 @@ impl<D: Debuggee> Session<D> {
             return Ok(());
         }
         let needed = self.trap_places();
-        for place in removed.places.iter().filter(|p| !needed.contains(p)) {
-            self.debuggee.remove_trap(*place)?;
-        }
-        Ok(())
+        let unused = removed.places.iter().filter(|p| !needed.contains(p));
+        Ok(remove_traps(&mut self.debuggee, unused)?)
     }
 
-    /// Lets the program pass all breakpoints without forgetting them.
+    /// Lets the program pass all breakpoints without forgetting them. Even
+    /// after an error no breakpoint stops the program.
     pub fn silence_breakpoints(&mut self) -> Result<(), Refused> {
         if !self.silenced {
-            for place in self.trap_places() {
-                self.debuggee.remove_trap(place)?;
-            }
             self.silenced = true;
+            let places = self.trap_places();
+            remove_traps(&mut self.debuggee, &places)?;
         }
         Ok(())
     }
@@ -291,8 +299,15 @@ impl<D: Debuggee> Session<D> {
                 self.state = State::Closing;
             }
             _ => {
-                self.debuggee.detach()?;
-                self.state = State::Ended(Ending::Detached);
+                let detached = self.debuggee.detach().inspect_err(|_| {
+                    // Arming inserts whatever is missing.
+                    self.silenced = true;
+                    self.state = State::Running;
+                })?;
+                self.state = State::Ended(match detached {
+                    Some(code) => Ending::Exited { code },
+                    None => Ending::Detached,
+                });
             }
         }
         let started = Instant::now();
@@ -324,21 +339,25 @@ impl<D: Debuggee> Session<D> {
         };
         let mut added = Vec::new();
         for place in places {
-            if !present.insert(*place) {
-                continue;
-            }
-            if let Err(error) = self.debuggee.insert_trap(*place) {
-                for place in added {
-                    self.debuggee.remove_trap(place)?;
-                }
+            // Also a known one: only the debuggee knows whether it is in place.
+            let inserted = self.debuggee.insert_trap(*place);
+            if let Err(error) = inserted {
+                // The first error is the one to report.
+                let _ = remove_traps(&mut self.debuggee, &added);
                 return Err(error);
             }
-            added.push(*place);
+            if present.insert(*place) {
+                added.push(*place);
+            }
         }
         Ok(())
     }
 
     fn handle_trap(&mut self, thread: ThreadId, at: Address) -> Result<(), Refused> {
+        // A trap that could not be removed in time.
+        if self.silenced {
+            return Ok(self.debuggee.resume()?);
+        }
         let mut hit = None;
         for breakpoint in &mut self.breakpoints {
             if breakpoint.places.contains(&at) {
@@ -381,4 +400,16 @@ impl<D: Debuggee> Session<D> {
         };
         values::show(&self.debuggee, &self.symbols, place)
     }
+}
+
+/// Removes as many traps as possible and returns the first error.
+fn remove_traps<'a>(
+    debuggee: &mut impl Debuggee,
+    places: impl IntoIterator<Item = &'a Address>,
+) -> Result<(), DebuggeeError> {
+    let mut result = Ok(());
+    for place in places {
+        result = result.and(debuggee.remove_trap(*place));
+    }
+    result
 }

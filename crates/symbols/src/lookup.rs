@@ -11,6 +11,9 @@ pub struct StopPlace {
     pub at: Rva,
     /// Differs from the requested line when that line only builds the frame.
     pub line: u32,
+    /// The byte the file has there. No relocation changes the first byte of an
+    /// instruction.
+    pub code: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +72,8 @@ impl Symbols {
                 continue;
             };
             if found.iter().all(|(start, _)| *start != procedure.start) {
-                found.push((procedure.start, self.skip_entry(procedure, entry)));
+                let place = self.skip_entry(procedure, entry);
+                found.extend(place.map(|place| (procedure.start, place)));
             }
         }
         if found.is_empty() {
@@ -112,6 +116,11 @@ impl Symbols {
         self.tables.shape(ty)
     }
 
+    fn code_at(&self, at: Rva) -> Option<u8> {
+        let position = self.headers.to_position(at.0).ok()?;
+        self.image.get(position).copied()
+    }
+
     fn procedure_at(&self, at: Rva) -> Option<&Procedure> {
         let procedures = &self.tables.procedures;
         let after = procedures.partition_point(|procedure| procedure.start <= at);
@@ -142,14 +151,15 @@ impl Symbols {
 
     /// The line of `begin` starts before the frame exists. The frame address
     /// still belongs to the caller there, so variables would be wrong.
-    fn skip_entry(&self, procedure: &Procedure, entry: &Line) -> StopPlace {
+    fn skip_entry(&self, procedure: &Procedure, entry: &Line) -> Option<StopPlace> {
         let ready = procedure.start.0.saturating_add(procedure.frame_start);
         let at = Rva(entry.at.0.max(ready));
         let line = self.line_at(procedure, at).unwrap_or(entry);
-        StopPlace {
+        Some(StopPlace {
             at,
             line: line.number,
-        }
+            code: self.code_at(at)?,
+        })
     }
 
     fn describe<'a>(
