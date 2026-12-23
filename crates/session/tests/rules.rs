@@ -78,7 +78,7 @@ fn stop_at_line_21(origin: Origin) -> (Session<Script>, Rc<RefCell<Log>>) {
     let (mut session, log) = open(origin);
     session.set_breakpoint("Basket.pas", 21).unwrap();
     if origin == Origin::Launched {
-        session.resume().unwrap();
+        session.resume(false).unwrap();
     }
     play(&mut session, &log, hit(LINE_21));
     (session, log)
@@ -98,7 +98,10 @@ fn a_launched_program_waits_and_an_attached_one_runs() {
 fn stops_at_a_breakpoint_and_reads_variables() {
     let session = stop_at_line_21(Origin::Attached).0;
     let place = session.place().unwrap();
-    assert_eq!((place.procedure.as_str(), place.line), ("Basket.Add", 21));
+    assert_eq!(
+        (place.place.procedure.as_str(), place.place.line),
+        ("Basket.Add", 21)
+    );
     assert_eq!(session.breakpoints()[0].hits, 1);
     let variables = session.variables(1).unwrap();
     let values: Vec<_> = variables.locals.iter().map(|v| v.value.clone()).collect();
@@ -173,15 +176,15 @@ fn silenced_breakpoints_come_back() {
 #[test]
 fn resuming_twice_is_refused() {
     let (mut session, _) = stop_at_line_21(Origin::Attached);
-    session.resume().unwrap();
-    assert_eq!(session.resume(), Err(Refused::AlreadyRunning));
+    session.resume(false).unwrap();
+    assert_eq!(session.resume(false), Err(Refused::AlreadyRunning));
 }
 
 #[test]
 fn a_refused_resume_is_remembered_until_it_works() {
     let (mut session, log) = stop_at_line_21(Origin::Attached);
     log.borrow_mut().refused_resumes = 2;
-    assert!(session.resume().is_err());
+    assert!(session.resume(false).is_err());
     assert!(session.is_resuming() && session.is_moving());
     assert!(session.retry_resume().is_err());
     assert_eq!(session.problem().unwrap().operation, "resume");
@@ -262,7 +265,7 @@ fn nothing_works_after_the_end_except_asking_for_the_state() {
     play(&mut session, &log, Event::Exited { code: 7 });
     let ended = State::Ended(Ending::Exited { code: 7 });
     assert_eq!(*session.state(), ended);
-    assert_eq!(session.resume(), Err(Refused::Ended));
+    assert_eq!(session.resume(false), Err(Refused::Ended));
     assert_eq!(session.variables(1), Err(Refused::Ended));
     assert!(session.set_breakpoint("Basket.pas", 21).is_err());
     assert_eq!(session.end(End::AsFound), Ok(&ended));
@@ -274,7 +277,7 @@ fn a_program_that_will_not_close_is_reported_as_closing() {
     let (mut session, log) = stop_at_line_21(Origin::Launched);
     log.borrow_mut().ignores_terminate = true;
     assert_eq!(session.end(End::Close), Ok(&State::Closing));
-    assert_eq!(session.resume(), Err(Refused::Closing));
+    assert_eq!(session.resume(false), Err(Refused::Closing));
     let state = play(&mut session, &log, Event::Exited { code: 1 });
     assert_eq!(state, State::Ended(Ending::Exited { code: 1 }));
 }

@@ -200,7 +200,7 @@ fn finds_a_caller_hidden_by_a_library_without_frames() {
         let back = scene.call(COUNT, Some(start_of(SORT)));
         scene.push(back);
     });
-    let stack = session.stack().unwrap();
+    let stack = session.stack(None).unwrap();
     let expected = [
         "Sale.Compare:11",
         "Lists.Sort",
@@ -222,7 +222,7 @@ fn an_old_address_is_not_taken_for_a_caller() {
         let back = scene.call(COUNT, Some(start_of(SORT)));
         scene.push(back);
     });
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     let expected = ["Lists.Sort", "|Sale.Count:31?", "Sale.Close:41"];
     assert_eq!(drawn[1..], expected);
 }
@@ -236,14 +236,14 @@ fn the_owner_of_the_next_frame_wins_over_an_old_call() {
         let back = scene.call(COUNT, Some(start_of(SORT)));
         scene.push(back);
     });
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn[2], "|Sale.Count:31?");
 }
 
 #[test]
 fn a_caller_that_cannot_be_found_leaves_a_visible_gap() {
     let (session, _) = stand_in_compare(|_| {});
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn, ["Sale.Compare:11", "Lists.Sort", "|Sale.Close:41"]);
 }
 
@@ -258,7 +258,7 @@ fn stand_below_close(instruction: u32, back: impl FnOnce(&mut Scene) -> u32) -> 
     scene.push(0);
     scene.memory.put_word(frame, close);
     let (session, _) = scene.look(instruction, frame);
-    draw(&session.stack().unwrap())
+    draw(&session.stack(None).unwrap())
 }
 
 #[test]
@@ -318,7 +318,7 @@ fn a_procedure_before_its_frame_shows_no_variables_of_another() {
     let close = scene.push(0);
     scene.push(0);
     let (session, _) = scene.look(start_of(COMPARE), close);
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn, ["Sale.Compare:10", "|Sale.Close:41?"]);
     let unknown = Value::Unknown(Reason::NoFrame);
     assert_eq!(session.variables(1).unwrap().locals[0].value, unknown);
@@ -339,7 +339,7 @@ fn finds_the_program_behind_windows() {
     scene.push(0);
     scene.memory.put_word(own, close);
     let (session, _) = scene.look(SYSTEM + 0x20, own);
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn, ["system", "|Forms.Run?", "Sale.Close:41"]);
 }
 
@@ -360,7 +360,7 @@ fn finds_a_frame_when_the_register_was_used_for_something_else() {
     scene.push(0);
     scene.memory.put_word(count, close);
     let (session, _) = scene.look(start_of(SORT) + 9, message);
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn, ["Lists.Sort", "|Sale.Count:31?", "Sale.Close:41"]);
     let count = session.variables(1).unwrap();
     assert_eq!(count.locals[0].value, Value::Integer(33));
@@ -400,7 +400,7 @@ fn an_old_call_of_windows_is_not_a_caller() {
     scene.push(0);
     scene.memory.put_word(system, close);
     let (session, _) = scene.look(SYSTEM + 0x20, system);
-    let drawn = draw(&session.stack().unwrap());
+    let drawn = draw(&session.stack(None).unwrap());
     assert_eq!(drawn, ["system", "Sale.Close:41"]);
 }
 
@@ -411,7 +411,7 @@ fn an_unreadable_frame_ends_the_stack_openly() {
     let compare = scene.push(0x20_0000);
     scene.push(back);
     let (session, _) = scene.look(start_of(COMPARE) + 3, compare);
-    let stack = session.stack().unwrap();
+    let stack = session.stack(None).unwrap();
     assert_eq!(draw(&stack), ["Sale.Compare:11", "Sale.Close:41"]);
     assert_eq!(stack.end, StackEnd::Broken(Address(0x20_0000)));
 }
@@ -427,6 +427,6 @@ fn endless_recursion_has_a_limit() {
         scene.push(back);
     }
     let (session, _) = scene.look(start_of(COMPARE) + 3, first);
-    let stack = session.stack().unwrap();
+    let stack = session.stack(None).unwrap();
     assert_eq!((stack.calls.len(), stack.end), (1000, StackEnd::TooDeep));
 }

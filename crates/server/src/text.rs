@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, ExeIdentity, LineError, Named,
-    Reason, Refused, Stack, StackEnd, Value, Variables,
+    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, LineError,
+    Named, Nearest, Reason, Refused, Stack, StackEnd, ThreadId, Value, Variables,
 };
 use symbols::SymbolsError;
 
@@ -17,6 +17,7 @@ const ELEVATION_REQUIRED: u32 = 740;
 const MOST_VARIABLES: usize = 100;
 /// Counted after calls without source have been joined.
 const MOST_ROWS: usize = 100;
+const MOST_THREADS: usize = 100;
 
 pub fn describe_symbols(error: SymbolsError) -> String {
     match error {
@@ -101,6 +102,10 @@ pub fn describe_refusal(refused: &Refused) -> String {
         Refused::NoSuchFrame(count) => {
             format!("Nie ma takiej ramki. Ramki na stosie mają numery od 1 do {count}.")
         }
+        Refused::NoSuchThread(threads) => {
+            let threads: Vec<_> = threads.iter().map(|thread| thread.0.to_string()).collect();
+            format!("Nie ma takiego wątku. Teraz są: {}.", threads.join(", "))
+        }
         Refused::Debuggee(error) => describe_system_error(error),
     }
 }
@@ -130,6 +135,91 @@ pub fn describe_place(place: Option<&CodePlace>) -> String {
         Some(place) => format!("{}, {}:{}", place.procedure, place.file, place.line),
         None => "kod bez informacji o liniach".to_owned(),
     }
+}
+
+pub fn describe_nearest(nearest: Option<&Nearest>) -> String {
+    let place = describe_place(nearest.map(|nearest| &nearest.place));
+    match nearest {
+        Some(Nearest {
+            is_certain: false, ..
+        }) => format!("{place} (prawdopodobne)"),
+        _ => place,
+    }
+}
+
+/// `EConvertError` or the code of Windows.
+pub fn describe_kind(exception: &Exception) -> String {
+    match &exception.class {
+        Some(class) => class.clone(),
+        None => format!("${:08X}", exception.code),
+    }
+}
+
+/// The latest first. Nothing when the program has raised none.
+pub fn describe_exceptions<'a>(
+    exceptions: impl Iterator<Item = &'a Exception>,
+    count: u32,
+) -> Option<String> {
+    let rows: Vec<_> = exceptions.map(describe_exception).collect();
+    (count > 0).then(|| {
+        format!(
+            "Ostatnie wyjątki, od najnowszego ({} z {count} w tej sesji):\n{}",
+            rows.len(),
+            rows.join("\n")
+        )
+    })
+}
+
+fn describe_exception(exception: &Exception) -> String {
+    let what = match &exception.message {
+        // One row for one exception.
+        Some(message) => format!(
+            ": {}",
+            message.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+        None => format!(", adres ${:08X}", exception.at.0),
+    };
+    let place = match &exception.place {
+        None => "bez naszego kodu na stosie".to_owned(),
+        nearest => describe_nearest(nearest.as_ref()),
+    };
+    let end = match exception.is_unhandled {
+        true => ", nieobsłużony",
+        false => "",
+    };
+    format!(
+        "  {} temu  {}{what}\n    {place}, wątek {}{end}",
+        describe_time(exception.raised.elapsed()),
+        describe_kind(exception),
+        exception.thread.0
+    )
+}
+
+pub fn describe_threads(threads: &[(ThreadId, Option<Nearest>)]) -> String {
+    let own = threads.iter().filter(|(_, nearest)| nearest.is_some());
+    let mut rows: Vec<_> = own
+        .clone()
+        .take(MOST_THREADS)
+        .map(|(thread, nearest)| format!("  {}: {}", thread.0, describe_nearest(nearest.as_ref())))
+        .collect();
+    if !rows.is_empty() {
+        rows.insert(
+            0,
+            "Inne wątki z naszym kodem, ich stos pokaże stack:".to_owned(),
+        );
+    }
+    let count = own.count();
+    if count > MOST_THREADS {
+        rows.push(format!(
+            "  Pominięto dalsze wątki: {}.",
+            count - MOST_THREADS
+        ));
+    }
+    rows.push(format!(
+        "Inne wątki bez naszego kodu: {}.",
+        threads.len() - count
+    ));
+    rows.join("\n")
 }
 
 /// Own calls have numbers, which `variables` accepts. Neighbouring calls without
@@ -394,6 +484,26 @@ mod tests {
         let only_locals = describe(150, 5);
         assert!(!only_locals.contains("Global"), "{only_locals}");
         assert!(only_locals.contains("pominięto 55."), "{only_locals}");
+    }
+
+    #[test]
+    fn limits_the_list_of_threads() {
+        let nearest = |line| Nearest {
+            place: CodePlace {
+                procedure: "Unit1.Work".to_owned(),
+                file: "Unit1.pas".to_owned(),
+                line,
+            },
+            is_certain: false,
+        };
+        let own = (1..=101).map(|id| (ThreadId(id), Some(nearest(id))));
+        let threads: Vec<_> = own.chain([(ThreadId(200), None)]).collect();
+        let text = describe_threads(&threads);
+        assert_eq!(text.matches("Unit1.Work").count(), 100);
+        assert!(text.contains("  5: Unit1.Work, Unit1.pas:5 (prawdopodobne)"));
+        assert!(text.contains("dalsze wątki: 1."), "{text}");
+        assert!(text.contains("bez naszego kodu: 1."), "{text}");
+        assert_eq!(describe_threads(&[]), "Inne wątki bez naszego kodu: 0.");
     }
 
     #[test]

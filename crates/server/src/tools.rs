@@ -20,11 +20,16 @@ pub enum Request {
     RemoveBreakpoint {
         id: u32,
     },
-    Continue,
+    Continue {
+        stop_on_exception: bool,
+    },
+    Pause,
     Wait {
         seconds: u32,
     },
-    Stack,
+    Stack {
+        thread: Option<u32>,
+    },
     Variables {
         name: Option<String>,
         frame: usize,
@@ -51,7 +56,7 @@ const PROGRAM: (&str, &str, &str, bool) = (
     false,
 );
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: "start",
         description: "Uruchamia program i zatrzymuje go przed pierwszą instrukcją. Ustaw breakpointy i wywołaj continue.",
@@ -96,6 +101,17 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "continue",
         description: "Wznawia program i od razu wraca. Potem wykonaj czynność w programie i wywołaj wait.",
+        arguments: &[(
+            "stop_on_exception",
+            "boolean",
+            "Zatrzymaj też na wyjątku, który ma na stosie nasz kod, nawet gdy program go obsłuży. Domyślnie nie. Obowiązuje do następnego continue.",
+            false,
+        )],
+        only_reads: false,
+    },
+    Tool {
+        name: "pause",
+        description: "Zatrzymuje działający program tam, gdzie jest. Pokazuje stos głównego wątku i inne wątki z naszym kodem. Przydatne, gdy program wisi albo pokazuje okno z błędem.",
         arguments: &[],
         only_reads: false,
     },
@@ -113,7 +129,12 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "stack",
         description: "Pokazuje, kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. Luka oznacza, że mogło zniknąć wywołanie, a „prawdopodobne” znaleziono tylko przeglądem stosu.",
-        arguments: &[],
+        arguments: &[(
+            "thread",
+            "integer",
+            "Numer innego wątku, z odpowiedzi pause albo z listy wyjątków.",
+            false,
+        )],
         only_reads: true,
     },
     Tool {
@@ -207,7 +228,10 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
         "remove_breakpoint" => Request::RemoveBreakpoint {
             id: number("id")?.ok_or("Podaj id.")?,
         },
-        "continue" => Request::Continue,
+        "continue" => Request::Continue {
+            stop_on_exception: read_flag(arguments, "stop_on_exception")?,
+        },
+        "pause" => Request::Pause,
         "wait" => Request::Wait {
             seconds: number("seconds")?.unwrap_or(DEFAULT_WAIT).min(LONGEST_WAIT),
         },
@@ -215,7 +239,9 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
             name: text("name")?,
             frame: number("frame")?.map_or(1, |frame| frame as usize),
         },
-        "stack" => Request::Stack,
+        "stack" => Request::Stack {
+            thread: number("thread")?,
+        },
         "end" => Request::End(match text("how")?.as_deref() {
             None | Some("as_found") => End::AsFound,
             Some("close") => End::Close,
@@ -246,6 +272,14 @@ fn read_number(arguments: &Value, name: &str) -> Result<Option<u32>, String> {
     }
 }
 
+fn read_flag(arguments: &Value, name: &str) -> Result<bool, String> {
+    match &arguments[name] {
+        Value::Null => Ok(false),
+        Value::Bool(flag) => Ok(*flag),
+        _ => Err(format!("{name} musi być true albo false.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +305,7 @@ mod tests {
             ("set_breakpoint", json!({ "file": "A.pas", "line": "5" })),
             ("set_breakpoint", json!({ "file": "A.pas", "line": -5 })),
             ("continue", json!({ "steps": 1 })),
+            ("continue", json!({ "stop_on_exception": 1 })),
             ("end", json!({ "how": "kill" })),
         ] {
             assert!(

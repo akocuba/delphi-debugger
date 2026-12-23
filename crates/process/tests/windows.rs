@@ -97,16 +97,16 @@ fn starts_stops_and_reads_variables() {
     let line = u32::from(SampleLines::DOUBLE_PRODUCT);
     session.set_breakpoint(SAMPLE_FILE, line).unwrap();
     for product in [1.5, 3.0, 6.0] {
-        session.resume().unwrap();
+        session.resume(false).unwrap();
         assert!(is_at_breakpoint(&wait_for_change(&mut session)));
-        assert_eq!(session.place().unwrap().line, line);
+        assert_eq!(session.place().unwrap().place.line, line);
         assert_eq!(value(&session, "Count"), Value::Integer(21));
         assert_eq!(value(&session, "Doubled"), Value::Integer(42));
         assert_eq!(value(&session, "Product"), Value::Double(product));
         let object = value(&session, "Self");
         assert!(matches!(object, Value::Object { class, .. } if class == "TDerivedSample"));
     }
-    session.resume().unwrap();
+    session.resume(false).unwrap();
     let ended = State::Ended(Ending::Exited { code: 7 });
     assert_eq!(wait_for_change(&mut session), ended);
 }
@@ -125,12 +125,12 @@ fn passes_neighbouring_breakpoints_one_by_one() {
             .unwrap();
     }
     for line in lines.repeat(3) {
-        session.resume().unwrap();
+        session.resume(false).unwrap();
         assert!(is_at_breakpoint(&wait_for_change(&mut session)));
-        assert_eq!(session.place().unwrap().line, u32::from(line));
+        assert_eq!(session.place().unwrap().place.line, u32::from(line));
         assert_eq!(value(&session, "Count"), Value::Integer(21));
     }
-    session.resume().unwrap();
+    session.resume(false).unwrap();
     let ended = State::Ended(Ending::Exited { code: 7 });
     assert_eq!(wait_for_change(&mut session), ended);
 }
@@ -140,7 +140,7 @@ fn closes_a_launched_program_standing_at_a_breakpoint() {
     let mut session = start();
     let line = u32::from(SampleLines::DOUBLE_COUNT);
     session.set_breakpoint(SAMPLE_FILE, line).unwrap();
-    session.resume().unwrap();
+    session.resume(false).unwrap();
     wait_for_change(&mut session);
     session.end(End::AsFound).unwrap();
     let ended = State::Ended(Ending::Exited { code: 1 });
@@ -199,7 +199,7 @@ fn counts_every_hit_of_four_threads() {
     session.set_breakpoint(SAMPLE_FILE, line).unwrap();
     running.go();
     while is_at_breakpoint(&wait_for_change(&mut session)) {
-        session.resume().unwrap();
+        session.resume(false).unwrap();
     }
     assert_eq!(session.breakpoints()[0].hits, 8000);
     let ended = State::Ended(Ending::Exited { code: 7 });
@@ -216,7 +216,7 @@ fn detaches_in_the_middle_of_busy_threads() {
         running.go();
         for _ in 0..hits {
             assert!(is_at_breakpoint(&wait_for_change(&mut session)));
-            session.resume().unwrap();
+            session.resume(false).unwrap();
         }
         session.end(End::Detach).unwrap();
         assert_eq!(running.finish(), 7, "after {hits} hits");
@@ -261,8 +261,118 @@ fn an_exception_of_the_program_stays_its_own() {
     let mut running = Running::new("crash");
     let mut session = running.attach();
     running.go();
-    let ended = State::Ended(Ending::Exited { code: 0xe000_0001 });
+    assert!(is_at_exception(&wait_for_change(&mut session)));
+    let known: Vec<_> = session.exceptions().collect();
+    assert_eq!(known.len(), 1);
+    assert!(known[0].is_unhandled);
+    session.resume(false).unwrap();
+    let ended = State::Ended(Ending::Exited { code: 0x0eed_fade });
     assert_eq!(wait_for_change(&mut session), ended);
+}
+
+fn is_at_exception(state: &State) -> bool {
+    matches!(state, State::Stopped(stop) if stop.reason == StopReason::Exception)
+}
+
+#[test]
+fn stops_where_the_program_raises_and_lets_it_handle_that() {
+    let mut running = Running::new("raise");
+    let mut session = running.attach();
+    session.pause().unwrap();
+    session.resume(true).unwrap();
+    for _ in 0..3 {
+        running.go();
+        assert!(is_at_exception(&wait_for_change(&mut session)));
+        let known = session.exceptions().next().unwrap();
+        assert_eq!(known.class.as_deref(), Some("ESampleError"));
+        assert_eq!(known.message.as_deref(), Some("Wrong sum"));
+        let line = u32::from(SampleLines::RAISE);
+        assert_eq!(session.place().unwrap().place.line, line);
+        assert_eq!(value(&session, "Reason"), Value::Integer(5));
+        session.resume(true).unwrap();
+    }
+    session.pause().unwrap();
+    session.resume(false).unwrap();
+    running.go();
+    drop(running.input.take());
+    let ended = State::Ended(Ending::Exited { code: 7 });
+    assert_eq!(wait_for_change(&mut session), ended);
+    assert_eq!(session.exception_count(), 4);
+}
+
+/// One thread raises without a break, another one passes breakpoints.
+#[test]
+fn a_storm_of_exceptions_stops_nothing_else() {
+    let mut running = Running::new("storm");
+    let mut session = running.attach();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    session.set_breakpoint(SAMPLE_FILE, line).unwrap();
+    let mut own = 0;
+    for _ in 0..50 {
+        running.go();
+        assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+        session.resume(false).unwrap();
+        let paused = session.pause().unwrap();
+        assert!(matches!(paused, State::Stopped(_)), "{paused:?}");
+        let threads = session.other_threads().unwrap();
+        own += threads.iter().filter(|(_, own)| own.is_some()).count();
+        session.resume(false).unwrap();
+    }
+    assert!(own > 0, "no thread was seen in its own code");
+    let started = Instant::now();
+    while session.exception_count() < 1000 {
+        assert!(started.elapsed() < LIMIT, "too slow");
+        session.turn(Duration::from_millis(100)).unwrap();
+    }
+    assert_eq!(*session.end(End::AsFound).unwrap(), DETACHED);
+    running.go();
+    assert_eq!(running.finish(), 7);
+}
+
+const DETACHED: State = State::Ended(Ending::Detached);
+
+#[test]
+fn pauses_busy_threads_and_lets_them_go() {
+    let mut running = Running::new("threads");
+    let mut session = running.attach();
+    session.pause().unwrap();
+    assert!(session.stack(None).is_ok());
+    let idle = session.other_threads().unwrap().len();
+    session.resume(false).unwrap();
+    let line = u32::from(SampleLines::DOUBLE_COUNT);
+    let breakpoint = session.set_breakpoint(SAMPLE_FILE, line).unwrap().id;
+    running.go();
+    assert!(is_at_breakpoint(&wait_for_change(&mut session)));
+    session.remove_breakpoint(breakpoint).unwrap();
+    for _ in 0..50 {
+        session.resume(false).unwrap();
+        if let State::Ended(_) = session.pause().unwrap() {
+            break;
+        }
+        let threads = session.other_threads().unwrap();
+        assert!(threads.len() <= idle + 8, "{threads:?}");
+    }
+    session.end(End::AsFound).unwrap();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn a_client_that_leaves_in_a_pause_leaves_the_program_running() {
+    let mut running = Running::new("go");
+    let mut session = running.attach();
+    session.pause().unwrap();
+    assert_eq!(*session.end(End::AsFound).unwrap(), DETACHED);
+    running.go();
+    assert_eq!(running.finish(), 7);
+}
+
+#[test]
+fn closes_a_launched_program_in_a_pause() {
+    let mut session = start();
+    session.resume(false).unwrap();
+    session.pause().unwrap();
+    let ended = session.end(End::AsFound).unwrap();
+    assert!(matches!(ended, State::Ended(Ending::Exited { .. })));
 }
 
 #[test]
@@ -287,11 +397,11 @@ fn removes_and_restores_breakpoints_under_running_threads() {
         assert!(is_at_breakpoint(&wait_for_change(&mut session)));
         session.silence_breakpoints().unwrap();
         session.arm_breakpoints().unwrap();
-        session.resume().unwrap();
+        session.resume(false).unwrap();
     }
     session.silence_breakpoints().unwrap();
     if is_at_breakpoint(session.state()) {
-        session.resume().unwrap();
+        session.resume(false).unwrap();
     }
     let ended = State::Ended(Ending::Exited { code: 7 });
     assert_eq!(wait_for_change(&mut session), ended);

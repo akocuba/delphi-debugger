@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use process::WindowsProgram;
 use serde_json::Value;
-use session::{End, Origin, Refused, Session, State, StopReason};
+use session::{End, Origin, Refused, Session, State, StopReason, ThreadId};
 
 use crate::options::{self, Options};
 use crate::protocol::{self, Incoming};
@@ -122,7 +122,7 @@ struct Server {
     sources: Sources,
     opened: Option<Opened>,
     waiting: Option<Waiting>,
-    /// The current stop at a breakpoint.
+    /// The current stop, except the one at the start.
     stop: Option<Watch>,
     /// What the program showed before it went on by itself.
     missed: Option<Missed>,
@@ -209,11 +209,14 @@ impl Server {
                 tool,
                 arguments,
             } => {
+                let stops = self.numbers.stops;
                 let result = self.call(&id, &tool, &arguments).transpose();
                 self.note_end();
                 let result = result.map(|result| self.add_state(&tool, result));
-                // The answer has just told about the stop.
-                if let Some(stop) = &mut self.stop {
+                // The answer has just told about the stop. One made by this very
+                // call still needs somebody who comes back.
+                let is_new = self.numbers.stops != stops;
+                if let Some(stop) = self.stop.as_mut().filter(|_| !is_new) {
                     stop.noticed = true;
                 }
                 let answer = result.map(|result| protocol::answer_call(&id, &result));
@@ -273,9 +276,10 @@ impl Server {
             Request::Status => Ok(self.describe_status()),
             Request::SetBreakpoint { file, line } => self.set_breakpoint(&file, line),
             Request::RemoveBreakpoint { id } => self.remove_breakpoint(id),
-            Request::Continue => self.resume(),
+            Request::Continue { stop_on_exception } => self.resume(stop_on_exception),
+            Request::Pause => self.pause(),
             Request::Wait { seconds } => return self.wait(id, seconds).map(|()| None),
-            Request::Stack => self.show_stack(),
+            Request::Stack { thread } => self.show_stack(thread),
             Request::Variables { name, frame } => self.show_variables(name.as_deref(), frame),
             Request::End(how) => self.end(how),
         }
@@ -343,16 +347,66 @@ impl Server {
         Ok(format!("Breakpoint {id} jest usunięty."))
     }
 
-    fn resume(&mut self) -> Result<String, String> {
+    fn resume(&mut self, stop_on_exception: bool) -> Result<String, String> {
         let session = self.require_session()?;
-        let resumed = session.resume();
+        let resumed = session.resume(stop_on_exception);
         let is_resuming = session.is_resuming();
         self.note_running();
         match resumed {
+            Ok(()) if stop_on_exception => {
+                Ok("Program działa. Zatrzyma go też wyjątek w naszym kodzie.".to_owned())
+            }
             Ok(()) => Ok("Program działa.".to_owned()),
+            Err(Refused::AlreadyRunning) if stop_on_exception => {
+                Err("Aby włączyć stop_on_exception, najpierw wywołaj pause.".to_owned())
+            }
             // The state that follows tells the reason.
             Err(_) if is_resuming => Err("Program jeszcze nie ruszył.".to_owned()),
             Err(refused) => Err(text::describe_refusal(&refused)),
+        }
+    }
+
+    fn pause(&mut self) -> Result<String, String> {
+        let session = self.require_session()?;
+        let was_running = *session.state() == State::Running;
+        let paused = session.pause().map(|_| ());
+        // Also after an error: a breakpoint may have been faster.
+        if was_running {
+            self.note_stop();
+        }
+        paused.map_err(|refused| text::describe_refusal(&refused))?;
+        let mut parts = vec![self.describe_state()];
+        if let Some(session) = self.session()
+            && matches!(session.state(), State::Stopped(stop) if stop.reason == StopReason::Pause)
+        {
+            let threads = session.other_threads();
+            parts.push(describe_calls(session));
+            parts.push(match threads {
+                Ok(threads) => text::describe_threads(&threads),
+                Err(refused) => text::describe_refusal(&refused),
+            });
+        }
+        // Asking again is already an answer to this stop.
+        if was_running && self.stop.is_some() {
+            parts.push(format!(
+                "Jeśli przez {} nikt o nic nie zapyta, program ruszy sam.",
+                text::describe_time(self.options.unattended)
+            ));
+        }
+        parts.extend(self.describe_exceptions());
+        Ok(parts.join("\n"))
+    }
+
+    /// Begins to count how long the program stands.
+    fn note_stop(&mut self) {
+        let state = self.session().map(Session::state);
+        if matches!(state, Some(State::Stopped(_))) {
+            self.stop = Some(Watch {
+                since: Instant::now(),
+                noticed: false,
+                reported: false,
+            });
+            self.numbers.stops += 1;
         }
     }
 
@@ -379,8 +433,8 @@ impl Server {
         Ok(())
     }
 
-    fn show_stack(&mut self) -> Result<String, String> {
-        let stack = self.require_session()?.stack();
+    fn show_stack(&mut self, thread: Option<u32>) -> Result<String, String> {
+        let stack = self.require_session()?.stack(thread.map(ThreadId));
         let stack = stack.map_err(|refused| text::describe_refusal(&refused))?;
         Ok(text::describe_stack(&stack))
     }
@@ -442,15 +496,8 @@ impl Server {
         let Some(opened) = &mut self.opened else {
             return Ok(());
         };
-        let state = opened.session.turn(TURN)?;
-        if matches!(state, State::Stopped(_)) {
-            self.stop = Some(Watch {
-                since: Instant::now(),
-                noticed: false,
-                reported: false,
-            });
-            self.numbers.stops += 1;
-        }
+        opened.session.turn(TURN)?;
+        self.note_stop();
         Ok(())
     }
 
@@ -479,6 +526,10 @@ impl Server {
             stop.noticed = true;
             stop.reported = true;
         }
+        if !self.is_program_running() {
+            let exceptions = self.describe_exceptions();
+            answer.extend(exceptions.map(|exceptions| format!("\n{exceptions}")));
+        }
         Some(protocol::answer_call(&waiting.id, &Ok(answer)))
     }
 
@@ -494,10 +545,7 @@ impl Server {
             return;
         };
         let record = write_record(session);
-        // A trap that stays for a while is skipped, so the program can go on.
-        let _ = session.silence_breakpoints();
-        // After an error the program is let go as soon as Windows allows.
-        let _ = session.resume();
+        let _ = session.resume_silently();
         let since = stop.since;
         self.numbers.resumed_unattended += 1;
         self.missed = Some(Missed {
@@ -571,10 +619,29 @@ impl Server {
                 StopReason::Breakpoint { id, .. } => format!(
                     "Zatrzymanie {} na breakpoincie {id}: {}.",
                     stop.number,
-                    text::describe_place(session.place().as_ref())
+                    text::describe_nearest(session.place().as_ref())
                 ),
+                StopReason::Exception => {
+                    let latest = session.exceptions().next();
+                    let kind = latest.map(text::describe_kind).unwrap_or_default();
+                    let warning = match latest.is_some_and(|latest| latest.is_unhandled) {
+                        true => " Program go nie obsłużył i po continue się zakończy.",
+                        false => "",
+                    };
+                    format!(
+                        "Zatrzymanie {} na wyjątku {kind}: {}.{warning}",
+                        stop.number,
+                        text::describe_nearest(session.place().as_ref())
+                    )
+                }
+                StopReason::Pause => format!("Zatrzymanie {} na pauzie.", stop.number),
             },
         }
+    }
+
+    fn describe_exceptions(&self) -> Option<String> {
+        let session = self.session()?;
+        text::describe_exceptions(session.exceptions(), session.exception_count())
     }
 
     fn describe_status(&mut self) -> String {
@@ -603,6 +670,7 @@ impl Server {
                 "Pominięte rekordy TD32: {}",
                 session.symbols().skipped_records()
             ));
+            parts.extend(self.describe_exceptions());
         }
         let numbers = &self.numbers;
         parts.push(format!(
@@ -633,13 +701,17 @@ impl Server {
     }
 }
 
+fn describe_calls(session: &Session<WindowsProgram>) -> String {
+    match session.stack(None) {
+        Ok(stack) => text::describe_stack(&stack),
+        Err(refused) => text::describe_refusal(&refused),
+    }
+}
+
 /// What would be lost when the program goes on. Unit variables are written once,
 /// because neighbouring calls often share a unit.
 fn write_record(session: &Session<WindowsProgram>) -> String {
-    let mut parts = vec![match session.stack() {
-        Ok(stack) => text::describe_stack(&stack),
-        Err(refused) => text::describe_refusal(&refused),
-    }];
+    let mut parts = vec![describe_calls(session)];
     let mut files = Vec::new();
     for frame in 1..=RECORDED_FRAMES {
         let mut variables = match session.variables(frame) {

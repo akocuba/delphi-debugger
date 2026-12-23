@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemoryPieces {
     bytes: BTreeMap<u32, u8>,
 }
@@ -24,6 +24,22 @@ impl MemoryPieces {
         self.put_word(class - 56, text);
         self.put(text, &name.len().to_le_bytes()[..1]);
         self.put(text + 1, name.as_bytes());
+    }
+
+    /// An exception object of a class right below `Exception`.
+    pub fn put_exception(&mut self, at: u32, class: &str, message: &str) {
+        let (own, base) = (at + 0x1000, at + 0x2000);
+        let (link, text) = (at + 0x3000, at + 0x3100);
+        self.put_object(at, own, class);
+        self.put_object(at + 8, base, "Exception");
+        self.put_word(own - 48, link);
+        self.put_word(link, base);
+        self.put_word(at + 4, text);
+        let units: Vec<_> = message.encode_utf16().collect();
+        self.put(text - 4, &units.len().to_le_bytes()[..4]);
+        for (place, unit) in (text..).step_by(2).zip(units) {
+            self.put(place, &unit.to_le_bytes());
+        }
     }
 
     /// `None` when any byte is missing.

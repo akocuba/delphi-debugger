@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use values::{Address, Memory};
 
+use crate::Raised;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThreadId(pub u32);
 
@@ -22,13 +24,15 @@ pub struct DebuggeeError {
     pub code: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A thread reached a trap. The instruction under the trap has not run yet.
     TrapHit {
         thread: ThreadId,
         at: Address,
     },
+    /// The program raised an exception and has not dealt with it yet.
+    Raised(Raised),
     Exited {
         code: u32,
     },
@@ -47,8 +51,16 @@ pub trait Debuggee: Memory {
     /// program stands until [`Debuggee::resume`].
     fn next_event(&mut self, wait: Duration) -> Result<Option<Event>, DebuggeeError>;
 
-    /// Lets the program run, also from an instruction under a trap.
+    /// Stops all threads without waiting for an event. An event that was faster
+    /// is returned instead, and then the program stands because of it.
+    fn pause(&mut self) -> Result<Option<Event>, DebuggeeError>;
+
+    /// Lets the program run, also from an instruction under a trap. An exception
+    /// goes to the program.
     fn resume(&mut self) -> Result<(), DebuggeeError>;
+
+    /// Threads that exist now, the main one first.
+    fn threads(&self) -> Vec<ThreadId>;
 
     /// Of a stopped thread.
     fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError>;

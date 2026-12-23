@@ -1,8 +1,11 @@
 //! Procedures that look as if Delphi compiled them: arguments in registers,
 //! frames, variables below the frame address and an object with a Delphi class
 //! table. A library procedure without a frame stands between the two others.
+//! `Fail` raises an exception the way Delphi does.
 
 use std::arch::{asm, global_asm};
+
+use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
 
 // The table before the procedure tells the tests where its lines begin.
 global_asm!(
@@ -18,6 +21,11 @@ global_asm!(
     ".long 31f - _sample_total",
     ".long 32f - _sample_total",
     ".long 33f - _sample_total",
+    ".long _sample_raise - _sample_compute",
+    ".long _sample_fail - _sample_compute",
+    ".long 41f - _sample_fail",
+    ".long 42f - _sample_fail",
+    ".long 43f - _sample_fail",
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
@@ -57,6 +65,36 @@ global_asm!(
     "pop ebp",
     "ret",
     "33:",
+    // The helper behind `raise`. It passes on the registers of its caller.
+    "_sample_raise:",
+    "pop edx",
+    "push esp",
+    "push ebp",
+    "push edi",
+    "push esi",
+    "push ebx",
+    "push eax",
+    "push edx",
+    "push esp",
+    "call _sample_report",
+    "pop ecx",
+    "mov edx, [esp]",
+    "add esp, 28",
+    "push edx",
+    "ret",
+    ".globl _sample_fail",
+    "_sample_fail:", // line 40: begin
+    "push ebp",
+    "mov ebp, esp",
+    "push edx",
+    "41:", // raise ESampleError.Create(...)
+    "mov eax, offset _sample_error",
+    "call _sample_raise",
+    "42:", // end
+    "mov esp, ebp",
+    "pop ebp",
+    "ret",
+    "43:",
     ".data",
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
@@ -70,6 +108,36 @@ global_asm!(
     "_sample_class_name:",
     ".byte 14",
     ".ascii \"TDerivedSample\"",
+    ".balign 4",
+    ".long _sample_error_class",
+    ".zero 28",
+    ".long _sample_error_name",
+    ".zero 4",
+    ".long _sample_error_parent", // leads to the parent in one more step
+    ".zero 44",
+    "_sample_error_class:",
+    ".long 0",
+    "_sample_error_parent:",
+    ".long _sample_base_class",
+    ".long _sample_base_class",
+    ".zero 28",
+    ".long _sample_base_name",
+    ".zero 52",
+    "_sample_base_class:",
+    ".long 0",
+    "_sample_error:",
+    ".long _sample_error_class",
+    ".long _sample_error_text",
+    "_sample_error_name:",
+    ".byte 12",
+    ".ascii \"ESampleError\"",
+    "_sample_base_name:",
+    ".byte 9",
+    ".ascii \"Exception\"",
+    ".balign 4",
+    ".long 9",
+    "_sample_error_text:",
+    ".short 'W', 'r', 'o', 'n', 'g', ' ', 's', 'u', 'm', 0",
     ".balign 8",
     "_sample_product:",
     ".double 1.5",
@@ -80,6 +148,30 @@ unsafe extern "C" {
     static sample_object: u32;
     /// Not a C function, see [`compute`].
     fn sample_total();
+    fn sample_fail();
+}
+
+/// The code and the number of arguments that Delphi uses.
+pub const DELPHI_EXCEPTION: u32 = 0x0eed_fade;
+const ARGUMENTS: u32 = 7;
+
+#[unsafe(no_mangle)]
+extern "C" fn sample_report(arguments: *const usize) {
+    // SAFETY: the helper has just put that many arguments there.
+    unsafe { RaiseException(DELPHI_EXCEPTION, 0, ARGUMENTS, arguments) };
+}
+
+/// Raises an exception. Returns when somebody has handled it.
+pub fn fail(reason: i32) {
+    // SAFETY: as in [`compute`].
+    unsafe {
+        asm!(
+            "call {procedure}",
+            procedure = sym sample_fail,
+            inlateout("edx") reason => _,
+            clobber_abi("C"),
+        );
+    }
 }
 
 /// Returns the doubled count. `Total` calls a library, which calls `Compute`.

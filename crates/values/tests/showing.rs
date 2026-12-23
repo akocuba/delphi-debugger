@@ -3,7 +3,7 @@
 
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, INTEGER, MemoryPieces, build_empty_exe};
 use symbols::{Symbols, TypeId};
-use values::{Address, Memory, Place, Reason, Unreadable, Value, show};
+use values::{Address, Memory, Place, Reason, Unreadable, Value, read_message, show};
 
 struct Pieces(MemoryPieces);
 
@@ -78,4 +78,35 @@ fn never_invents_a_value() {
     let unsupported = show_at(CURRENCY, |m| m.put(0x100, &[0; 8]));
     let reason = Reason::UnsupportedType(TypeId(CURRENCY));
     assert_eq!(unsupported, Value::Unknown(reason));
+}
+
+#[test]
+fn reads_messages_of_exceptions_only() {
+    let mut memory = MemoryPieces::default();
+    memory.put_exception(0x10_0000, "EConvertError", "'abc' is wrong, żółw");
+    let read = |memory: &MemoryPieces, at| read_message(&Pieces(memory.clone()), Address(at));
+    let message = Some("'abc' is wrong, żółw".to_owned());
+    assert_eq!(read(&memory, 0x10_0000), message);
+    // Another class may keep anything in the same place.
+    memory.put_object(0x20_0000, 0x21_0000, "TItem");
+    memory.put_word(0x21_0000 - 48, 0);
+    memory.put_word(0x20_0004, 0x10_3100);
+    assert_eq!(read(&memory, 0x20_0000), None);
+    // A class that is its own ancestor.
+    memory.put_word(0x21_0000 - 48, 0x22_0000);
+    memory.put_word(0x22_0000, 0x21_0000);
+    assert_eq!(read(&memory, 0x20_0000), None);
+    memory.put_word(0x10_0004, 0);
+    assert_eq!(read(&memory, 0x10_0000), Some(String::new()));
+}
+
+#[test]
+fn cuts_long_messages() {
+    for (length, shown) in [(200, 200), (201, 201)] {
+        let mut memory = MemoryPieces::default();
+        memory.put_exception(0x10_0000, "EError", &"x".repeat(length));
+        let message = read_message(&Pieces(memory), Address(0x10_0000)).unwrap();
+        assert_eq!(message.chars().count(), shown);
+        assert_eq!(message.ends_with('…'), length > 200);
+    }
 }

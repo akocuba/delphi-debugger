@@ -6,6 +6,8 @@
 use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
 
 const MARK: &[u8] = b"DELPHI-DBG-TEST:";
+/// The length of the table behind the mark.
+const WORDS: usize = 15;
 pub const SAMPLE_FILE: &str = "Sample.pas";
 pub const SAMPLE_CLASS: &str = "@Sample@TSample";
 
@@ -23,6 +25,10 @@ impl SampleLines {
     pub const TOTAL: u16 = 30;
     pub const APPLY: u16 = 31;
     pub const TOTAL_END: u16 = 32;
+    /// `begin` of `Sample.TSample.Fail`, which raises an exception.
+    pub const FAIL: u16 = 40;
+    pub const RAISE: u16 = 41;
+    pub const FAIL_END: u16 = 42;
 }
 
 /// Returns the sample with debug information, or `None` if it has no table.
@@ -33,7 +39,9 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         [word(0)?, word(1)?, word(2)?, word(3)?, word(4)?];
     let [apply, total, line31, line32, total_length] =
         [word(5)?, word(6)?, word(7)?, word(8)?, word(9)?];
-    let code = u32::try_from(mark + MARK.len() + 40).ok()?;
+    let [raise, fail, line41, line42, fail_length] =
+        [word(10)?, word(11)?, word(12)?, word(13)?, word(14)?];
+    let code = u32::try_from(mark + MARK.len() + 4 * WORDS).ok()?;
     let sections = read_sections(sample)?;
     let find = |matches: &dyn Fn(&Section) -> bool| {
         let index = sections.iter().position(matches)?;
@@ -84,6 +92,26 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         locals: &[("Amount", -4, INTEGER)],
         registers: &[],
     });
+    info.procedure(&Procedure {
+        name: "@System@@RaiseExcept$qqrv",
+        section: text,
+        distance: start + raise,
+        length: fail - raise,
+        frame_start: 0,
+        frame_end: 0,
+        locals: &[],
+        registers: &[],
+    });
+    info.procedure(&Procedure {
+        name: "@Sample@TSample@Fail$qqri",
+        section: text,
+        distance: start + fail,
+        length: fail_length,
+        frame_start: line41,
+        frame_end: line42,
+        locals: &[("Reason", -4, INTEGER)],
+        registers: &[],
+    });
     info.global("@Sample@Product", data, product - data_section.rva, DOUBLE);
     info.line(text, start, SampleLines::BEGIN);
     info.line(text, start + line11, SampleLines::DOUBLE_COUNT);
@@ -92,6 +120,9 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     info.line(text, start + total, SampleLines::TOTAL);
     info.line(text, start + total + line31, SampleLines::APPLY);
     info.line(text, start + total + line32, SampleLines::TOTAL_END);
+    info.line(text, start + fail, SampleLines::FAIL);
+    info.line(text, start + fail + line41, SampleLines::RAISE);
+    info.line(text, start + fail + line42, SampleLines::FAIL_END);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

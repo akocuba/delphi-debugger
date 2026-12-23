@@ -15,6 +15,7 @@ pub struct Log {
     pub events: VecDeque<Event>,
     pub calls: Vec<&'static str>,
     pub registers: Registers,
+    pub threads: Vec<ThreadId>,
     pub broken_trap: Option<Address>,
     pub ignores_terminate: bool,
     pub refused_resumes: u32,
@@ -32,6 +33,7 @@ impl Default for Log {
                 frame: Address(0),
                 stack: Address(0),
             },
+            threads: vec![ThreadId(7), ThreadId(8)],
             broken_trap: None,
             ignores_terminate: false,
             refused_resumes: 0,
@@ -63,6 +65,16 @@ impl Debuggee for Script {
         Ok(self.log.borrow_mut().events.pop_front())
     }
 
+    fn pause(&mut self) -> Result<Option<Event>, DebuggeeError> {
+        let mut log = self.log.borrow_mut();
+        log.calls.push("pause");
+        Ok(log.events.pop_front())
+    }
+
+    fn threads(&self) -> Vec<ThreadId> {
+        self.log.borrow().threads.clone()
+    }
+
     fn resume(&mut self) -> Result<(), DebuggeeError> {
         let mut log = self.log.borrow_mut();
         if log.refused_resumes > 0 {
@@ -76,8 +88,17 @@ impl Debuggee for Script {
         Ok(())
     }
 
-    fn registers(&self, _: ThreadId) -> Result<Registers, DebuggeeError> {
-        Ok(self.log.borrow().registers)
+    /// The second thread stands in Windows and has called nothing.
+    fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError> {
+        let mut registers = self.log.borrow().registers;
+        if thread == ThreadId(8) {
+            registers = Registers {
+                instruction: Address(0x7000_0000),
+                frame: Address(0),
+                stack: Address(0),
+            };
+        }
+        Ok(registers)
     }
 
     fn insert_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {

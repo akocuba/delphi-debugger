@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use session::DebuggeeError;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, DBG_REPLY_LATER, FILETIME, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security as security;
 use windows_sys::Win32::System::Diagnostics::Debug as dbg;
@@ -67,6 +67,8 @@ pub enum EventKind {
     Exception {
         code: i32,
         at: u32,
+        arguments: Vec<u32>,
+        is_first_chance: bool,
     },
     Other,
 }
@@ -256,9 +258,14 @@ fn read_kind(event: &dbg::DEBUG_EVENT) -> EventKind {
         dbg::EXCEPTION_DEBUG_EVENT => {
             // SAFETY: the event code says which member is filled.
             let info = unsafe { event.u.Exception };
+            let record = info.ExceptionRecord;
+            let arguments = record.ExceptionInformation.iter();
+            let arguments = arguments.take(record.NumberParameters as usize);
             EventKind::Exception {
-                code: info.ExceptionRecord.ExceptionCode,
-                at: info.ExceptionRecord.ExceptionAddress as usize as u32,
+                code: record.ExceptionCode,
+                at: record.ExceptionAddress as usize as u32,
+                arguments: arguments.map(|argument| *argument as u32).collect(),
+                is_first_chance: info.dwFirstChance != 0,
             }
         }
         dbg::CREATE_THREAD_DEBUG_EVENT => {
@@ -276,6 +283,14 @@ fn read_kind(event: &dbg::DEBUG_EVENT) -> EventKind {
 /// Windows hands over the file of every loaded module and never closes it.
 fn close_file(file: HANDLE) {
     drop(own(file, ""));
+}
+
+/// Lets the other threads run. The event comes again as soon as its thread runs,
+/// so that thread must be suspended. Needs Windows 10.
+pub fn postpone_event(process: u32, thread: u32) -> Result<(), DebuggeeError> {
+    // SAFETY: no pointers are passed.
+    let result = unsafe { dbg::ContinueDebugEvent(process, thread, DBG_REPLY_LATER) };
+    check(result, "postpone an event")
 }
 
 /// `handled` false lets the program deal with its own exception.
@@ -326,6 +341,8 @@ pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeErr
 
 /// Registers of a 32-bit thread.
 pub fn read_context(thread: &ThreadHandle) -> Result<Context, DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::ReadContext)?;
     let mut context = Context {
         ContextFlags: dbg::WOW64_CONTEXT_CONTROL,
         ..Default::default()
@@ -344,15 +361,25 @@ pub fn write_context(thread: &ThreadHandle, context: &Context) -> Result<(), Deb
     check(result, "write registers")
 }
 
-/// False when the thread is already gone.
-pub fn suspend(thread: &ThreadHandle) -> bool {
+/// Also refused for a thread that is just ending.
+pub fn suspend(thread: &ThreadHandle) -> Result<(), DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::Suspend)?;
     // SAFETY: no pointers are passed.
-    unsafe { threading::SuspendThread(thread.0) != u32::MAX }
+    match unsafe { threading::SuspendThread(thread.0) } {
+        u32::MAX => Err(last_error("suspend a thread")),
+        _ => Ok(()),
+    }
 }
 
-pub fn unsuspend(thread: &ThreadHandle) {
-    // SAFETY: no pointers are passed. A thread that is gone needs no resuming.
-    unsafe { threading::ResumeThread(thread.0) };
+pub fn unsuspend(thread: &ThreadHandle) -> Result<(), DebuggeeError> {
+    #[cfg(any(test, feature = "faults"))]
+    faults::fail_on_demand(faults::Call::Unsuspend)?;
+    // SAFETY: no pointers are passed.
+    match unsafe { threading::ResumeThread(thread.0) } {
+        u32::MAX => Err(last_error("let a thread go")),
+        _ => Ok(()),
+    }
 }
 
 pub fn terminate(process: &Handle) -> Result<(), DebuggeeError> {
@@ -472,7 +499,10 @@ pub mod faults {
         WriteCode,
         /// Fails after the byte is already written.
         FlushCode,
+        ReadContext,
         WriteContext,
+        Suspend,
+        Unsuspend,
         Detach,
     }
 

@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use session::{
-    Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, Registers, ThreadId, Unreadable,
+    Address, Debuggee, DebuggeeError, Event, ExeIdentity, Memory, Raised, Registers, ThreadId,
+    Unreadable,
 };
 
 use crate::win32::{self, DebugEvent, EventKind, Handle, ThreadHandle};
@@ -29,9 +30,16 @@ const RAISED_BY_WINDOWS: [i32; 3] = [
     0xc000_0235_u32.cast_signed(),
 ];
 
+/// Messages for a debugger in the form of an exception: the name of a thread,
+/// Ctrl+C and debug text.
+const NOTICES: [i32; 4] = [0x406d_1388, 0x4001_0005, 0x4001_0006, 0x4001_000a];
+
 const START_LIMIT: Duration = Duration::from_secs(30);
 const STEP_LIMIT: Duration = Duration::from_secs(5);
 const DETACH_LIMIT: Duration = Duration::from_secs(5);
+/// A thread that is just ending refuses to stop until it is gone.
+const PAUSE_LIMIT: Duration = Duration::from_secs(1);
+const ENDING_THREAD: Duration = Duration::from_millis(10);
 /// Events already on their way usually arrive within this time.
 const QUIET: Duration = Duration::from_millis(50);
 
@@ -99,12 +107,17 @@ pub struct WindowsProgram {
     process: Handle,
     id: u32,
     base: u32,
+    main_thread: u32,
     threads: BTreeMap<u32, ThreadHandle>,
+    /// Threads we have suspended and must let go.
+    held: BTreeSet<u32>,
     traps: BTreeMap<u32, Trap>,
     /// Places without a trap now. A thread may have run into one earlier and
     /// its event may still be waiting.
     former_traps: BTreeSet<u32>,
     owed: Option<Owed>,
+    /// The owed event is this exception, and the session does not know it yet.
+    unreported: Option<Raised>,
     /// Threads told to stop after one instruction. A flag left behind would
     /// end the program once nobody debugs it.
     steps: BTreeMap<u32, Step>,
@@ -164,10 +177,13 @@ impl WindowsProgram {
             process,
             id,
             base: 0,
+            main_thread: 0,
             threads: BTreeMap::new(),
+            held: BTreeSet::new(),
             traps: BTreeMap::new(),
             former_traps: BTreeSet::new(),
             owed: None,
+            unreported: None,
             steps: BTreeMap::new(),
             exit_code: None,
         }
@@ -218,6 +234,7 @@ impl WindowsProgram {
         match &mut event.kind {
             EventKind::ProcessCreated { base, thread } => {
                 self.base = *base;
+                self.main_thread = event.thread;
                 self.threads
                     .extend(thread.take().map(|own| (event.thread, own)));
             }
@@ -228,10 +245,12 @@ impl WindowsProgram {
             EventKind::ThreadExited => {
                 self.threads.remove(&event.thread);
                 self.steps.remove(&event.thread);
+                self.held.remove(&event.thread);
             }
             EventKind::Exception {
                 code: TRAP_REACHED,
                 at,
+                ..
             } if self.is_own_trap(*at) => owed.trap = Some(*at),
             EventKind::Exception { code, .. } => {
                 let own_step = *code == STEP_DONE && self.steps.remove(&event.thread).is_some();
@@ -240,6 +259,7 @@ impl WindowsProgram {
             EventKind::ProcessExited { code } => {
                 self.exit_code = Some(*code);
                 self.threads.clear();
+                self.held.clear();
             }
             EventKind::Other => {}
         }
@@ -265,8 +285,96 @@ impl WindowsProgram {
         if let Some(owed) = &self.owed {
             win32::continue_event(self.id, owed.thread, owed.handled)?;
             self.owed = None;
+            self.unreported = None;
         }
         Ok(())
+    }
+
+    /// Leaves an exception for later and holds its thread until then.
+    fn postpone(&mut self) -> Result<(), DebuggeeError> {
+        let Some(thread) = self.owed.as_ref().map(|owed| owed.thread) else {
+            return Ok(());
+        };
+        let postponed = self
+            .hold(thread)
+            .and_then(|()| win32::postpone_event(self.id, thread));
+        match postponed {
+            Ok(()) => self.owed = None,
+            // The program matters more than knowing about its exception.
+            Err(_) => self.answer()?,
+        }
+        Ok(())
+    }
+
+    /// Tells whether the owed event is an exception of the program itself.
+    fn read_raised(&self, event: &DebugEvent) -> Option<Raised> {
+        let EventKind::Exception {
+            code,
+            at,
+            arguments,
+            is_first_chance,
+        } = &event.kind
+        else {
+            return None;
+        };
+        let is_foreign = self.owed.as_ref().is_some_and(|owed| !owed.handled);
+        (is_foreign && !NOTICES.contains(code)).then(|| Raised {
+            thread: ThreadId(event.thread),
+            code: code.cast_unsigned(),
+            at: Address(*at),
+            arguments: arguments.clone(),
+            is_unhandled: !is_first_chance,
+        })
+    }
+
+    fn hold(&mut self, thread: u32) -> Result<(), DebuggeeError> {
+        if !self.held.contains(&thread) {
+            win32::suspend(self.thread(thread)?)?;
+            self.held.insert(thread);
+        }
+        Ok(())
+    }
+
+    /// Holds as many threads as possible and returns the first error.
+    fn hold_all(&mut self) -> Result<(), DebuggeeError> {
+        let mut result = Ok(());
+        for thread in self.threads.keys().copied().collect::<Vec<_>>() {
+            result = result.and(self.hold(thread));
+        }
+        result
+    }
+
+    /// After an error the thread stays in `held`, so that it is tried again.
+    fn free(&mut self, thread: u32) -> Result<(), DebuggeeError> {
+        if self.held.contains(&thread) {
+            win32::unsuspend(self.thread(thread)?)?;
+            self.held.remove(&thread);
+        }
+        Ok(())
+    }
+
+    fn free_all(&mut self) -> Result<(), DebuggeeError> {
+        let mut result = Ok(());
+        for thread in self.held.iter().copied().collect::<Vec<_>>() {
+            result = result.and(self.free(thread));
+        }
+        result
+    }
+
+    /// Looks at a thread that must not move meanwhile.
+    fn while_held<T>(
+        &mut self,
+        thread: u32,
+        look: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, DebuggeeError> {
+        let was_held = self.held.contains(&thread);
+        self.hold(thread)?;
+        let seen = look(self);
+        if !was_held {
+            // Tried again later.
+            let _ = self.free(thread);
+        }
+        Ok(seen)
     }
 
     /// The processor has already passed the trap. Moves the thread back to the
@@ -317,25 +425,24 @@ impl WindowsProgram {
     /// Returns an error only while the program still stands at the trap. What
     /// fails later is tried again by [`Debuggee::next_event`].
     fn step_over_trap(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
-        let others = self.threads.iter().filter(|(id, _)| **id != thread);
-        let mut suspended: Vec<u32> = others
-            .filter(|(_, handle)| win32::suspend(handle))
-            .map(|(id, _)| *id)
-            .collect();
+        let others = self.threads.keys().filter(|id| **id != thread);
+        for other in others.copied().collect::<Vec<_>>() {
+            // A thread that is just ending refuses.
+            let _ = self.hold(other);
+        }
         let begun = self.begin_step(thread, at);
         if begun.is_ok() {
-            let _ = self.wait_for_step(thread, &mut suspended);
+            let _ = self.wait_for_step(thread);
         }
         // The second attempt is still in time: nobody has passed the place yet.
         let _ = self.put_trap_back(at).or_else(|_| self.put_trap_back(at));
-        for id in suspended {
-            if let Some(handle) = self.threads.get(&id) {
-                win32::unsuspend(handle);
-            }
-        }
+        let _ = self.free_all();
         begun?;
-        // Every thread is free. Only now the stepped thread goes on.
-        let _ = self.answer();
+        // Every thread is free. Only now the stepped thread goes on, unless it
+        // raised an exception that the session should see first.
+        if self.unreported.is_none() {
+            let _ = self.answer();
+        }
         Ok(())
     }
 
@@ -392,11 +499,7 @@ impl WindowsProgram {
         result
     }
 
-    fn wait_for_step(
-        &mut self,
-        thread: u32,
-        suspended: &mut Vec<u32>,
-    ) -> Result<(), DebuggeeError> {
+    fn wait_for_step(&mut self, thread: u32) -> Result<(), DebuggeeError> {
         let deadline = Instant::now() + STEP_LIMIT;
         while let Some(event) = self.wait_until(deadline)? {
             match event.kind {
@@ -406,13 +509,18 @@ impl WindowsProgram {
                     return match code {
                         STEP_DONE => Ok(()),
                         // The instruction failed. That is the program's business.
-                        _ => self.set_step_flag(thread, false),
+                        _ => {
+                            self.unreported = self.read_raised(&event);
+                            self.set_step_flag(thread, false)
+                        }
                     };
                 }
-                EventKind::ThreadCreated { .. }
-                    if self.threads.get(&event.thread).is_some_and(win32::suspend) =>
-                {
-                    suspended.push(event.thread);
+                // Raised just before the thread was suspended.
+                EventKind::Exception { .. } if self.read_raised(&event).is_some() => {
+                    self.postpone()?;
+                }
+                EventKind::ThreadCreated { .. } => {
+                    let _ = self.hold(event.thread);
                 }
                 // Also another thread that reached a trap just before it was
                 // suspended. Moved back, it will reach the trap again.
@@ -434,6 +542,7 @@ impl WindowsProgram {
             EventKind::Exception {
                 code: TRAP_REACHED,
                 at,
+                ..
             } if self.traps.contains_key(&at) => {
                 self.move_back()?;
                 return Ok(Some(Event::TrapHit {
@@ -441,7 +550,65 @@ impl WindowsProgram {
                     at: Address(at),
                 }));
             }
-            _ => self.answer()?,
+            _ => match self.read_raised(event) {
+                Some(raised) => return Ok(Some(Event::Raised(raised))),
+                None => self.answer()?,
+            },
+        }
+        Ok(None)
+    }
+
+    /// Something to report without waiting for Windows.
+    fn take_known_event(&mut self) -> Option<Event> {
+        // The program may have ended while a trap was being passed.
+        if let Some(code) = self.exit_code {
+            // Windows keeps the program until the answer.
+            let _ = self.answer();
+            return Some(Event::Exited { code });
+        }
+        self.unreported.take().map(Event::Raised)
+    }
+
+    /// Holds every thread. Returns an event that came first, or nothing once
+    /// all threads stand.
+    fn hold_program(&mut self) -> Result<Option<Event>, DebuggeeError> {
+        let deadline = Instant::now() + PAUSE_LIMIT;
+        loop {
+            let held = self.hold_all();
+            let mut wait = Duration::ZERO;
+            if held.is_err() {
+                // The ending thread may need the others.
+                self.free_all()?;
+                wait = ENDING_THREAD;
+            }
+            if let Some(event) = self.take_events(wait)? {
+                return Ok(Some(event));
+            }
+            match held {
+                Ok(()) if self.held.len() == self.threads.len() => return Ok(None),
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                // A thread has just begun.
+                _ => {}
+            }
+        }
+    }
+
+    /// Clears what Windows has to say on the way to a pause. Exceptions are left
+    /// for later: a program that raises all the time would never stand.
+    fn take_events(&mut self, wait: Duration) -> Result<Option<Event>, DebuggeeError> {
+        let deadline = Instant::now() + wait;
+        while let Some(event) = self.wait_until(deadline)? {
+            if self.read_raised(&event).is_some() {
+                self.postpone()?;
+                continue;
+            }
+            if matches!(event.kind, EventKind::ThreadCreated { .. }) {
+                // Refused when the program is just ending.
+                let _ = self.hold(event.thread);
+            }
+            if let Some(event) = self.handle(&event)? {
+                return Ok(Some(event));
+            }
         }
         Ok(None)
     }
@@ -456,65 +623,66 @@ impl WindowsProgram {
         for thread in self.steps.keys().copied().collect::<Vec<_>>() {
             result = result.and(self.cancel_step(thread));
         }
-        result.and(self.answer())
+        result.and(self.free_all()).and(self.answer())
     }
 
     /// Takes a step flag back. The registers of a thread may still show the flag
     /// although the instruction has run and the event is on its way. Only the
     /// place of the thread tells, and then the event must be awaited.
     fn cancel_step(&mut self, thread: u32) -> Result<(), DebuggeeError> {
-        let Some(handle) = self.threads.get(&thread) else {
+        if !self.threads.contains_key(&thread) {
             self.steps.remove(&thread);
             return Ok(());
-        };
-        if !win32::suspend(handle) {
-            return Err(DebuggeeError {
-                operation: "suspend a thread",
-                code: 0,
-            });
         }
-        let cancelled = win32::read_context(handle).and_then(|mut context| {
+        self.while_held(thread, |program| {
+            let handle = program.thread(thread)?;
+            let mut context = win32::read_context(handle)?;
             if context.EFlags & STEP_FLAG == 0 {
                 return Ok(());
             }
             context.EFlags &= !STEP_FLAG;
             win32::write_context(handle, &context)?;
-            if let Some(step) = self.steps.get_mut(&thread) {
+            if let Some(step) = program.steps.get_mut(&thread) {
                 step.is_cancelled = step.from == context.Eip;
             }
             Ok(())
-        });
-        if let Some(handle) = self.threads.get(&thread) {
-            win32::unsuspend(handle);
-        }
-        cancelled
+        })?
     }
 
     /// Finds a thread that ran into a trap or finished a step but whose event
     /// has not been answered. Windows can hold a thread before it sends the
     /// event, so waiting for silence proves nothing.
-    fn is_event_on_its_way(&self) -> bool {
-        self.steps.values().any(|step| !step.is_cancelled)
-            || self.threads.values().any(|thread| {
+    fn is_event_on_its_way(&mut self) -> bool {
+        let is_stepping = self.steps.values().any(|step| !step.is_cancelled);
+        let threads: Vec<_> = self.threads.keys().copied().collect();
+        is_stepping
+            || threads.into_iter().any(|thread| {
+                let context = self.while_held(thread, |program| {
+                    program.thread(thread).and_then(win32::read_context)
+                });
                 // A thread that is just ending cannot be suspended.
-                if !win32::suspend(thread) {
-                    return true;
-                }
-                let context = win32::read_context(thread);
-                win32::unsuspend(thread);
-                context.is_ok_and(|context| {
-                    let trap = context.Eip.checked_sub(1);
-                    trap.is_some_and(|trap| self.former_traps.contains(&trap))
-                })
+                context.is_err()
+                    || context.is_ok_and(|context| {
+                        let trap = context.ok().and_then(|found| found.Eip.checked_sub(1));
+                        trap.is_some_and(|trap| self.former_traps.contains(&trap))
+                    })
             })
+            // Must not be left standing.
+            || !self.held.is_empty()
     }
 
     /// Answers events for a moment.
     fn drain(&mut self) -> Result<(), DebuggeeError> {
         let deadline = Instant::now() + QUIET;
         while let Some(event) = self.wait_until(deadline)? {
+            match self.handle(&event)? {
+                // Nobody will ask about it any more.
+                Some(Event::Raised(_)) => self.answer()?,
+                Some(_) => break,
+                None => {}
+            }
             // A program that never stops reporting must not hold us here.
-            if self.handle(&event)?.is_some() || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 break;
             }
         }
@@ -541,15 +709,12 @@ impl Debuggee for WindowsProgram {
     }
 
     fn next_event(&mut self, wait: Duration) -> Result<Option<Event>, DebuggeeError> {
-        // The program may have ended while a trap was being passed.
-        if let Some(code) = self.exit_code {
-            // Windows keeps the program until the answer.
-            let _ = self.answer();
-            return Ok(Some(Event::Exited { code }));
+        if let Some(event) = self.take_known_event() {
+            return Ok(Some(event));
         }
         // Still owed after an earlier error.
         self.answer()?;
-        let repaired = self.repair_traps();
+        let repaired = self.free_all().and(self.repair_traps());
         let deadline = Instant::now() + wait;
         while let Some(event) = self.wait_until(deadline)? {
             if let Some(event) = self.handle(&event)? {
@@ -563,16 +728,49 @@ impl Debuggee for WindowsProgram {
         repaired.map(|()| None)
     }
 
+    fn pause(&mut self) -> Result<Option<Event>, DebuggeeError> {
+        if let Some(event) = self.take_known_event() {
+            return Ok(Some(event));
+        }
+        self.answer()?;
+        let held = self.hold_program();
+        if held != Ok(None) {
+            // The event alone stops the program. What fails is tried again.
+            let _ = self.free_all();
+        }
+        held
+    }
+
     fn resume(&mut self) -> Result<(), DebuggeeError> {
         self.move_back()?;
-        let Some(thread) = self.owed.as_ref().map(|owed| owed.thread) else {
-            return Ok(());
+        let Some(owed) = &self.owed else {
+            let freed = self.free_all();
+            if freed.is_err() {
+                // It still counts as stopped, so no thread may run.
+                let _ = self.hold_all();
+            }
+            return freed;
         };
+        if !owed.handled {
+            return self.answer();
+        }
+        let thread = owed.thread;
         let at = win32::read_context(self.thread(thread)?)?.Eip;
         match self.traps.contains_key(&at) {
             true => self.step_over_trap(thread, at),
             false => self.answer(),
         }
+    }
+
+    fn threads(&self) -> Vec<ThreadId> {
+        let others = self.threads.keys().filter(|id| **id != self.main_thread);
+        let main = self.threads.get_key_value(&self.main_thread);
+        let main = main.map(|(id, _)| id);
+        main.into_iter()
+            .chain(others)
+            .copied()
+            .map(ThreadId)
+            .collect()
     }
 
     fn registers(&self, thread: ThreadId) -> Result<Registers, DebuggeeError> {
@@ -639,7 +837,8 @@ impl Debuggee for WindowsProgram {
         if let Some(owed) = &mut self.owed {
             owed.trap = None;
         }
-        // After an error `next_event` answers.
+        // After an error `next_event` does it.
+        let _ = self.free_all();
         let _ = self.answer();
         Ok(())
     }

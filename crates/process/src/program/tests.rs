@@ -159,10 +159,10 @@ fn never_lets_a_program_go_with_a_step_flag() {
     program.set_step_flag(thread, true).unwrap();
     plan(Call::WriteContext, 0, FOREVER);
     // Held, or it would finish the step and lose the flag by itself.
-    assert!(win32::suspend(program.thread(thread).unwrap()));
+    win32::suspend(program.thread(thread).unwrap()).unwrap();
     assert!(program.detach().is_err());
     plan(Call::WriteContext, 0, 0);
-    win32::unsuspend(program.thread(thread).unwrap());
+    win32::unsuspend(program.thread(thread).unwrap()).unwrap();
     assert_eq!(program.detach(), Ok(None));
     sample.finish();
 }
@@ -275,4 +275,187 @@ fn a_program_that_ends_while_detaching_gives_its_exit_code() {
     win32::terminate(&program.process).unwrap();
     let detached = program.detach();
     assert!(matches!(detached, Ok(Some(_))), "{detached:?}");
+}
+
+/// Waits for an exception and returns where it was raised.
+fn wait_for_exception(program: &mut WindowsProgram) -> Raised {
+    let started = Instant::now();
+    loop {
+        match program.next_event(QUIET) {
+            Ok(Some(Event::Raised(raised))) => return raised,
+            Ok(Some(event)) => panic!("{event:?}"),
+            _ => assert!(started.elapsed() < Duration::from_secs(20), "no exception"),
+        }
+    }
+}
+
+/// Nobody else would tell about it: the thread does not come back there.
+#[test]
+fn an_instruction_that_fails_under_a_trap_is_reported() {
+    let mut sample = Sample::new("fault");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    let raised = wait_for_exception(&mut program);
+    assert_eq!(raised.code, 0xc000_0005);
+    program.insert_trap(raised.at).unwrap();
+    program.resume().unwrap();
+    for _ in 0..3 {
+        sample.go();
+        wait_for_hit(&mut program);
+        program.resume().unwrap();
+        assert_eq!(wait_for_exception(&mut program), raised);
+        program.resume().unwrap();
+    }
+    sample.go();
+    wait_for_hit(&mut program);
+    program.resume().unwrap();
+    // Also when nobody asks about the exception any more.
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
+fn a_postponed_exception_comes_back() {
+    let mut sample = Sample::new("raise");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    let raised = wait_for_exception(&mut program);
+    program.postpone().unwrap();
+    assert!(program.owed.is_none(), "the others cannot run");
+    assert_eq!(wait_for_exception(&mut program), raised);
+    program.resume().unwrap();
+    assert_eq!(program.next_event(QUIET), Ok(None));
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+/// Windows 7 and 8 cannot postpone. A failed suspension ends the same way.
+#[test]
+fn an_exception_that_cannot_be_postponed_goes_to_the_program() {
+    let mut sample = Sample::new("raise");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    wait_for_exception(&mut program);
+    plan(Call::Suspend, 0, 1);
+    program.postpone().unwrap();
+    assert!(is_over() && program.owed.is_none() && program.held.is_empty());
+    assert_eq!(program.next_event(QUIET), Ok(None));
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
+fn pauses_after_a_single_refusal() {
+    // Two threads all the time.
+    let sample = Sample::new("storm");
+    let (mut program, _) = attach(&sample);
+    plan(Call::Suspend, 0, 1);
+    assert_eq!(program.pause(), Ok(None));
+    assert!(is_over());
+    assert_eq!(program.held.len(), program.threads.len());
+    assert_eq!(program.threads()[0].0, program.main_thread);
+    plan(Call::Unsuspend, 0, 1);
+    assert!(program.resume().is_err());
+    // It still counts as stopped, so nothing may run.
+    assert_eq!(program.held.len(), program.threads.len());
+    program.resume().unwrap();
+    assert!(program.held.is_empty());
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
+fn a_refused_pause_leaves_the_program_running() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    plan(Call::Suspend, 0, FOREVER);
+    let refused = program.pause().unwrap_err();
+    assert_eq!(refused.code, 1);
+    assert!(program.held.is_empty());
+    plan(Call::Suspend, 0, 0);
+    sample.go();
+    wait_for_hit(&mut program);
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
+fn detaches_from_a_pause_after_any_single_failure() {
+    for call in [Call::Unsuspend, Call::ReadContext, Call::Detach] {
+        let sample = Sample::new("go");
+        let (mut program, at) = attach(&sample);
+        let original = read_raw(&program, at);
+        program.insert_trap(at).unwrap();
+        assert_eq!(program.pause(), Ok(None));
+        plan(call, 0, 1);
+        assert_eq!(program.detach(), Ok(None), "{call:?}");
+        assert!(is_over(), "{call:?} never failed");
+        assert_eq!(read_raw(&program, at), original);
+        drop(program);
+        sample.finish();
+    }
+}
+
+#[test]
+fn detaches_from_an_exception_after_any_single_failure() {
+    for call in [Call::ContinueEvent, Call::Detach] {
+        let mut sample = Sample::new("raise");
+        let (mut program, _) = attach(&sample);
+        sample.go();
+        wait_for_exception(&mut program);
+        plan(call, 0, 1);
+        assert_eq!(program.detach(), Ok(None), "{call:?}");
+        assert!(is_over(), "{call:?} never failed");
+        sample.finish();
+    }
+}
+
+/// A thread left standing would hang the program for good.
+#[test]
+fn a_thread_that_was_not_let_go_after_a_step_goes_on_later() {
+    let mut sample = Sample::new("threads");
+    let (mut program, at) = attach(&sample);
+    program.insert_trap(at).unwrap();
+    sample.go();
+    wait_for_hit(&mut program);
+    plan(Call::Unsuspend, 0, 1);
+    program.resume().unwrap();
+    assert!(is_over());
+    assert_eq!(program.held.len(), 1);
+    wait_for_hit(&mut program);
+    assert!(program.held.is_empty());
+    // The threads may be faster. The exit code proves correct results.
+    let detached = program.detach();
+    assert!(matches!(detached, Ok(None | Some(7))), "{detached:?}");
+}
+
+/// It happened before the pause, so it must not get lost.
+#[test]
+fn an_exception_waiting_during_a_pause_is_reported_afterwards() {
+    let mut sample = Sample::new("raise");
+    let (mut program, _) = attach(&sample);
+    sample.go();
+    // Long enough to reach Windows.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(program.pause(), Ok(None));
+    assert!(program.owed.is_none());
+    program.resume().unwrap();
+    wait_for_exception(&mut program);
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
+}
+
+#[test]
+fn a_pause_holds_threads_that_have_just_begun() {
+    let sample = Sample::new("noise");
+    let (mut program, _) = attach(&sample);
+    for _ in 0..100 {
+        assert_eq!(program.pause(), Ok(None));
+        assert_eq!(program.held.len(), program.threads.len());
+        program.resume().unwrap();
+        program.next_event(Duration::from_millis(1)).unwrap();
+    }
+    assert_eq!(program.detach(), Ok(None));
+    sample.finish();
 }

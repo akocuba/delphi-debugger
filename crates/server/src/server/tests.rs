@@ -132,6 +132,33 @@ fn a_failure_while_running_is_visible_too() {
 }
 
 #[test]
+fn a_refused_pause_tells_why_and_leaves_the_program_running() {
+    let mut scene = Scene::new();
+    plan(Call::Suspend, 0, u32::MAX);
+    let refused = scene.call("pause").unwrap_err();
+    assert!(refused.contains("planned failure (kod 1)"), "{refused}");
+    plan(Call::Suspend, 0, 0);
+    assert!(scene.server.is_program_running() && scene.server.stop.is_none());
+    scene.stop();
+    scene.finish();
+}
+
+#[test]
+fn a_refused_end_of_a_pause_is_repeated_without_the_agent() {
+    let mut scene = Scene::new();
+    scene.call("pause").unwrap();
+    plan(Call::Unsuspend, 0, 1);
+    scene.advance_until("resuming", |server| server.session().unwrap().is_resuming());
+    scene.advance_until("running", |server| {
+        server.is_program_running() && !has_problem(server)
+    });
+    let status = scene.call("status").unwrap();
+    assert!(status.contains("Samoczynne wznowienia: 1"), "{status}");
+    scene.stop();
+    scene.finish();
+}
+
+#[test]
 fn leaves_the_program_running_after_a_failed_goodbye() {
     let mut scene = Scene::new();
     scene.stop();

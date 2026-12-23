@@ -2,7 +2,7 @@
 
 Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
 
-**Stan: etap 2 w trakcie.** Działa uruchomienie, podłączenie, breakpointy, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Wyjątki, pauza, kroki i dalsze typy są w planie.
+**Stan: etap 2 w trakcie.** Działa uruchomienie, podłączenie, breakpointy, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Kroki i dalsze typy są w planie.
 
 ## Czego nie widzi
 
@@ -35,11 +35,12 @@ Klient MCP uruchamia serwer z argumentami:
 | `start` | uruchamia program i zatrzymuje przed pierwszą instrukcją |
 | `attach` | podłącza się do działającego programu, także bez okna |
 | `set_breakpoint`, `remove_breakpoint` | breakpoint w linii pliku źródłowego |
-| `continue` | wznawia i od razu wraca |
+| `continue` | wznawia i od razu wraca. Z `stop_on_exception` program stanie też na wyjątku w naszym kodzie |
+| `pause` | zatrzymuje działający program tam, gdzie jest |
 | `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
-| `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami |
+| `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. `thread` wybiera inny wątek |
 | `variables` | zmienne procedury i jej modułu. `frame` to numer ze `stack`, bez niego najbliższa procedura ze źródłem |
-| `status` | stan, breakpointy i liczby do raportu |
+| `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu |
 | `end` | kończy sesję |
 
 ### Zasady, które warto znać
@@ -48,9 +49,13 @@ Klient MCP uruchamia serwer z argumentami:
 - **Awaria debuggera kończy program**, także podłączony. Inaczej zostałyby w nim zmienione instrukcje, a program padłby później w przypadkowej chwili.
 - **Gdy Windows odmówi jednej operacji**, debugger ponawia ją sam. Dopóki się nie uda, `status` mówi, że program może stać, i podaje powód. Jeśli po zniknięciu klienta nie da się odłączyć, debugger kończy pracę, a Windows zamyka program.
 - **Stos mówi, czego nie wie.** Procedury bibliotek często nie zostawiają śladu, po którym widać, kto je wywołał. Debugger szuka wtedy pasującego wywołania w pamięci stosu. Znalezione ma dopisek „prawdopodobne”, a miejsce, w którym coś mogło zniknąć, jest oznaczone jako luka.
+- **Błąd z okienkiem też zostaje na liście.** Zanim program pokaże komunikat, procedura z błędem zniknie ze stosu. Dlatego debugger zapisuje pięć ostatnich wyjątków w chwili zgłoszenia: klasę, tekst i najbliższą naszą linię. Podaje je `status`, `pause` i `wait` po zatrzymaniu lub końcu programu.
+- **Wyjątek zatrzymuje program tylko na życzenie**, bo wiele z nich program sam obsługuje. Zawsze zatrzymuje dopiero taki, którego program nie obsłużył. `stop_on_exception` pomija wyjątki, które nie mają na stosie naszej linii. Główny blok w `.dpr` się nie liczy, gdy między nim a wyjątkiem jest Windows, bo leży pod każdym kliknięciem.
+- **Tekst wyjątku pochodzi z programu**, więc może zawierać dane użytkownika. Nie ma go w części „Do raportu”.
+- **Pauza pokazuje główny wątek**, bo to on obsługuje okna. Pod stosem są inne wątki z naszym kodem.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
-- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
+- **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi.
 - **Program na innym koncie, np. usługa**, wymaga debuggera uruchomionego jako administrator.
 
 ## Architektura
@@ -71,8 +76,8 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 | Moduł | Wie | Ukrywa |
 |---|---|---|
 | [`symbols`](crates/symbols/src/lib.rs) | co plik exe mówi o swoich źródłach | format TD32. Sprawdza cały plik raz, późniejsze pytania nie kończą się błędem formatu |
-| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów i klas. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
-| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs) |
+| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów, klas i wyjątków. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
+| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
 | [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie |
 | [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |
@@ -102,7 +107,7 @@ sequenceDiagram
   V-->>A: Count = 21
 ```
 
-Najtrudniejsze miejsce to `resume` w [`program.rs`](crates/process/src/program.rs). Pod breakpointem leży oryginalna instrukcja. Żeby ją wykonać, trzeba na chwilę zdjąć pułapkę, a wtedy inny wątek mógłby przejść bez zatrzymania. Dlatego pozostałe wątki stoją przez tę jedną instrukcję.
+Najtrudniejsze miejsce to `resume` w [`program.rs`](crates/process/src/program.rs). Pod breakpointem leży oryginalna instrukcja. Żeby ją wykonać, trzeba na chwilę zdjąć pułapkę, a wtedy inny wątek mógłby przejść bez zatrzymania. Dlatego pozostałe wątki stoją przez tę jedną instrukcję. Gdy któryś z nich zdążył zgłosić wyjątek, debugger prosi Windows o ponowienie zgłoszenia później. To wymaga Windows 10. W starszym program działa tak samo, ale taki wyjątek może nie trafić na listę.
 
 `Debuggee` nie ma zapisu pamięci ani rejestrów. Zakaz zmieniania programu wynika więc z interfejsu, nie z uwagi programisty.
 

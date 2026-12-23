@@ -46,6 +46,14 @@ _Unikaj_: log, zrzut pamięci
 Powód **Zatrzymania**, gdy agent zatrzymał działający **Program** bez **Breakpointu**.
 _Unikaj_: wstrzymanie
 
+**Wyjątek** (`Exception`):
+Błąd zgłoszony przez **Program**, zapisany z miejscem w chwili zgłoszenia. **Program** może go sam obsłużyć.
+_Unikaj_: awaria, crash
+
+**Wyjątek nieobsłużony** (`is_unhandled`):
+**Wyjątek**, którego nie obsłużył nikt w **Programie**, więc **Program** zaraz się zakończy. Błąd pokazany w okienku nim nie jest.
+_Unikaj_: krytyczny
+
 ## Czytanie
 
 **Symbole** (`Symbols`):

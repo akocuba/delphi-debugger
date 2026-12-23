@@ -52,6 +52,14 @@ pub enum Reason {
 /// Distances from the class pointer of an object, Win32.
 const CLASS_SELF: u32 = 88;
 const CLASS_NAME: u32 = 56;
+const CLASS_PARENT: u32 = 48;
+
+/// The class that has a message, and where an object keeps it.
+const EXCEPTION: &str = "Exception";
+const MESSAGE: u32 = 4;
+/// Deeper only in damaged memory.
+const MOST_ANCESTORS: usize = 64;
+const MOST_CHARACTERS: u32 = 200;
 
 pub fn show(memory: &dyn Memory, symbols: &Symbols, place: Place) -> Value {
     let read = match symbols.shape(place.ty) {
@@ -75,10 +83,49 @@ fn show_object(memory: &dyn Memory, at: Address) -> Value {
     }
 }
 
-/// An object starts with a pointer to its class, and a class with a pointer to
-/// itself. That check rejects nearly every stray pointer.
-fn read_class_name(memory: &dyn Memory, object: Address) -> Option<String> {
-    let class = read_address(memory, object).ok()?;
+/// The message of an exception object, at most 200 characters. Objects of other
+/// classes have none.
+pub fn read_message(memory: &dyn Memory, object: Address) -> Option<String> {
+    let mut class = read_address(memory, object).ok()?;
+    let mut ancestors = 0;
+    while read_name_of_class(memory, class)? != EXCEPTION {
+        ancestors += 1;
+        if ancestors == MOST_ANCESTORS {
+            return None;
+        }
+        // The parent may live in another module, so there is one more step.
+        let link = read_address(memory, Address(class.0.checked_sub(CLASS_PARENT)?)).ok()?;
+        class = read_address(memory, link).ok()?;
+    }
+    let text = read_address(memory, Address(object.0.checked_add(MESSAGE)?)).ok()?;
+    match text.0 {
+        0 => Some(String::new()),
+        _ => read_text(memory, text),
+    }
+}
+
+/// A `UnicodeString` has its length right before the first character.
+fn read_text(memory: &dyn Memory, at: Address) -> Option<String> {
+    let length = read_address(memory, Address(at.0.checked_sub(4)?)).ok()?.0;
+    let mut bytes = vec![0; 2 * length.min(MOST_CHARACTERS) as usize];
+    memory.read(at, &mut bytes).ok()?;
+    let units = bytes.as_chunks::<2>().0.iter();
+    let units: Vec<_> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
+    let mut text = String::from_utf16_lossy(&units);
+    if length > MOST_CHARACTERS {
+        text.push('…');
+    }
+    Some(text)
+}
+
+/// An object starts with a pointer to its class.
+pub fn read_class_name(memory: &dyn Memory, object: Address) -> Option<String> {
+    read_name_of_class(memory, read_address(memory, object).ok()?)
+}
+
+/// A class has a pointer to itself. That check rejects nearly every stray
+/// pointer.
+fn read_name_of_class(memory: &dyn Memory, class: Address) -> Option<String> {
     let own_address = Address(class.0.checked_sub(CLASS_SELF)?);
     if read_address(memory, own_address).ok()? != class {
         return None;

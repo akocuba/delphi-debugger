@@ -296,6 +296,108 @@ fn every_answer_tells_about_a_stop() {
     client.leave();
 }
 
+/// The program shows its own message and goes on, and only then somebody asks.
+#[test]
+fn tells_where_a_handled_exception_came_from() {
+    let exe = copy_sample("raising.exe");
+    let mut running = Running::in_mode(&exe, "raise");
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("attach", json!({}));
+    running.go();
+    let known = [
+        "Ostatnie wyjątki, od najnowszego (1 z 1 w tej sesji)",
+        "ESampleError: Wrong sum",
+        "Sample.TSample.Fail, Sample.pas:41, wątek ",
+    ];
+    let started = Instant::now();
+    let mut status = client.call_ok("status", json!({}));
+    while !status.contains("Ostatnie wyjątki") {
+        assert!(started.elapsed() < Duration::from_secs(20), "{status}");
+        status = client.call_ok("status", json!({}));
+    }
+    assert_contains(&status, &["Program działa", "Zatrzymania: 0"]);
+    assert_contains(&status, &known);
+    // The answer explains how to see the variables next time.
+    let wanted = json!({ "stop_on_exception": true });
+    let refused = client.call("continue", wanted.clone()).unwrap_err();
+    assert_contains(&refused, &["najpierw wywołaj pause"]);
+    client.call_ok("pause", json!({}));
+    client.call_ok("continue", wanted);
+    running.go();
+    let stop = client.call_ok("wait", json!({}));
+    let expected = ["na wyjątku ESampleError: Sample.TSample.Fail", "(2 z 2"];
+    assert_contains(&stop, &expected);
+    let shown = client.call_ok("variables", json!({}));
+    assert_contains(&shown, &["Sample.pas:41", "Reason = 5"]);
+    client.leave();
+    running.go();
+    drop(running.0.stdin.take());
+    assert_eq!(running.finish(), Some(7));
+}
+
+#[test]
+fn an_unhandled_exception_is_shown_before_the_program_ends() {
+    let exe = copy_sample("crashing.exe");
+    let mut running = Running::in_mode(&exe, "crash");
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("attach", json!({}));
+    running.go();
+    let stop = client.call_ok("wait", json!({}));
+    assert_contains(&stop, &["nie obsłużył", "nieobsłużony", "Sample.pas:41"]);
+    client.call_ok("continue", json!({}));
+    let end = client.call_ok("wait", json!({}));
+    assert_contains(&end, &["zakończył się", "ESampleError"]);
+}
+
+#[test]
+fn a_pause_lasts_only_while_somebody_asks() {
+    let exe = copy_sample("paused.exe");
+    let mut running = Running::new(&exe);
+    let mut client = Client::new(&exe, &["--unattended-seconds", "1"]);
+    let early = client.call("pause", json!({})).unwrap_err();
+    assert_contains(&early, &["Nie ma sesji"]);
+    client.call_ok("attach", json!({}));
+    let paused = client.call_ok("pause", json!({}));
+    let expected = [
+        "Zatrzymanie 1 na pauzie",
+        "Windows lub inna biblioteka DLL",
+        "Inne wątki bez naszego kodu: ",
+        "przez 1,0 s nikt",
+    ];
+    assert_contains(&paused, &expected);
+    std::thread::sleep(Duration::from_millis(1800));
+    let missed = client.call_ok("wait", json!({}));
+    assert_contains(&missed, &["został wznowiony", "Program działa"]);
+    // Now somebody asks in time.
+    client.call_ok("pause", json!({}));
+    let again = client.call_ok("pause", json!({}));
+    assert_contains(&again, &["Zatrzymanie 2 na pauzie"]);
+    assert!(!again.contains("nikt o nic nie zapyta"), "{again}");
+    std::thread::sleep(Duration::from_millis(1800));
+    let unknown = client.call("stack", json!({ "thread": 1 })).unwrap_err();
+    assert_contains(&unknown, &["Teraz są: ", "Zatrzymanie 2 na pauzie"]);
+    client.call_ok("stack", json!({}));
+    // A client that leaves now must not leave the program standing.
+    client.leave();
+    running.go();
+    drop(running.0.stdin.take());
+    assert_eq!(running.finish(), Some(7));
+}
+
+#[test]
+fn nothing_can_be_paused_after_the_end() {
+    let exe = copy_sample("over.exe");
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("start", json!({}));
+    let start = client.call_ok("pause", json!({}));
+    assert_contains(&start, &["stoi przed pierwszą instrukcją"]);
+    client.call_ok("end", json!({}));
+    for tool in ["pause", "stack"] {
+        let refused = client.call(tool, json!({})).unwrap_err();
+        assert_contains(&refused, &["Sesja jest zakończona"]);
+    }
+}
+
 #[test]
 fn a_client_that_disappears_leaves_an_attached_program_alone() {
     let exe = copy_sample("abandoned.exe");
@@ -404,7 +506,7 @@ fn check_exe_reports_numbers_without_names() {
     let report = check(sample_exe());
     let expected = [
         "Informacje TD32: tak",
-        "Linie: 7",
+        "Linie: 10",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];

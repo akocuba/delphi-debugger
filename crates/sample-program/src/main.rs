@@ -6,20 +6,24 @@
 //! starts a second copy of itself, the way browser engines do, and then works
 //! like `go`. `misuse` closes a wrong handle before every call, which only a
 //! debugger turns into an exception. `crash` raises an exception that nobody
-//! handles. `noise` also works like `go`, but sends
-//! debug messages and starts threads all the time.
+//! handles. `raise` works like `go`, but raises and handles an exception before
+//! every call. `storm` does that all the time in another
+//! thread. `fault` reads a wrong address before every call and survives it. `noise` also
+//! works like `go`, but sends debug messages and starts threads all the time.
 #![windows_subsystem = "windows"]
 
 use std::io::{BufRead, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use sample_program::compute;
+use sample_program::{DELPHI_EXCEPTION, compute, fail};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    OutputDebugStringA, RaiseException, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    AddVectoredExceptionHandler, EXCEPTION_POINTERS, OutputDebugStringA, SEM_FAILCRITICALERRORS,
+    SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
 
+const ACCESS_VIOLATION: u32 = 0xc000_0005;
 const SUCCESS: u8 = 7;
 const WRONG_RESULT: u8 = 1;
 
@@ -38,8 +42,34 @@ fn main() -> ExitCode {
         "crash" => {
             announce();
             let _ = std::io::stdin().lock().lines().next();
-            raise_exception();
+            crash();
             true
+        }
+        "raise" => {
+            handle_exceptions();
+            announce();
+            std::io::stdin().lock().lines().all(|_| {
+                fail(5);
+                compute(21) == 42
+            })
+        }
+        "fault" => {
+            handle_exceptions();
+            announce();
+            std::io::stdin().lock().lines().all(|_| {
+                read_wrong_address();
+                compute(21) == 42
+            })
+        }
+        "storm" => {
+            handle_exceptions();
+            std::thread::spawn(|| {
+                loop {
+                    fail(5);
+                }
+            });
+            announce();
+            std::io::stdin().lock().lines().all(|_| compute(21) == 42)
         }
         "noise" => {
             std::thread::spawn(make_noise);
@@ -69,11 +99,38 @@ fn close_wrong_handle() -> bool {
     unsafe { CloseHandle(wrong) != 0 }
 }
 
-fn raise_exception() {
+/// Handles what [`fail`] raises, like `try..except` around it.
+fn handle_exceptions() {
+    // SAFETY: the function stays in the program until its end.
+    unsafe { AddVectoredExceptionHandler(1, Some(go_on_after_fail)) };
+}
+
+unsafe extern "system" fn go_on_after_fail(exception: *mut EXCEPTION_POINTERS) -> i32 {
+    const GO_ON: i32 = -1;
+    const NOT_MINE: i32 = 0;
+    // SAFETY: Windows passes a valid record.
+    let (record, context) = unsafe { (&*(*exception).ExceptionRecord, (*exception).ContextRecord) };
+    match record.ExceptionCode.cast_unsigned() {
+        DELPHI_EXCEPTION => GO_ON,
+        ACCESS_VIOLATION => {
+            // SAFETY: the context is valid. The faulty instruction has two bytes.
+            unsafe { (*context).Eip += 2 };
+            GO_ON
+        }
+        _ => NOT_MINE,
+    }
+}
+
+fn read_wrong_address() {
+    // SAFETY: the handler goes on behind the only instruction, which has two
+    // bytes and changes nothing.
+    unsafe { std::arch::asm!("mov eax, [eax]", inout("eax") 0 => _) };
+}
+
+fn crash() {
     // SAFETY: no pointers are passed. Without this Windows may show a window.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    // SAFETY: an exception without arguments. It ends this program.
-    unsafe { RaiseException(0xe000_0001, 0, 0, std::ptr::null()) };
+    fail(5);
 }
 
 fn make_noise() {
