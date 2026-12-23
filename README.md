@@ -2,7 +2,7 @@
 
 Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
 
-**Stan: etap 2 przed recenzją.** Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Dalsze typy są w planie.
+**Stan: etap 2 po recenzji, przed odbiorem.** Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Dalsze typy są w planie.
 
 ## Czego nie widzi
 
