@@ -131,6 +131,9 @@ pub enum Refused {
     UnknownBreakpoint,
     /// A step needs a known line, so it begins at a breakpoint or another step.
     CannotStep,
+    /// The program stands in a library after a refused step of this kind. Only
+    /// the same kind can go on from there.
+    OtherStep(How),
     /// Nothing on the stack has line information.
     NoSource,
     /// There are only so many calls with line information.
@@ -353,7 +356,6 @@ impl<D: Debuggee> Session<D> {
         }
         self.stops_on_exceptions = stop_on_exceptions;
         self.unstopped_step = None;
-        self.refused_step = None;
         self.let_go()
     }
 

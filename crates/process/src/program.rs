@@ -15,6 +15,8 @@ use crate::win32::{self, DebugEvent, EventKind, Handle, ThreadHandle};
 const TRAP: u8 = 0xcc;
 /// Tells the processor to stop after one instruction.
 const STEP_FLAG: u32 = 0x100;
+/// `pushfd`
+const SAVE_FLAGS: u8 = 0x9c;
 
 /// Raised by Windows itself when a program starts or gets attached.
 const SYSTEM_BREAK: i32 = 0x8000_0003_u32.cast_signed();
@@ -444,11 +446,32 @@ impl WindowsProgram {
         let begun = self.begin_step(thread, at);
         if begun.is_ok() {
             let _ = self.wait_for_step(thread);
+            let _ = self.clean_saved_flags(thread, at);
         }
         // The second attempt is still in time: nobody has passed the place yet.
         let _ = self.put_trap_back(at).or_else(|_| self.put_trap_back(at));
         let _ = self.free_all();
         begun
+    }
+
+    /// The flag of our step must not stay in the flags that the program has just
+    /// saved. It would raise an exception when the program takes them back.
+    fn clean_saved_flags(&self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
+        let mut code = [0];
+        let is_read = self.read(Address(at), &mut code).is_ok();
+        if !is_read || code != [SAVE_FLAGS] {
+            return Ok(());
+        }
+        let context = win32::read_context(self.thread(thread)?)?;
+        if context.Eip != at.wrapping_add(1) {
+            return Ok(());
+        }
+        // The flag is the lowest bit of the second byte.
+        let place = context.Esp.wrapping_add(1);
+        let mut saved = [0];
+        win32::read_memory(&self.process, place, &mut saved)?;
+        let [saved] = saved;
+        win32::write_byte(&self.process, place, saved & !1)
     }
 
     fn begin_step(&mut self, thread: u32, at: u32) -> Result<(), DebuggeeError> {
@@ -465,7 +488,7 @@ impl WindowsProgram {
 
     fn lift_trap(&mut self, at: u32) -> Result<(), DebuggeeError> {
         if let Some(trap) = self.traps.get_mut(&at) {
-            win32::write_code(&self.process, at, trap.original)?;
+            win32::write_byte(&self.process, at, trap.original)?;
             if trap.state == TrapState::Set {
                 trap.state = TrapState::Lifted;
             }
@@ -478,7 +501,7 @@ impl WindowsProgram {
             && let Some(trap) = self.traps.get_mut(&at)
             && trap.state == TrapState::Lifted
         {
-            win32::write_code(&self.process, at, TRAP)?;
+            win32::write_byte(&self.process, at, TRAP)?;
             trap.state = TrapState::Set;
         }
         Ok(())
@@ -831,7 +854,7 @@ impl Debuggee for WindowsProgram {
             self.traps.insert(at.0, trap);
             self.former_traps.remove(&at.0);
         }
-        let written = win32::write_code(&self.process, at.0, TRAP);
+        let written = win32::write_byte(&self.process, at.0, TRAP);
         match self.traps.get_mut(&at.0) {
             Some(trap) if written.is_ok() => trap.state = TrapState::Set,
             // If this fails too, it is tried again later.
@@ -844,7 +867,7 @@ impl Debuggee for WindowsProgram {
     fn remove_trap(&mut self, at: Address) -> Result<(), DebuggeeError> {
         if let Some(trap) = self.traps.get_mut(&at.0) {
             trap.state = TrapState::Leaving;
-            win32::write_code(&self.process, at.0, trap.original)?;
+            win32::write_byte(&self.process, at.0, trap.original)?;
             self.traps.remove(&at.0);
             self.former_traps.insert(at.0);
         }

@@ -119,12 +119,19 @@ impl<D: Debuggee> Session<D> {
             return Err(Refused::CannotStep);
         };
         self.arm_breakpoints()?;
+        if let Some(step) = self.refused_step.take_if(|step| step.how == how) {
+            self.repeat_step(step);
+            return Ok(());
+        }
         let (registers, is_return) = self.find_thread(thread)?;
         let at = self.to_rva(registers.instruction, is_return);
         let (Some(line), Some(procedure)) =
             (self.symbols.locate(at), self.symbols.describe_procedure(at))
         else {
-            return self.repeat_step(how);
+            return Err(match &self.refused_step {
+                Some(step) => Refused::OtherStep(step.how),
+                None => Refused::CannotStep,
+            });
         };
         self.begin_step(Step {
             how,
@@ -153,16 +160,16 @@ impl<D: Debuggee> Session<D> {
         self.state = State::Running;
     }
 
-    /// Goes on with a step that Windows refused after it had left own code.
-    fn repeat_step(&mut self, how: How) -> Result<(), Refused> {
-        let refused = self.refused_step.take_if(|step| step.how == how);
-        let mut step = refused.ok_or(Refused::CannotStep)?;
+    /// Goes on with a step that Windows refused. It may have left own code, where
+    /// no new step can begin.
+    fn repeat_step(&mut self, mut step: Step) {
+        // A breakpoint set here since then has nothing to stop again.
+        step.has_moved = false;
         let goal = std::mem::replace(&mut step.goal, Goal::Walk);
         self.begin_step(step);
         if !matches!(goal, Goal::Walk) {
             self.run_to(goal);
         }
-        Ok(())
     }
 
     /// Nothing when the last step stopped the program or there was none.
@@ -234,7 +241,7 @@ impl<D: Debuggee> Session<D> {
     fn pass_call(&mut self, from: Registers, call: &Skipped) -> Result<(), DebuggeeError> {
         let back = Goal::Return {
             at: Address(from.instruction.0.wrapping_add(call.length)),
-            stack: Address(from.stack.0.wrapping_sub(call.pushes)),
+            stack: from.stack,
         };
         let enters = self.step.as_ref().is_some_and(|step| step.how == How::Into);
         if !(enters && call.is_call) {
@@ -276,11 +283,16 @@ impl<D: Debuggee> Session<D> {
         if !self.run_instruction()? {
             return Ok(());
         }
-        let Some(thread) = self.step.as_ref().map(|step| step.thread) else {
+        let Some(step) = &self.step else {
             return Ok(());
         };
+        let (thread, procedure) = (step.thread, step.procedure);
         match self.debuggee.registers(thread) {
-            Ok(registers) if self.walker().follows_call(registers.instruction) => {
+            Ok(registers)
+                if self
+                    .walker()
+                    .follows_call_of(procedure, registers.instruction) =>
+            {
                 self.leave_procedure(registers);
             }
             Ok(_) => {}
@@ -469,8 +481,6 @@ enum Kind {
 struct Skipped {
     length: u32,
     is_call: bool,
-    /// How much it leaves on the stack.
-    pushes: u32,
 }
 
 /// Skips calls, copying of whole blocks, which the processor would report once
@@ -482,17 +492,10 @@ fn classify(code: [u8; 7]) -> Kind {
         (0xe8, _) => Kind::Skipped(Skipped {
             length: 5,
             is_call: true,
-            pushes: 0,
-        }),
-        (0x9c, _) => Kind::Skipped(Skipped {
-            length: 1,
-            is_call: false,
-            pushes: 4,
         }),
         (0xf2 | 0xf3, 0xa4..=0xa7 | 0xaa..=0xaf) => Kind::Skipped(Skipped {
             length: 2,
             is_call: false,
-            pushes: 0,
         }),
         (0xff, target) if target & 0x38 == 0x10 => {
             let (mode, register) = (target >> 6, target & 7);
@@ -507,7 +510,6 @@ fn classify(code: [u8; 7]) -> Kind {
             Kind::Skipped(Skipped {
                 length: 2 + u32::from(has_index) + distance,
                 is_call: true,
-                pushes: 0,
             })
         }
         _ => Kind::Other,
@@ -540,7 +542,6 @@ mod tests {
             let call = Skipped {
                 length,
                 is_call: true,
-                pushes: 0,
             };
             assert_eq!(classify(bytes), Kind::Skipped(call), "{code:x?}");
         }

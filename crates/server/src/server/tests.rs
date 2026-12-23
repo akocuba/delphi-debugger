@@ -290,6 +290,39 @@ fn nobody_reads_that_a_standing_program_has_gone_on() {
     scene.finish();
 }
 
+#[test]
+fn an_agent_that_lets_the_program_go_reads_that_it_did() {
+    let mut scene = Scene::new();
+    scene.stop();
+    plan(Call::ContinueEvent, 0, u32::MAX);
+    scene.advance_until("resuming", |server| server.missed.is_some());
+    ask(&mut scene, "pause", &json!({}));
+    plan(Call::ContinueEvent, 0, 0);
+    let resumed = ask(&mut scene, "continue", &json!({}));
+    assert!(!resumed.contains("sam ruszył"), "{resumed}");
+    scene.go();
+    scene.stop();
+    ask(&mut scene, "wait", &json!({}));
+    let wait = scene.answer();
+    assert!(wait.contains("więc stał dalej"), "{wait}");
+    scene.finish();
+}
+
+#[test]
+fn a_program_that_goes_on_late_tells_when() {
+    let mut scene = Scene::new();
+    scene.stop();
+    plan(Call::ContinueEvent, 0, u32::MAX);
+    scene.advance_until("resuming", |server| server.missed.is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    plan(Call::ContinueEvent, 0, 0);
+    scene.advance_until("running", Server::is_program_running);
+    ask(&mut scene, "wait", &json!({}));
+    let wait = scene.answer();
+    assert!(wait.contains("ruszył sam dopiero po"), "{wait}");
+    scene.finish();
+}
+
 /// The step was asked before the pause, so its answer notices nothing.
 #[test]
 fn a_pause_in_a_waiting_step_keeps_its_promise() {

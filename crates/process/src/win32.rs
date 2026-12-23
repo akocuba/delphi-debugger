@@ -322,7 +322,7 @@ pub fn read_memory(process: &Handle, at: u32, into: &mut [u8]) -> Result<(), Deb
 }
 
 /// Replaces one byte of code.
-pub fn write_code(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeError> {
+pub fn write_byte(process: &Handle, at: u32, byte: u8) -> Result<(), DebuggeeError> {
     #[cfg(any(test, feature = "faults"))]
     faults::fail_on_demand(faults::Call::WriteCode)?;
     let target = at as usize as *const c_void;

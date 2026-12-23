@@ -52,7 +52,7 @@ fn call(from: u32, to: u32) -> [u8; 5] {
 }
 
 /// Calls in the code: `Compare` calls itself in line 11 and `Sort` in line 12,
-/// and has `pushfd` and a return in line 11,
+/// and has a return in line 11,
 /// `Sort` calls `Compare` through a register. The others call as named.
 fn read_code() -> Vec<u8> {
     let mut code = vec![0x90; 0x100];
@@ -66,7 +66,6 @@ fn read_code() -> Vec<u8> {
         }
     }
     put(at(COMPARE, 4), &call(at(COMPARE, 4), at(COMPARE, 0)));
-    put(at(COMPARE, 0xb), &[0x9c]);
     put(at(COMPARE, 0xe), &[0xc3]);
     put(at(COMPARE, 0x1f), &[0xc3]);
     put(at(COMPARE, 0x10), &call(at(COMPARE, 0x10), at(SORT, 0)));
@@ -611,29 +610,19 @@ fn the_end_of_a_recursive_call_leads_to_the_line_of_the_call() {
     }
 }
 
-/// `finally` ends with a return that only jumps.
+/// `finally` ends with a return that only jumps, here behind a call of another
+/// procedure.
 #[test]
 fn a_return_inside_the_procedure_does_not_end_the_step() {
     let mut scene = Scene::in_compare(11);
     scene.log.borrow_mut().registers = registers(at(COMPARE, 0xe), STACK, FRAME);
     scene.session.step(How::Over).unwrap();
-    scene.lead(&[(at(COMPARE, 0xd), STACK), (at(COMPARE, 0x10), STACK)]);
+    scene.lead(&[(at(COMPARE, 0x15), STACK), (at(COMPARE, 0x10), STACK)]);
     scene.turn();
     assert_eq!((scene.line(), scene.note()), (12, None));
-}
-
-/// The flag of a single instruction must not get into the flags it saves.
-#[test]
-fn the_flags_are_saved_while_the_program_runs() {
-    let mut scene = Scene::in_compare(11);
-    scene.log.borrow_mut().registers = registers(at(COMPARE, 0xb), STACK, FRAME);
-    scene.session.step(How::Over).unwrap();
-    scene.turn();
-    assert_eq!(scene.log.borrow().calls, ["resume"]);
-    scene.lead(&[(at(COMPARE, 0x10), STACK - 4)]);
-    scene.hit(OWN, at(COMPARE, 0xc), STACK - 4);
-    scene.turn();
-    assert_eq!(scene.line(), 12);
+    let is_return = matches!(scene.session.state(), State::Stopped(stop)
+        if matches!(stop.reason, StopReason::Step { is_return: true, .. }));
+    assert!(!is_return);
 }
 
 #[test]
@@ -674,6 +663,21 @@ fn out_finds_a_certain_caller_far_away() {
     assert_eq!(scene.line(), 31);
 }
 
+/// The thread already stands in the procedure that the step enters.
+#[test]
+fn an_entry_refused_by_windows_can_be_repeated() {
+    let mut scene = Scene::in_compare(11);
+    scene.log.borrow_mut().broken_trap = Some(Address(at(COMPARE, 3)));
+    scene.session.step(How::Into).unwrap();
+    scene.lead(&[(at(COMPARE, 4), STACK), (at(COMPARE, 0), STACK - 4)]);
+    scene.turn();
+    assert!(matches!(scene.note(), Some(StepNote::Refused(_))));
+    scene.log.borrow_mut().broken_trap = None;
+    scene.session.step(How::Into).unwrap();
+    scene.hit(OWN, at(COMPARE, 3), STACK - 0x20);
+    assert_eq!((scene.line(), scene.note()), (11, None));
+}
+
 /// Windows refuses when the thread is already in the library.
 #[test]
 fn a_step_refused_in_a_library_can_be_repeated() {
@@ -691,8 +695,13 @@ fn a_step_refused_in_a_library_can_be_repeated() {
         assert_eq!(scene.line(), 12);
         assert!(scene.has_no_traps());
         // Another kind of step cannot begin in a library.
-        assert_eq!(scene.session.step(How::Over), Err(Refused::CannotStep));
+        let other = Err(Refused::OtherStep(How::Into));
+        assert_eq!(scene.session.step(How::Over), other);
         scene.log.borrow_mut().broken_trap = None;
+        // A refused `resume` leaves the program where the step ended.
+        scene.log.borrow_mut().refused_resumes = 1;
+        assert!(scene.session.resume(false).is_err());
+        assert_eq!(scene.session.step(How::Over), other);
         scene.session.step(How::Into).unwrap();
         assert_eq!(*scene.session.state(), State::Running);
         scene.lead(&[(at(COMPARE, 4), STACK)]);

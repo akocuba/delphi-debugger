@@ -39,7 +39,7 @@ Zmieniony bajt kodu, który realizuje **Breakpoint** lub krok. Jeden **Breakpoin
 _Unikaj_: breakpoint, 0xCC w rozmowie z użytkownikiem
 
 **Zapis zatrzymania** (`snapshot`):
-**Stos** i zmienne najbliższych procedur ze źródłami zachowane, gdy nikt nie zapytał o **Zatrzymanie** i **Program** wznowiono.
+Powód zatrzymania, **Stos** i zmienne najbliższych procedur ze źródłami zachowane, gdy nikt nie zapytał o **Zatrzymanie** i **Program** wznowiono.
 _Unikaj_: log, zrzut pamięci
 
 **Pauza** (`Pause`):

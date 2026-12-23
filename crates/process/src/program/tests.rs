@@ -536,6 +536,29 @@ fn a_refused_step_runs_nothing_and_can_be_repeated() {
     }
 }
 
+/// The program would get an exception after `popfd` that it does not expect.
+#[test]
+fn the_flag_of_a_step_does_not_get_into_saved_flags() {
+    let mut sample = Sample::new("go");
+    let (mut program, at) = attach(&sample);
+    // `pushfd` and `popfd` instead of the instruction in the line.
+    for (at, byte) in (at.0..).zip([SAVE_FLAGS, 0x9d, 0x90]) {
+        win32::write_byte(&program.process, at, byte).unwrap();
+    }
+    program.insert_trap(at).unwrap();
+    sample.go();
+    wait_for_hit(&mut program);
+    step(&mut program);
+    assert_eq!(read_place(&program).0, at.0 + 1);
+    let thread = ThreadId(program.owed.as_ref().unwrap().thread);
+    let stack = program.registers(thread).unwrap().stack;
+    let mut saved = [0; 4];
+    program.read(stack, &mut saved).unwrap();
+    let saved = u32::from_le_bytes(saved);
+    // The second bit is always set.
+    assert_eq!(saved & (STEP_FLAG | 2), 2, "{saved:#x}");
+}
+
 #[test]
 fn others_stand_while_one_thread_steps() {
     let mut sample = Sample::new("threads");

@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, LineError,
-    Named, Nearest, Reason, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId, Value,
-    Variables,
+    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How,
+    LineError, Named, Nearest, Reason, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
+    Value, Variables,
 };
 use symbols::SymbolsError;
 
@@ -106,6 +106,17 @@ pub fn describe_refusal(refused: &Refused) -> String {
              linii, którą chcesz zobaczyć, i wywołaj continue."
                 .to_owned()
         }
+        Refused::OtherStep(how) => {
+            let how = match how {
+                How::Over => "over",
+                How::Into => "into",
+                How::Out => "out",
+            };
+            format!(
+                "Poprzedni krok się nie dokończył i program stoi w bibliotece. Powtórz step z \
+                 how: {how} albo wywołaj continue."
+            )
+        }
         Refused::NoSource => "Na stosie nie ma procedury z informacjami o liniach.".to_owned(),
         Refused::NoSuchFrame(count) => {
             format!("Nie ma takiej ramki. Ramki na stosie mają numery od 1 do {count}.")
@@ -158,7 +169,7 @@ pub fn describe_nearest(nearest: Option<&Nearest>) -> String {
 pub fn describe_step_note(note: &StepNote) -> String {
     match note {
         StepNote::Refused(error) => format!(
-            "Krok się nie dokończył, można go powtórzyć. {}",
+            "Krok się nie dokończył, można go powtórzyć z tym samym how. {}",
             describe_system_error(error)
         ),
         StepNote::NotEntered => "Linia wywołała tylko procedury bez źródeł. Jeśli któraś z nich \

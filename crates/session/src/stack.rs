@@ -299,6 +299,15 @@ impl Walker<'_> {
         self.read_call(at).is_some()
     }
 
+    /// Whether the call before this place may have called the procedure.
+    pub fn follows_call_of(&self, procedure: Rva, at: Address) -> bool {
+        match self.read_call(at) {
+            Some(CallKind::Direct(target)) => target == self.to_address(procedure),
+            Some(CallKind::Indirect) => true,
+            None => false,
+        }
+    }
+
     fn is_at_return(&self, now: Registers) -> bool {
         let mut code = [0];
         self.memory.read(now.instruction, &mut code).is_ok()

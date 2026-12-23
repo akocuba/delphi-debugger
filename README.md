@@ -40,7 +40,7 @@ Klient MCP uruchamia serwer z argumentami:
 | `step` | krok od breakpointu lub poprzedniego kroku: `over` do następnej linii, `into` także do naszej procedury wywołanej wprost z tej linii, `out` do naszej procedury, która wywołała bieżącą |
 | `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
 | `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. `thread` wybiera inny wątek |
-| `variables` | zmienne procedury i jej modułu. `frame` to numer ze `stack`, bez niego najbliższa procedura ze źródłem |
+| `variables` | zmienne procedury i jej modułu. `frame` to numer ze `stack` wywołanego bez `thread`, a gdy go nie ma, najbliższa procedura ze źródłem |
 | `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu |
 | `end` | kończy sesję |
 
@@ -52,10 +52,10 @@ Klient MCP uruchamia serwer z argumentami:
 - **Stos mówi, czego nie wie.** Procedury bibliotek często nie zostawiają śladu, po którym widać, kto je wywołał. Debugger szuka wtedy pasującego wywołania w pamięci stosu. Znalezione ma dopisek „prawdopodobne”, a miejsce, w którym coś mogło zniknąć, jest oznaczone jako luka.
 - **Błąd z okienkiem też zostaje na liście.** Zanim program pokaże komunikat, procedura z błędem zniknie ze stosu. Dlatego debugger zapisuje pięć ostatnich wyjątków w chwili zgłoszenia: klasę, tekst i najbliższą naszą linię. Podaje je `status` w każdej chwili, a `pause`, `wait` i `step` po zatrzymaniu lub końcu programu.
 - **Wyjątek zatrzymuje program tylko na życzenie**, bo wiele z nich program sam obsługuje. Zawsze zatrzymuje dopiero taki, którego program nie obsłużył. `stop_on_exception` pomija wyjątki, które nie mają na stosie naszej linii. Główny blok w `.dpr` się nie liczy, gdy między nim a wyjątkiem jest Windows, bo leży pod każdym kliknięciem.
-- **Długi krok nie blokuje programu.** `step` czeka na wynik do 5 s. Linia, która otwiera okno, skończy się dopiero po jego zamknięciu, więc odpowiedź mówi, że krok trwa. Można wtedy klikać i pytać przez `wait`, a `pause` odwołuje krok. Wyjątkiem jest długa pętla bez wywołań zapisana w jednej linii: debugger wykonuje ją instrukcja po instrukcji i na ten czas trzyma pozostałe wątki. Lepiej ustawić breakpoint za nią i wywołać `continue`.
+- **Długi krok nie blokuje programu.** `step` czeka na wynik do 5 s. Linia, która otwiera okno, skończy się dopiero po jego zamknięciu, więc odpowiedź mówi, że krok trwa. Można wtedy klikać i pytać przez `wait`, a `pause` odwołuje krok. Wyjątkiem jest długa pętla bez wywołań zapisana w jednej linii: debugger wykonuje ją instrukcja po instrukcji i na ten czas trzyma pozostałe wątki, choć odpowiedź mówi, że program działa. Limit 60 s tego nie przerywa, a pętla, która czeka na inny wątek, sama się nie skończy. Pomaga `pause`. Lepiej ustawić breakpoint za nią i wywołać `continue`.
 - **Krok kończy się w swoim wywołaniu i wątku.** Głębsze wywołania tej samej procedury i inne wątki go nie kończą. Wcześniej kończy go breakpoint w dowolnym wątku, także w tej samej linii przy następnym obrocie pętli, wyjątek w tym samym wątku, także obsłużony, i wyjątek nieobsłużony w każdym. Obsłużone wyjątki innych wątków są tylko wymienione w odpowiedzi.
 - **`into` nie wchodzi do naszego kodu przez bibliotekę**, na przykład przez `Sort`. Odpowiedź o tym przypomina, a w takiej procedurze trzeba ustawić breakpoint.
-- **`out` przy luce na stosie** czeka u wszystkich możliwych naszych wołających i staje u tego, do którego program naprawdę wróci. Gdy na stosie nie ma naszego wołającego, program działa dalej. Procedurę wywołaną wprost przez Windows krok opuszcza od razu, bez czekania na jej koniec.
+- **`out` przy luce na stosie** czeka u wszystkich możliwych naszych wołających i staje u tego, do którego program naprawdę wróci. Gdy na stosie nie ma naszego wołającego, program działa dalej. Jeśli na stosie nie ma też pewnej procedury biblioteki, bo procedurę wywołał wprost Windows, krok kończy się od razu, bez czekania na jej koniec.
 - **Lista wyjątków jest pełna od Windows 10.** W starszym może zabraknąć wyjątku zgłoszonego dokładnie w chwili pauzy lub przechodzenia breakpointu.
 - **Tekst wyjątku pochodzi z programu**, więc może zawierać dane użytkownika. Nie ma go w części „Do raportu”.
 - **Pauza pokazuje główny wątek**, bo to on obsługuje okna. Pod stosem są inne wątki z naszym kodem.

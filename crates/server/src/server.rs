@@ -144,8 +144,19 @@ struct Watch {
 struct Missed {
     record: String,
     since: Instant,
-    /// Unknown until Windows lets the program go.
-    stood: Option<Duration>,
+    /// How long it stood before the record was made.
+    stood: Duration,
+    outcome: Outcome,
+}
+
+/// What came of letting the program go without being asked.
+enum Outcome {
+    /// Windows refuses. The server tries again.
+    Refused,
+    /// After this time, counted from the stop.
+    WentOn(Duration),
+    /// The agent was faster and has decided what to do.
+    Stayed,
 }
 
 struct Waiting {
@@ -260,9 +271,10 @@ impl Server {
     fn mention_missed(&self) -> &'static str {
         match &self.missed {
             None => "",
-            Some(Missed { stood: None, .. }) => {
-                "\nProgram miał sam ruszyć, ale Windows odmówił. Zapis odda wait."
-            }
+            Some(Missed {
+                outcome: Outcome::Refused | Outcome::Stayed,
+                ..
+            }) => "\nProgram miał sam ruszyć, ale Windows odmówił. Zapis odda wait.",
             Some(_) => "\nProgram wcześniej stał i sam ruszył. Zapis odda wait.",
         }
     }
@@ -374,6 +386,7 @@ impl Server {
         let session = self.require_session()?;
         let resumed = session.resume(stop_on_exception);
         let is_resuming = session.is_resuming();
+        self.settle_missed(|_| Outcome::Stayed);
         self.note_running();
         match resumed {
             Ok(()) if stop_on_exception => {
@@ -393,6 +406,9 @@ impl Server {
         let session = self.require_session()?;
         let was_running = *session.state() == State::Running;
         let paused = session.pause().map(|_| ());
+        if paused.is_ok() {
+            self.settle_missed(|_| Outcome::Stayed);
+        }
         // Also after an error: a breakpoint may have been faster.
         if was_running {
             self.note_stop();
@@ -444,8 +460,14 @@ impl Server {
             return;
         }
         self.stop = None;
-        if let Some(missed) = &mut self.missed {
-            missed.stood.get_or_insert(missed.since.elapsed());
+    }
+
+    /// Told apart, because the agent should know who let the program go.
+    fn settle_missed(&mut self, settle: impl Fn(&Missed) -> Outcome) {
+        if let Some(missed) = &mut self.missed
+            && matches!(missed.outcome, Outcome::Refused)
+        {
+            missed.outcome = settle(missed);
         }
     }
 
@@ -474,6 +496,7 @@ impl Server {
         begun.map_err(|refused| text::describe_refusal(&refused))?;
         // It may stand again at once, because Windows has refused.
         self.stop = None;
+        self.settle_missed(|_| Outcome::Stayed);
         self.note_running();
         self.note_stop();
         self.waiting = Some(Waiting {
@@ -541,6 +564,9 @@ impl Server {
             Some(opened) if opened.session.is_resuming() => {
                 // The session keeps the reason.
                 let _ = opened.session.retry_resume();
+                if self.is_program_running() {
+                    self.settle_missed(|missed| Outcome::WentOn(missed.since.elapsed()));
+                }
                 self.note_running();
             }
             _ => self.resume_unattended(),
@@ -622,8 +648,12 @@ impl Server {
         self.missed = Some(Missed {
             record,
             since,
-            stood: None,
+            stood: since.elapsed(),
+            outcome: Outcome::Refused,
         });
+        if self.is_program_running() {
+            self.settle_missed(|missed| Outcome::WentOn(missed.stood));
+        }
         self.note_running();
     }
 
@@ -631,10 +661,14 @@ impl Server {
     fn describe_missed(&self, missed: &Missed) -> String {
         let session = self.session();
         let is_resuming = session.is_some_and(Session::is_resuming);
-        let outcome = match missed.stood {
-            Some(_) => "został wznowiony",
-            None if is_resuming => "powinien ruszyć, ale Windows na razie odmawia",
-            None => "miał sam ruszyć, ale Windows odmówił, więc stał dalej",
+        let outcome = match missed.outcome {
+            Outcome::WentOn(after) if after > missed.stood => format!(
+                "ruszył sam dopiero po {} od zatrzymania, bo Windows odmawiał",
+                text::describe_time(after)
+            ),
+            Outcome::WentOn(_) => "został wznowiony".to_owned(),
+            _ if is_resuming => "powinien ruszyć, ale Windows na razie odmawia".to_owned(),
+            _ => "miał sam ruszyć, ale Windows odmówił, więc stał dalej".to_owned(),
         };
         let is_over = session.is_none_or(|session| matches!(session.state(), State::Ended(_)));
         let breakpoints = match session.is_some_and(Session::is_silenced) {
@@ -645,7 +679,7 @@ impl Server {
         format!(
             "Program stał {} bez żadnego pytania i {outcome}. Zapis z tego zatrzymania, \
              zmienne z najwyżej {RECORDED_FRAMES} procedur ze źródłami:\n{}\n{breakpoints}",
-            text::describe_time(missed.stood.unwrap_or_else(|| missed.since.elapsed())),
+            text::describe_time(missed.stood),
             missed.record
         )
     }
