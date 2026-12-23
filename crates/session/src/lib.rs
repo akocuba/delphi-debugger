@@ -18,7 +18,7 @@ pub use values::{Address, Memory, Reason, Unreadable, Value};
 
 use exceptions::Exceptions;
 use stack::{OwnFilter, Walker};
-use step::Step;
+use step::ActiveStep;
 use symbols::{Rva, Storage, VariableInfo};
 use values::Place;
 
@@ -164,11 +164,11 @@ pub struct Session<D> {
     exceptions: Exceptions,
     /// Whether exceptions that the program may handle stop it as well.
     stops_on_exceptions: bool,
-    step: Option<Step>,
+    step: Option<ActiveStep>,
     /// How the last step ended if it has not stopped the program.
     unstopped_step: Option<StepProgress>,
     /// What the last stop is about, if Windows refused to go on with a step.
-    refused_step: Option<Step>,
+    refused_step: Option<ActiveStep>,
     /// The program should run but Windows refused to let it.
     resuming: bool,
     /// Why the last attempt to move the program failed.
@@ -401,7 +401,7 @@ impl<D: Debuggee> Session<D> {
             if self.state != State::Running {
                 break;
             }
-            if self.step.as_ref().is_some_and(Step::is_walking) {
+            if self.step.as_ref().is_some_and(ActiveStep::is_walking) {
                 self.stop(StopReason::Pause);
                 break;
             }
@@ -419,7 +419,7 @@ impl<D: Debuggee> Session<D> {
     /// Handles at most one event. Call it repeatedly while the program runs.
     pub fn turn(&mut self, wait: Duration) -> Result<&State, Refused> {
         if matches!(self.state, State::Running | State::Closing) {
-            let handled = match self.step.as_ref().is_some_and(Step::is_walking) {
+            let handled = match self.step.as_ref().is_some_and(ActiveStep::is_walking) {
                 true => self.walk(wait),
                 false => self.wait_for_event(wait),
             };
@@ -660,7 +660,11 @@ impl<D: Debuggee> Session<D> {
     /// Several breakpoints may share an address, a trap is there only once.
     fn trap_places(&self) -> BTreeSet<Address> {
         let places = self.breakpoints.iter().flat_map(|b| &b.places);
-        let own = self.step.as_ref().map(Step::traps).unwrap_or_default();
+        let own = self
+            .step
+            .as_ref()
+            .map(ActiveStep::traps)
+            .unwrap_or_default();
         places.copied().chain(own).collect()
     }
 

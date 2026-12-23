@@ -46,7 +46,7 @@ pub enum StepProgress {
 }
 
 #[derive(Clone)]
-pub(crate) struct Step {
+pub(crate) struct ActiveStep {
     how: How,
     pub thread: ThreadId,
     /// Where the thread stood, and whether that address follows a call.
@@ -88,7 +88,7 @@ impl Goal {
     }
 }
 
-impl Step {
+impl ActiveStep {
     pub fn traps(&self) -> Vec<Address> {
         self.goal.traps()
     }
@@ -133,7 +133,7 @@ impl<D: Debuggee> Session<D> {
                 None => Refused::CannotStep,
             });
         };
-        self.begin_step(Step {
+        self.begin_step(ActiveStep {
             how,
             thread,
             start: (registers.instruction, is_return),
@@ -151,7 +151,7 @@ impl<D: Debuggee> Session<D> {
         Ok(())
     }
 
-    fn begin_step(&mut self, step: Step) {
+    fn begin_step(&mut self, step: ActiveStep) {
         self.step = Some(step);
         self.refused_step = None;
         self.unstopped_step = None;
@@ -162,7 +162,7 @@ impl<D: Debuggee> Session<D> {
 
     /// Goes on with a step that Windows refused. It may have left own code, where
     /// no new step can begin.
-    fn repeat_step(&mut self, mut step: Step) {
+    fn repeat_step(&mut self, mut step: ActiveStep) {
         // A breakpoint set here since then has nothing to stop again.
         step.has_moved = false;
         let goal = std::mem::replace(&mut step.goal, Goal::Walk);
@@ -176,7 +176,7 @@ impl<D: Debuggee> Session<D> {
     pub fn step_progress(&self) -> Option<StepProgress> {
         self.step
             .as_ref()
-            .map(Step::progress)
+            .map(ActiveStep::progress)
             .or(self.unstopped_step)
     }
 
@@ -397,7 +397,11 @@ impl<D: Debuggee> Session<D> {
     }
 
     fn walk_on(&mut self) {
-        let places = self.step.as_ref().map(Step::traps).unwrap_or_default();
+        let places = self
+            .step
+            .as_ref()
+            .map(ActiveStep::traps)
+            .unwrap_or_default();
         if let Some(step) = &mut self.step {
             step.goal = Goal::Walk;
         }
@@ -483,8 +487,8 @@ struct Skipped {
     is_call: bool,
 }
 
-/// Skips calls, copying of whole blocks, which the processor would report once
-/// for every element, and `pushfd`, which would save the flag of the step.
+/// Skips calls and copying of whole blocks, which the processor reports once
+/// for every element.
 fn classify(code: [u8; 7]) -> Kind {
     let [first, second, third, ..] = code;
     match (first, second) {

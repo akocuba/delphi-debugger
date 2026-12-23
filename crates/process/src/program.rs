@@ -81,7 +81,7 @@ struct Owed {
 }
 
 /// One instruction that a thread should run.
-struct Step {
+struct SingleStep {
     /// Where the instruction is.
     from: u32,
     /// The flag was taken back in time. The step stays known, because a
@@ -122,7 +122,7 @@ pub struct WindowsProgram {
     unreported: Option<Raised>,
     /// Threads told to stop after one instruction. A flag left behind would
     /// end the program once nobody debugs it.
-    steps: BTreeMap<u32, Step>,
+    steps: BTreeMap<u32, SingleStep>,
     exit_code: Option<u32>,
 }
 
@@ -403,7 +403,7 @@ impl WindowsProgram {
             false => context.EFlags & !STEP_FLAG,
         };
         if on {
-            let begun = Step {
+            let begun = SingleStep {
                 from: context.Eip,
                 is_cancelled: false,
             };

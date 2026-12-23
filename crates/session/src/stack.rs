@@ -72,14 +72,14 @@ enum CallKind {
 
 /// A call together with what is needed to find the next one.
 #[derive(Clone)]
-struct Step {
+struct WalkedCall {
     call: Call,
     procedure: Option<ProcedureInfo>,
     /// The current frame belongs to this procedure.
     owns_frame: bool,
 }
 
-impl Step {
+impl WalkedCall {
     fn own_frame(&mut self, walker: &Walker, frame: Address) {
         self.owns_frame = walker.has_frame(self);
         self.call.frame = self.owns_frame.then_some(frame);
@@ -90,7 +90,7 @@ impl Step {
 struct Found {
     /// Where its return address lies.
     slot: Address,
-    caller: Step,
+    caller: WalkedCall,
     /// The next frame, if it is known.
     frame: Option<Address>,
 }
@@ -317,7 +317,7 @@ impl Walker<'_> {
                 .is_some_and(|back| self.follows_call(back))
     }
 
-    fn describe(&self, at: Address, is_return: bool) -> Step {
+    fn describe(&self, at: Address, is_return: bool) -> WalkedCall {
         // The line of a call is the one the return address has just left.
         let inside = at.0.wrapping_sub(u32::from(is_return));
         let at = Rva(inside.wrapping_sub(self.base.0));
@@ -327,7 +327,7 @@ impl Walker<'_> {
             (None, Some(procedure)) => Code::Library(procedure.name.clone()),
             (None, None) => Code::System,
         };
-        Step {
+        WalkedCall {
             call: Call {
                 code,
                 is_certain: true,
@@ -342,17 +342,17 @@ impl Walker<'_> {
     }
 
     /// Whether the frame of this procedure exists at the place it is in.
-    fn has_frame(&self, step: &Step) -> bool {
-        let Some(procedure) = &step.procedure else {
+    fn has_frame(&self, walked: &WalkedCall) -> bool {
+        let Some(procedure) = &walked.procedure else {
             return false;
         };
-        match step.call.code {
+        match walked.call.code {
             Code::Own(_) => {
-                let scope = self.symbols.scope_at(step.call.at);
+                let scope = self.symbols.scope_at(walked.call.at);
                 scope.is_some_and(|scope| scope.frame_ready)
             }
             // The frame is ready after the first three bytes.
-            _ => procedure.builds_frame && step.call.at.0 >= procedure.start.0.saturating_add(3),
+            _ => procedure.builds_frame && walked.call.at.0 >= procedure.start.0.saturating_add(3),
         }
     }
 
@@ -360,7 +360,12 @@ impl Walker<'_> {
     /// whose call leads here wins. An indirect call may lead anywhere, so it
     /// only counts when there is no better one. `frame` is the next frame, if it
     /// is known.
-    fn find_caller(&self, callee: &Step, from: Address, frame: Option<Address>) -> Option<Found> {
+    fn find_caller(
+        &self,
+        callee: &WalkedCall,
+        from: Address,
+        frame: Option<Address>,
+    ) -> Option<Found> {
         let to = frame.unwrap_or(offset(from, SEARCH_LIMIT));
         let mut indirect = None;
         for (slot, back) in self.read_words(from, to) {
@@ -438,7 +443,7 @@ impl Walker<'_> {
     /// Finds the frame of a procedure when the frame register does not lead to
     /// it: an older frame address followed by a return address behind a call of
     /// this procedure. Only a direct call proves it.
-    fn find_frame(&self, owner: &Step, from: Address) -> Option<(Address, bool)> {
+    fn find_frame(&self, owner: &WalkedCall, from: Address) -> Option<(Address, bool)> {
         let words = self.read_words(from, offset(from, SEARCH_LIMIT));
         words.windows(2).find_map(|pair| {
             let [(at, older), (_, back)] = pair else {
@@ -486,7 +491,7 @@ impl Walker<'_> {
 
     /// A procedure with a frame must own the next one. Whoever called the owner
     /// must have called this procedure.
-    fn fits_frame(&self, caller: &Step, frame: Address) -> bool {
+    fn fits_frame(&self, caller: &WalkedCall, frame: Address) -> bool {
         if !self.has_frame(caller) {
             return true;
         }
@@ -500,7 +505,7 @@ impl Walker<'_> {
         }
     }
 
-    fn can_lead_to(&self, call: CallKind, callee: &Step) -> bool {
+    fn can_lead_to(&self, call: CallKind, callee: &WalkedCall) -> bool {
         match (call, &callee.procedure) {
             (CallKind::Indirect, _) => true,
             (CallKind::Direct(target), Some(procedure)) => {
