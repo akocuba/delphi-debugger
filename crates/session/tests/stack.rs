@@ -93,6 +93,16 @@ impl Scene {
         }
     }
 
+    /// Whether the bytes before this place in the program may be a call.
+    fn looks_like_a_return(&self, at: u32) -> bool {
+        let is_code = (CODE + 7..CODE + 0x100).contains(&at);
+        is_code && {
+            let code = self.memory.get(at - 7, 7).unwrap();
+            let is_indirect = |start: usize| code[start] == 0xff && code[start + 1] & 0x38 == 0x10;
+            code[2] == 0xe8 || [0, 1, 3, 4, 5].into_iter().any(is_indirect)
+        }
+    }
+
     fn push(&mut self, word: u32) -> u32 {
         self.memory.put_word(self.slot, word);
         self.slot += 4;
@@ -285,6 +295,47 @@ fn a_stack_without_a_known_end_does_not_look_complete() {
     assert!(matches!(stack.end, StackEnd::Broken(_)));
 }
 
+/// Windows has refused to read the page with the way back to `Close`.
+#[test]
+fn an_unreadable_part_of_the_stack_does_not_look_empty() {
+    let mut scene = Scene::new();
+    scene.memory.put(TOP + 0x1000, &[0; 0x2000]);
+    let back = scene.call(CLOSE, Some(start_of(IMPORT)));
+    scene.memory.put_word(TOP + 0x1004, back);
+    let (session, log) = scene.look(SYSTEM + 0x20, TOP + 0x800);
+    log.borrow_mut().refused_page = Some(TOP + 0x1000);
+    let stack = session.stack(None).unwrap();
+    assert!(matches!(stack.end, StackEnd::Broken(_)), "{stack:?}");
+}
+
+/// Something has written over the register that `Compare` keeps for `Count`.
+/// The way back is whole, so the frame of `Count` can still be found.
+#[test]
+fn finds_the_frame_of_a_caller_whose_saved_register_was_overwritten() {
+    // The last two lead to a word that is no frame and to a frame on the stack
+    // of another thread.
+    for number in [5, 0x4141_4141, TOP + 0xc, TOP + 0x8000] {
+        let mut scene = Scene::new();
+        let back_to_count = scene.call(COUNT, Some(start_of(COMPARE)));
+        let back_to_close = scene.call(CLOSE, Some(start_of(COUNT)));
+        scene.memory.put(TOP + 0x8000, &[0; 0x100]);
+        scene.memory.put_word(TOP + 0x8004, back_to_close);
+        let compare = scene.push(number);
+        scene.push(back_to_count);
+        scene.push(33);
+        scene.push(0);
+        let count = scene.push(0);
+        scene.push(back_to_close);
+        let close = scene.push_last_frames();
+        scene.memory.put_word(count, close);
+        let (session, _) = scene.look(start_of(COMPARE) + 3, compare);
+        let calls = session.stack(None).unwrap().calls;
+        assert_eq!(calls.len(), 4, "{number:x}");
+        let count = session.variables(2).unwrap();
+        assert_eq!(count.locals[0].value, Value::Integer(33), "{number:x}");
+    }
+}
+
 /// Something has written over the frame of `Compare`.
 #[test]
 fn a_stack_overwritten_with_zeros_does_not_look_complete() {
@@ -337,9 +388,8 @@ struct Layout {
     /// Of `Compare`, where the thread stands.
     frame: u32,
     truth: Vec<Truth>,
-    /// A number in the register is by chance an address in the code of the
-    /// program. Behind bytes that look like a call nothing tells it from a way
-    /// back.
+    /// A number in the register is by chance an address behind bytes that look
+    /// like a call. Nothing tells it from a way back.
     has_false_return: bool,
     story: String,
 }
@@ -463,7 +513,7 @@ fn build_random_stack(dice: &mut Dice) -> Layout {
     }
     let mut has_false_return = false;
     for (place, number) in saved {
-        has_false_return |= number.is_some_and(|number| (CODE..CODE + 0x100).contains(&number));
+        has_false_return |= number.is_some_and(|number| scene.looks_like_a_return(number));
         let real = *frames.iter().find(|frame| **frame > place).unwrap();
         let number = number.unwrap_or(real);
         scene.memory.put_word(place, number);

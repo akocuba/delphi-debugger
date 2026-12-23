@@ -30,6 +30,8 @@ pub struct Log {
     pub refused_pauses: u32,
     pub refuses_registers: bool,
     pub refuses_ends: bool,
+    /// Memory from here to the end of its page cannot be read.
+    pub refused_page: Option<u32>,
     pub detached: Result<Option<u32>, DebuggeeError>,
 }
 
@@ -59,6 +61,7 @@ impl Default for Log {
             refused_pauses: 0,
             refuses_registers: false,
             refuses_ends: false,
+            refused_page: None,
             detached: Ok(None),
         }
     }
@@ -72,6 +75,10 @@ pub struct Script {
 
 impl Memory for Script {
     fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable> {
+        let refused = self.log.borrow().refused_page;
+        if refused.is_some_and(|page| at.0 < page + 0x1000 && page < at.0 + into.len() as u32) {
+            return Err(Unreadable(at));
+        }
         let data = self.memory.get(at.0, into.len()).ok_or(Unreadable(at))?;
         into.copy_from_slice(&data);
         Ok(())

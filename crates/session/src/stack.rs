@@ -521,8 +521,10 @@ impl Walker<'_> {
             if end > offset(from, SEARCH_LIMIT) {
                 return false;
             }
-            let mut words = self.read_words(from, end).into_iter();
-            words.all(|(_, back)| !self.is_in_program(back) || !self.follows_call(back))
+            let words = self.read_words(from, end);
+            let is_read = words.len() == ((end.0 - from.0) / 4) as usize;
+            let is_call = |back| self.is_in_program(back) && self.follows_call(back);
+            is_read && !words.into_iter().any(|(_, back)| is_call(back))
         })
     }
 
