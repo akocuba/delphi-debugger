@@ -15,6 +15,7 @@ const LARGE: u32 = 0x1000_0000;
 const LARGE_SIZE: u32 = 0x10_0000;
 const SMALL_SIZES: [u32; 10] = [16, 24, 32, 40, 48, 104, 256, 512, 1040, 2608];
 const BLOCKS_IN_POOL: u32 = 4;
+const SMALLEST_MEDIUM: u32 = 2864;
 
 pub struct DelphiHeap {
     pub memory: MemoryPieces,
@@ -39,8 +40,10 @@ impl Default for DelphiHeap {
             pools: BTreeMap::new(),
             large_blocks: 0,
         };
-        for kind in 0..SMALL_SIZES.len() {
-            heap.write_kind(kind, 0, 0);
+        for (kind, size) in SMALL_SIZES.into_iter().enumerate() {
+            let size = size << 16;
+            heap.memory.put(kind_at(kind), &[0; 32]);
+            heap.memory.put_word(kind_at(kind), size);
         }
         heap.write_medium();
         heap
@@ -84,10 +87,7 @@ impl DelphiHeap {
     /// Marks blocks of this size as being worked on by a stopped thread.
     pub fn lock(&mut self, size: u32) {
         let kind = SMALL_SIZES.iter().position(|room| size + 4 <= *room);
-        self.memory.put(
-            KINDS + 32 * u32::try_from(kind.unwrap_or(0)).unwrap_or(0),
-            &[1],
-        );
+        self.memory.put(kind_at(kind.unwrap_or(0)), &[1]);
     }
 
     fn allocate_small(&mut self, kind: usize) -> u32 {
@@ -141,14 +141,18 @@ impl DelphiHeap {
             self.write_pool(at);
             return;
         }
-        let kind = pool.kind;
+        let kind = kind_at(pool.kind);
         self.memory.put_word(at + 20, 0);
         self.pools.remove(&at);
-        self.write_kind(kind, 0, 0);
+        // Only the last pool is written there, and most of it stays.
+        if self.memory.word(kind + 24) == at {
+            self.memory.put_word(kind + 20, 0);
+        }
         self.free_medium(at);
     }
 
     fn allocate_medium(&mut self, whole: u32, flags: u32) -> u32 {
+        let whole = whole.max(SMALLEST_MEDIUM);
         let fits = |block: &(u32, u32, bool)| block.2 && block.1 >= whole;
         let Some(index) = self.medium.iter().position(fits) else {
             panic!("the test needs too much memory");
@@ -207,20 +211,22 @@ impl DelphiHeap {
         let Some(pool) = self.pools.get(&at) else {
             return;
         };
-        let kind = pool.kind;
-        let address = KINDS + 32 * u32::try_from(kind).unwrap_or(0);
-        self.memory.put_word(at, address);
+        let (kind, size) = (kind_at(pool.kind), SMALL_SIZES[pool.kind]);
+        self.memory.put_word(at, kind);
         self.memory.put_word(at + 16, pool.first_free);
         self.memory.put_word(at + 20, pool.in_use);
-        let next = at + 32 + SMALL_SIZES[kind] * pool.given_out;
-        self.write_kind(kind, next, at);
+        let next = at + 32 + size * pool.given_out;
+        let last = at + 32 + size * (BLOCKS_IN_POOL - 1);
+        let is_new = pool.given_out == 1 && pool.in_use == 1;
+        if is_new || self.memory.word(kind + 24) == at {
+            self.memory.put_word(kind, size << 16);
+            self.memory.put_word(kind + 16, next);
+            self.memory.put_word(kind + 20, last);
+            self.memory.put_word(kind + 24, at);
+        }
     }
+}
 
-    fn write_kind(&mut self, kind: usize, next: u32, pool: u32) {
-        let at = KINDS + 32 * u32::try_from(kind).unwrap_or(0);
-        self.memory.put_word(at, SMALL_SIZES[kind] << 16);
-        self.memory.put_word(at + 16, next);
-        self.memory.put_word(at + 20, next);
-        self.memory.put_word(at + 24, pool);
-    }
+fn kind_at(kind: usize) -> u32 {
+    KINDS + 32 * u32::try_from(kind).unwrap_or(0)
 }

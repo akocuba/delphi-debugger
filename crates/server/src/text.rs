@@ -5,9 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How, Life,
-    LineError, Named, Nearest, Reason, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
-    Value, Variables,
+    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How,
+    LineError, Nearest, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
 };
 use symbols::SymbolsError;
 
@@ -17,12 +16,9 @@ pub const TIED_TO_CLIENT: &str = "\nUwaga: gdy klient nagle zniknie, na przykła
     VS Code, Windows może zamknąć razem z nim debugger i program. Najpierw zakończ sesję \
     przez end.";
 const ELEVATION_REQUIRED: u32 = 740;
-/// A unit may have thousands of variables, an agent cannot read that many.
-const MOST_VARIABLES: usize = 100;
 /// Counted after calls without source have been joined.
 const MOST_ROWS: usize = 100;
 const MOST_THREADS: usize = 100;
-const UNCONFIRMED: &str = ", nie potwierdzono, że ta pamięć jest nadal zajęta";
 
 pub fn describe_symbols(error: SymbolsError) -> String {
     match error {
@@ -394,13 +390,12 @@ fn describe_foreign_calls(calls: &[Call]) -> String {
     }
 }
 
-/// Place and variables of one call.
-pub fn describe_call(variables: &Variables) -> String {
-    let doubt = match variables.is_certain {
+pub fn describe_call(place: &CodePlace, is_certain: bool) -> String {
+    let doubt = match is_certain {
         true => "",
         false => " (ramka prawdopodobna)",
     };
-    format!("{}{doubt}", describe_place(Some(&variables.place)))
+    format!("{}{doubt}", describe_place(Some(place)))
 }
 
 pub fn describe_breakpoint(breakpoint: &Breakpoint) -> String {
@@ -428,92 +423,6 @@ pub fn describe_ending(ending: Ending, lasted: Duration, hits: u32) -> String {
             describe_time(lasted)
         ),
         Ending::Detached => "Debugger jest odłączony, program działa dalej.".to_owned(),
-    }
-}
-
-pub fn describe_variables(variables: &Variables) -> String {
-    let mut text = String::new();
-    let locals = variables.locals.len().min(MOST_VARIABLES);
-    let globals = variables.globals.len().min(MOST_VARIABLES - locals);
-    for (title, list) in [
-        ("Zmienne lokalne", &variables.locals[..locals]),
-        ("Zmienne modułu", &variables.globals[..globals]),
-    ] {
-        if !list.is_empty() {
-            let lines: Vec<_> = list.iter().map(describe_variable).collect();
-            let _ = writeln!(text, "{title}:\n  {}", lines.join("\n  "));
-        }
-    }
-    if text.is_empty() {
-        text.push_str("Brak zmiennych.\n");
-    }
-    move_common_doubt(&mut text);
-    let left = variables.locals.len() + variables.globals.len() - locals - globals;
-    if left > 0 {
-        let _ = writeln!(
-            text,
-            "Pokazano {MOST_VARIABLES} zmiennych, pominięto {left}. Podaj name, aby zobaczyć \
-             konkretną."
-        );
-    }
-    if variables.hidden_temporaries > 0 {
-        let hidden = variables.hidden_temporaries;
-        let _ = writeln!(text, "Pominięte zmienne pomocnicze kompilatora: {hidden}.");
-    }
-    text.trim_end().to_owned()
-}
-
-/// With another memory manager nothing can be confirmed. One sentence then says
-/// it better than every row.
-fn move_common_doubt(text: &mut String) {
-    let objects = text.matches(" = obiekt ").count();
-    if objects > 1 && text.matches(UNCONFIRMED).count() == objects {
-        *text = text.replace(UNCONFIRMED, "");
-        text.push_str(
-            "Dla żadnego z tych obiektów nie potwierdzono, że jego pamięć jest nadal zajęta.\n",
-        );
-    }
-}
-
-pub fn describe_variable(variable: &Named) -> String {
-    format!("{} = {}", variable.name, describe_value(&variable.value))
-}
-
-fn describe_value(value: &Value) -> String {
-    match value {
-        Value::Integer(number) => number.to_string(),
-        // All digits, because a rounding error may be what the user looks for.
-        Value::Double(number) => format!("{number:?}"),
-        Value::Object { class, at, life } => {
-            format!("obiekt {class} (${:08X}){}", at.0, describe_life(*life))
-        }
-        Value::Nil => "nil".to_owned(),
-        Value::Unknown(reason) => format!("nieznana: {}", describe_reason(*reason)),
-    }
-}
-
-fn describe_life(life: Life) -> &'static str {
-    match life {
-        Life::Allocated => "",
-        Life::Freed => ", pamięć już zwolniona, wartości mogą być stare",
-        Life::Unconfirmed => UNCONFIRMED,
-    }
-}
-
-fn describe_reason(reason: Reason) -> String {
-    match reason {
-        Reason::Unreadable(at) => format!("nie można odczytać pamięci ${:08X}", at.0),
-        Reason::NotAnObject(at) => {
-            format!(
-                "pod adresem ${:08X} nie ma obiektu, może już zwolniony",
-                at.0
-            )
-        }
-        Reason::UnsupportedType(ty) => {
-            format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
-        }
-        Reason::NoFrame => "nie wiadomo, gdzie na stosie są teraz zmienne tej procedury".to_owned(),
-        Reason::InRegister => "zmienna w rejestrze, wyłącz optymalizację".to_owned(),
     }
 }
 
@@ -578,88 +487,7 @@ fn describe_build(identity: ExeIdentity) -> String {
 
 #[cfg(test)]
 mod tests {
-    use session::Address;
-
     use super::*;
-
-    fn name_variables(prefix: &str, count: usize) -> Vec<Named> {
-        let named = (1..=count).map(|number| Named {
-            name: format!("{prefix}{number}"),
-            value: Value::Integer(7),
-        });
-        named.collect()
-    }
-
-    #[test]
-    fn shows_at_most_a_hundred_variables_and_local_ones_first() {
-        let describe = |locals, globals| {
-            describe_variables(&Variables {
-                place: CodePlace {
-                    procedure: "Unit1.Show".to_owned(),
-                    file: "Unit1.pas".to_owned(),
-                    line: 5,
-                },
-                is_certain: true,
-                locals: name_variables("Local", locals),
-                globals: name_variables("Global", globals),
-                hidden_temporaries: 0,
-            })
-        };
-        let all = describe(2, 98);
-        assert_eq!(all.matches(" = 7").count(), 100);
-        assert!(!all.contains("pominięto"), "{all}");
-        let cut = describe(2, 99);
-        assert_eq!(cut.matches(" = 7").count(), 100);
-        assert!(cut.contains("Local2 = 7") && cut.contains("Global98 = 7"));
-        assert!(cut.contains("pominięto 1."), "{cut}");
-        let only_locals = describe(150, 5);
-        assert!(!only_locals.contains("Global"), "{only_locals}");
-        assert!(only_locals.contains("pominięto 55."), "{only_locals}");
-    }
-
-    #[test]
-    fn says_a_common_doubt_once() {
-        let describe = |lives: &[Life]| {
-            let objects = lives.iter().map(|life| Named {
-                name: "Item".to_owned(),
-                value: Value::Object {
-                    class: "TItem".to_owned(),
-                    at: Address(0x5000),
-                    life: *life,
-                },
-            });
-            describe_variables(&Variables {
-                place: CodePlace {
-                    procedure: "Unit1.Show".to_owned(),
-                    file: "Unit1.pas".to_owned(),
-                    line: 5,
-                },
-                is_certain: true,
-                locals: objects.collect(),
-                globals: Vec::new(),
-                hidden_temporaries: 0,
-            })
-        };
-        let row = "  Item = obiekt TItem ($00005000)";
-        let doubt = "nie potwierdzono, że ta pamięć jest nadal zajęta";
-        assert_eq!(
-            describe(&[Life::Unconfirmed]),
-            format!("Zmienne lokalne:\n{row}, {doubt}")
-        );
-        let common = "Dla żadnego z tych obiektów nie potwierdzono, że jego pamięć jest nadal \
-             zajęta.";
-        assert_eq!(
-            describe(&[Life::Unconfirmed, Life::Unconfirmed]),
-            format!("Zmienne lokalne:\n{row}\n{row}\n{common}")
-        );
-        assert_eq!(
-            describe(&[Life::Unconfirmed, Life::Allocated, Life::Freed]),
-            format!(
-                "Zmienne lokalne:\n{row}, {doubt}\n{row}\n{row}, pamięć już zwolniona, \
-                 wartości mogą być stare"
-            )
-        );
-    }
 
     #[test]
     fn limits_the_list_of_threads() {

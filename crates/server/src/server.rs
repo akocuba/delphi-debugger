@@ -23,6 +23,7 @@ use crate::sources::Sources;
 use crate::target::{self, Opened};
 use crate::text;
 use crate::tools::{self, Request};
+use crate::values;
 
 /// The longest delay of an answer while the program runs.
 const TURN: Duration = Duration::from_millis(20);
@@ -348,7 +349,12 @@ impl Server {
             Request::Step(how) => return self.step(id, how).map(|()| None),
             Request::Wait { seconds } => return self.wait(id, seconds).map(|()| None),
             Request::Stack { thread } => self.show_stack(thread),
-            Request::Variables { name, frame } => self.show_variables(name.as_deref(), frame),
+            Request::Variables {
+                name: Some(name),
+                frame,
+                from,
+            } => self.show_value(&name, frame, from),
+            Request::Variables { frame, .. } => self.show_variables(frame),
             Request::End(how) => self.end(how),
         }
         .map(Some)
@@ -549,20 +555,23 @@ impl Server {
         Ok(text::describe_stack(&stack))
     }
 
-    fn show_variables(&mut self, name: Option<&str>, frame: usize) -> Result<String, String> {
-        let session = self.require_session()?;
-        let variables = session.variables(frame);
+    fn show_variables(&mut self, frame: usize) -> Result<String, String> {
+        let variables = self.require_session()?.variables(frame);
         let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
-        let place = text::describe_call(&variables);
-        let Some(name) = name else {
-            return Ok(format!("{place}\n{}", text::describe_variables(&variables)));
-        };
-        // A local variable hides one of the unit, as in Pascal.
-        let mut all = variables.locals.iter().chain(&variables.globals);
-        let found = all.find(|variable| variable.name.eq_ignore_ascii_case(name));
-        found
-            .map(|variable| format!("{place}\n{}", text::describe_variable(variable)))
-            .ok_or_else(|| format!("Nie ma tu zmiennej {name}."))
+        Ok(format!(
+            "{}\n{}{}",
+            text::describe_call(&variables.place, variables.is_certain),
+            values::describe_variables(&variables),
+            values::suggest_object(&variables, frame)
+        ))
+    }
+
+    fn show_value(&mut self, name: &str, frame: usize, from: u32) -> Result<String, String> {
+        let detail = self.require_session()?.look_up(frame, name, from);
+        let detail = detail.map_err(|error| values::describe_not_found(&error, frame))?;
+        let shown = values::describe_detail(&detail, frame, from)?;
+        let place = text::describe_call(&detail.place, detail.is_certain);
+        Ok(format!("{place}\n{shown}"))
     }
 
     fn end(&mut self, how: End) -> Result<String, String> {
@@ -902,8 +911,8 @@ fn write_record(session: &Session<WindowsProgram>) -> String {
         }
         parts.push(format!(
             "{frame}  {}\n{}",
-            text::describe_call(&variables),
-            text::describe_variables(&variables)
+            text::describe_call(&variables.place, variables.is_certain),
+            values::describe_variables(&variables)
         ));
     }
     parts.join("\n\n")

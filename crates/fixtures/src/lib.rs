@@ -19,6 +19,7 @@ pub use sample::{SAMPLE_CLASS, SAMPLE_FILE, SampleLines, add_debug_info};
 pub const INTEGER: u32 = 0x74;
 pub const DOUBLE: u32 = 0x41;
 pub const CURRENCY: u32 = 0x04;
+pub const EXTENDED: u32 = 0x42;
 
 /// Debug information of one unit.
 pub struct DebugInfo {
@@ -27,6 +28,8 @@ pub struct DebugInfo {
     symbols: Vec<u8>,
     lines: Vec<(u16, u32, u16)>,
     file: u32,
+    /// Where procedures with a frame begin in the code section.
+    frames: Vec<u32>,
 }
 
 pub struct Procedure<'a> {
@@ -50,26 +53,109 @@ impl DebugInfo {
             symbols: Vec::new(),
             lines: Vec::new(),
             file: 0,
+            frames: Vec::new(),
         };
         info.file = info.name(file);
         info
     }
 
-    /// Adds a class and returns the type of a variable that refers to it.
+    /// Adds a class without fields and returns the type of a variable that
+    /// refers to it.
     pub fn class(&mut self, name: &str) -> u32 {
+        self.class_with(name, None, 4, &[])
+    }
+
+    /// Fields are name, distance and type. The parent is what this function
+    /// returned for it. A field of the type 0 refers to an object of the class
+    /// itself.
+    pub fn class_with(
+        &mut self,
+        name: &str,
+        parent: Option<u32>,
+        size: u16,
+        fields: &[(&str, u16, u32)],
+    ) -> u32 {
+        let list = 0x1000 + count(&self.types);
+        let (class, pointer) = (list + 1, list + 2);
+        let mut members = record(0x204);
+        members.extend(0x40a_u16.to_le_bytes());
+        members.extend([0; 6]);
+        if let Some(parent) = parent {
+            members.extend(0x400_u16.to_le_bytes());
+            // A variable refers to the record right before its own.
+            members.extend((parent - 1).to_le_bytes());
+            members.extend([3, 0, 0, 0, 0xf2, 0xf1]);
+        }
+        for (name, offset, ty) in fields {
+            let ty = if *ty == 0 { pointer } else { *ty };
+            members.extend(0x406_u16.to_le_bytes());
+            members.extend(ty.to_le_bytes());
+            members.extend([1, 0]);
+            members.extend(self.name(name).to_le_bytes());
+            members.extend([0; 4]);
+            members.extend(offset.to_le_bytes());
+            members.extend([0xf2, 0xf1]);
+        }
+        // A method.
+        members.extend([0x08, 0x04, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        self.add_type(members);
         let name = self.name(name);
-        let mut class = record(4);
-        class.extend([0; 20]);
-        class.extend(name.to_le_bytes());
-        class.extend(8_u16.to_le_bytes());
-        let class = self.add_type(class);
-        let mut pointer = record(2);
-        pointer.extend([0; 2]);
-        pointer.extend(class.to_le_bytes());
-        self.add_type(pointer)
+        let mut data = record(4);
+        data.extend(
+            (2 + u32::from(parent.is_some()) + count(fields))
+                .to_le_bytes()
+                .iter()
+                .take(2),
+        );
+        data.extend(list.to_le_bytes());
+        data.extend([0; 14]);
+        data.extend(name.to_le_bytes());
+        data.extend(size.to_le_bytes());
+        self.add_type(data);
+        self.pointer(class, 0x002a)
+    }
+
+    /// The type of `string`.
+    pub fn text(&mut self) -> u32 {
+        self.add_type(vec![0x3a, 0, 0, 0, 0, 0])
+    }
+
+    /// The type a property has among the fields of its class.
+    pub fn property(&mut self, target: u32) -> u32 {
+        let mut data = record(0x35);
+        data.extend(target.to_le_bytes());
+        data.extend([6, 0, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+        data.extend([0; 8]);
+        self.add_type(data)
+    }
+
+    /// The type of a `var` parameter.
+    pub fn reference(&mut self, target: u32) -> u32 {
+        self.pointer(target, 0x002a)
+    }
+
+    /// The type of a pointer written in the source.
+    pub fn visible_pointer(&mut self, target: u32) -> u32 {
+        self.pointer(target, 0x000a)
+    }
+
+    fn pointer(&mut self, target: u32, flags: u16) -> u32 {
+        let mut data = record(2);
+        data.extend(flags.to_le_bytes());
+        data.extend(target.to_le_bytes());
+        self.add_type(data)
     }
 
     pub fn procedure(&mut self, procedure: &Procedure) {
+        if procedure.section == 1 && procedure.frame_start > 0 {
+            self.frames.push(procedure.distance);
+        }
+        self.procedure_without_frame(procedure);
+    }
+
+    /// Optimized code keeps the numbers of the frame in the debug information
+    /// also when it builds none.
+    pub fn procedure_without_frame(&mut self, procedure: &Procedure) {
         let name = self.name(procedure.name);
         let mut data = vec![0; 12];
         data.extend(procedure.length.to_le_bytes());
@@ -90,8 +176,21 @@ impl DebugInfo {
             data.extend([17, 0]);
             data.extend(name.to_le_bytes());
             self.symbol(0x002, &data);
+            self.symbol(0x211, &[1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 17, 0]);
         }
         self.symbol(0x006, &[]);
+    }
+
+    /// A program with this debug information. Procedures with a frame begin with
+    /// the instructions that build it.
+    pub fn build_exe(&self) -> Vec<u8> {
+        let mut exe = build_empty_exe();
+        for start in &self.frames {
+            let at = 0x200 + usize::try_from(*start).unwrap_or(usize::MAX);
+            exe[at..at + 3].copy_from_slice(&[0x55, 0x8b, 0xec]);
+        }
+        exe.extend(self.build());
+        exe
     }
 
     pub fn global(&mut self, name: &str, section: u16, distance: u32, ty: u32) {

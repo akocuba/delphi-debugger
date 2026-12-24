@@ -4,13 +4,15 @@
 //! the word after the mark points to a directory, whose 12-byte entries name
 //! the subsections. Every record is checked here, so lookups cannot fail.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::bytes::{Bytes, offset, to_size};
 use crate::names::is_temporary;
 use crate::pe::Headers;
-use crate::{Damage, DebugInfoCounts, Rva, Shape, Storage, SymbolsError, TypeId};
+use crate::{
+    ClassInfo, Damage, DebugInfoCounts, FieldInfo, Rva, Shape, Storage, SymbolsError, TypeId,
+};
 
 const MARK: &[u8] = b"FB09";
 /// Delphi leaves a short gap between the section start and the mark.
@@ -30,28 +32,68 @@ const GLOBAL_DATA: u16 = 0x0202;
 const LOCAL_PROCEDURE: u16 = 0x0204;
 const GLOBAL_PROCEDURE: u16 = 0x0205;
 const BLOCK: u16 = 0x0207;
+const REGISTER_RANGE: u16 = 0x0211;
+const REGISTER_RANGE_PART: usize = 10;
 /// Known records that carry nothing a debugger needs.
 const IGNORED: [u16; 10] = [
     0x0001, 0x0004, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0230, 0x0000,
 ];
 
-const INTEGER: u32 = 0x74;
-const DOUBLE: u32 = 0x41;
 const POINTER_RECORD: u16 = 0x0002;
 const CLASS_RECORD: u16 = 0x0004;
+const PROPERTY_RECORD: u16 = 0x0035;
+const TEXT_RECORD: u16 = 0x003a;
+/// Set in pointers the source does not show: objects and `var` parameters.
+const HIDDEN_POINTER: u16 = 0x0020;
+
+const FIELD_LIST: u16 = 0x0204;
+const BASE: u16 = 0x0400;
+const FIELD: u16 = 0x0406;
+const CLASS_FIELD: u16 = 0x0407;
+const METHOD: u16 = 0x0408;
+const CLASS_POINTER: u16 = 0x040a;
+/// Larger distances would be written in another way.
+const FIRST_LONG_NUMBER: u16 = 0x8000;
 
 #[derive(Debug, Default)]
 pub(crate) struct Tables {
     names: Vec<Range<usize>>,
     types: Vec<Shape>,
+    classes: HashMap<TypeId, Class>,
+    /// By name in lower case, because the compiler changes the case of units.
+    class_names: HashMap<String, Vec<TypeId>>,
     /// Sorted by address. Overlapping ones in a damaged file only make answers
     /// wrong, never unsafe.
     pub procedures: Vec<Procedure>,
     pub globals: Vec<Variable>,
+    /// Whether variables of units are written with the name of the unit.
+    pub has_units: bool,
     /// Sorted by address.
     pub lines: Vec<Line>,
     pub files: Vec<String>,
+    pub register_ranges: usize,
     pub skipped_records: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Class {
+    size: u16,
+    /// Nothing when they are written in an unknown way.
+    members: Option<Members>,
+}
+
+#[derive(Debug, Default)]
+struct Members {
+    parent: Option<TypeId>,
+    fields: Vec<Field>,
+    properties: Vec<NameId>,
+}
+
+#[derive(Debug)]
+struct Field {
+    name: NameId,
+    offset: u16,
+    ty: TypeId,
 }
 
 #[derive(Debug)]
@@ -115,6 +157,9 @@ pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, Symb
     let mut tables = reader.tables;
     tables.procedures.sort_by_key(|procedure| procedure.start);
     tables.lines.sort_by_key(|line| line.at);
+    let mut globals = tables.globals.iter();
+    let has_units = globals.any(|variable| tables.name(variable.name, file).starts_with('@'));
+    tables.has_units = has_units;
     if tables.lines.is_empty() {
         return Err(SymbolsError::NoDebugInfo);
     }
@@ -239,29 +284,136 @@ impl Reader<'_> {
             let shape = self.read_shape(*at, &records)?;
             self.tables.types.push(shape);
         }
+        for (at, number) in records.iter().zip(FIRST_STORED_TYPE..) {
+            if self.file.u16(offset(*at, 1, 2)?)? == CLASS_RECORD {
+                self.read_class(*at, TypeId(number), &records)?;
+            }
+        }
         Ok(())
     }
 
-    /// Only a pointer to a class matters today. Everything else is unsupported.
     fn read_shape(&self, at: usize, records: &[usize]) -> Result<Shape, Damage> {
-        if self.file.u16(offset(at, 1, 2)?)? != POINTER_RECORD {
+        let kind = self.file.u16(offset(at, 1, 2)?)?;
+        if kind == TEXT_RECORD {
+            return Ok(Shape::Text);
+        }
+        if kind != POINTER_RECORD || self.file.u16(offset(at, 1, 4)?)? & HIDDEN_POINTER == 0 {
             return Ok(Shape::Unsupported);
         }
-        let target = self.file.u32(offset(at, 1, 6)?)?;
-        let Some(index) = target.checked_sub(FIRST_STORED_TYPE) else {
-            return Ok(Shape::Unsupported);
+        let target = TypeId(self.file.u32(offset(at, 1, 6)?)?);
+        Ok(match self.find_record(target, records, at)? {
+            Some(record) if self.file.u16(offset(record, 1, 2)?)? == CLASS_RECORD => {
+                Shape::Class(target)
+            }
+            _ => Shape::Reference(target),
+        })
+    }
+
+    /// Where a type is described. Nothing for the simple ones.
+    fn find_record(
+        &self,
+        ty: TypeId,
+        records: &[usize],
+        at: usize,
+    ) -> Result<Option<usize>, Damage> {
+        let Some(index) = ty.0.checked_sub(FIRST_STORED_TYPE) else {
+            return Ok(None);
         };
-        let class = *records.get(to_size(index, at)?).ok_or(Damage {
+        let record = records.get(to_size(index, at)?).ok_or(Damage {
             offset: at,
             reason: "type number outside the table",
         })?;
-        if self.file.u16(offset(class, 1, 2)?)? != CLASS_RECORD {
-            return Ok(Shape::Unsupported);
+        Ok(Some(*record))
+    }
+
+    /// A class whose fields cannot be read is not a reason to refuse the file.
+    fn read_class(&mut self, at: usize, ty: TypeId, records: &[usize]) -> Result<(), Damage> {
+        let count = self.file.u16(offset(at, 1, 4)?)?;
+        let list = TypeId(self.file.u32(offset(at, 1, 6)?)?);
+        let name = self.read_name_id(offset(at, 1, 24)?)?;
+        let size = self.file.u16(offset(at, 1, 28)?)?;
+        let members = match self.find_record(list, records, at)? {
+            Some(list) => self.read_members(list, count, records)?,
+            None => (count == 0).then(Members::default),
+        };
+        if members.is_none() {
+            self.tables.skipped_records = self.tables.skipped_records.saturating_add(1);
         }
-        let name = self.read_name_id(offset(class, 1, 24)?)?;
-        Ok(Shape::Class(crate::names::make_readable(
-            &self.tables.name(name, self.file),
-        )))
+        let class = Class { size, members };
+        let name = self.tables.name(name, self.file).to_lowercase();
+        self.tables.class_names.entry(name).or_default().push(ty);
+        self.tables.classes.insert(ty, class);
+        Ok(())
+    }
+
+    /// The base class and the fields. Nothing unless exactly `count` members of
+    /// known kinds fill the list.
+    fn read_members(
+        &self,
+        list: usize,
+        count: u16,
+        records: &[usize],
+    ) -> Result<Option<Members>, Damage> {
+        let end = offset(list, 1, offset(2, 1, usize::from(self.file.u16(list)?))?)?;
+        if self.file.u16(offset(list, 1, 2)?)? != FIELD_LIST {
+            return Ok(None);
+        }
+        let mut at = offset(list, 1, 4)?;
+        let mut parent = None;
+        let (mut fields, mut properties) = (Vec::new(), Vec::new());
+        let mut found = 0_u16;
+        while at < end {
+            // Filling between members says how long it is.
+            let first = self.file.u8(at)?;
+            if first >= 0xf0 {
+                at = offset(at, 1, usize::from(first & 0x0f).max(1))?;
+                continue;
+            }
+            let kind = self.file.u16(at)?;
+            let length = match kind {
+                BASE => 10,
+                FIELD => 18,
+                CLASS_FIELD => 16,
+                METHOD => 12,
+                CLASS_POINTER => 8,
+                _ => return Ok(None),
+            };
+            // The last filling may be missing.
+            if offset(at, 1, length)? > offset(end, 1, 2)? {
+                return Ok(None);
+            }
+            if kind == BASE {
+                let base = TypeId(self.file.u32(offset(at, 1, 2)?)?);
+                parent = self.find_record(base, records, at)?.map(|_| base);
+            }
+            if kind == FIELD {
+                let distance = self.file.u16(offset(at, 1, 16)?)?;
+                if distance >= FIRST_LONG_NUMBER {
+                    return Ok(None);
+                }
+                let ty = TypeId(self.file.u32(offset(at, 1, 2)?)?);
+                let name = self.read_name_id(offset(at, 1, 8)?)?;
+                let record = self.find_record(ty, records, at)?;
+                let kind = record.map(|record| self.file.u16(offset(record, 1, 2)?));
+                // Properties stand among fields, but have no place in the object.
+                if kind.transpose()? == Some(PROPERTY_RECORD) {
+                    properties.push(name);
+                } else {
+                    fields.push(Field {
+                        name,
+                        offset: distance,
+                        ty,
+                    });
+                }
+            }
+            found = found.saturating_add(1);
+            at = offset(at, 1, length)?;
+        }
+        Ok((found == count).then_some(Members {
+            parent,
+            fields,
+            properties,
+        }))
     }
 
     fn read_symbols(&mut self, entry: &Entry) -> Result<(), Damage> {
@@ -306,6 +458,7 @@ impl Reader<'_> {
                         self.read_variable(data, 8, 12, Storage::Global(rva), entry.module)?;
                     self.tables.globals.push(variable);
                 }
+                REGISTER_RANGE => self.read_register_range(&open, data, length)?,
                 kind if IGNORED.contains(&kind) => {}
                 _ => self.tables.skipped_records = self.tables.skipped_records.saturating_add(1),
             }
@@ -356,6 +509,37 @@ impl Reader<'_> {
         if let Some(owner) = owner.and_then(|index| self.tables.procedures.get_mut(index)) {
             owner.variables.push(variable);
         }
+        Ok(())
+    }
+
+    /// How many ranges, and for each its start, length and register. They must
+    /// lie inside the procedure.
+    fn read_register_range(
+        &mut self,
+        open: &[Option<usize>],
+        data: usize,
+        length: usize,
+    ) -> Result<(), Damage> {
+        let damage = Damage {
+            offset: data,
+            reason: "a register range has a wrong length",
+        };
+        let count = usize::from(self.file.u16(data)?);
+        if length != offset(4, count, REGISTER_RANGE_PART)? {
+            return Err(damage);
+        }
+        let owner = open.last().copied().flatten();
+        let owner = owner.and_then(|index| self.tables.procedures.get(index));
+        let limit = owner.map_or(0, |procedure| procedure.length);
+        for index in 0..count {
+            let part = offset(offset(data, 1, 2)?, index, REGISTER_RANGE_PART)?;
+            let start = self.file.u32(part)?;
+            let end = start.checked_add(self.file.u32(offset(part, 1, 4)?)?);
+            if end.is_none_or(|end| end > limit) {
+                return Err(damage);
+            }
+        }
+        self.tables.register_ranges = self.tables.register_ranges.saturating_add(1);
         Ok(())
     }
 
@@ -459,20 +643,55 @@ impl Tables {
     }
 
     pub fn shape(&self, ty: TypeId) -> Shape {
+        let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
         match ty.0 {
-            INTEGER => Shape::Integer,
-            DOUBLE => Shape::Double,
+            0x04 => Shape::Currency,
+            0x20 => integer(1, false),
+            0x30 => Shape::Boolean,
+            0x40 => Shape::Single,
+            0x41 => Shape::Double,
+            0x71 => Shape::Char,
+            0x72 => integer(2, true),
+            0x73 => integer(2, false),
+            0x74 => integer(4, true),
+            0x75 => integer(4, false),
+            0x76 => integer(8, true),
+            0x77 => integer(8, false),
             stored => stored
                 .checked_sub(FIRST_STORED_TYPE)
                 .and_then(|index| self.types.get(usize::try_from(index).ok()?))
-                .cloned()
+                .copied()
                 .unwrap_or(Shape::Unsupported),
         }
+    }
+
+    /// Nothing when the type is no class or its fields cannot be read.
+    pub fn class(&self, ty: TypeId, file: Bytes) -> Option<ClassInfo> {
+        let class = self.classes.get(&ty)?;
+        let members = class.members.as_ref()?;
+        let fields = members.fields.iter().map(|field| FieldInfo {
+            name: self.name(field.name, file),
+            offset: u32::from(field.offset),
+            ty: field.ty,
+        });
+        let properties = members.properties.iter();
+        Some(ClassInfo {
+            parent: members.parent,
+            size: u32::from(class.size),
+            fields: fields.collect(),
+            properties: properties.map(|name| self.name(*name, file)).collect(),
+        })
+    }
+
+    pub fn find_classes(&self, name: &str) -> &[TypeId] {
+        let found = self.class_names.get(&name.to_lowercase());
+        found.map_or(&[], Vec::as_slice)
     }
 
     pub fn count(&self) -> DebugInfoCounts {
         let mut counts = DebugInfoCounts {
             lines: self.lines.len(),
+            register_ranges: self.register_ranges,
             skipped_records: self.skipped_records,
             ..DebugInfoCounts::default()
         };

@@ -1,0 +1,410 @@
+//! Goes through objects and reads texts from memory put together by the tests.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
+use symbols::{Symbols, TypeId};
+use values::{
+    Address, Found, Life, Memory, PathError, Place, Program, Reason, Text, Unreadable, Value,
+};
+
+struct Pieces(MemoryPieces);
+
+impl Memory for Pieces {
+    fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable> {
+        let data = self.0.get(at.0, into.len()).ok_or(Unreadable(at))?;
+        into.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable> {
+        Err(Unreadable(at))
+    }
+}
+
+/// Classes lie in the program file, a variable is at `ITEM`.
+const ITEM: u32 = 0x100;
+const ROOT: u32 = 0x1400;
+const GOODS: u32 = 0x1c00;
+const DISCOUNT: u32 = 0x1800;
+
+/// `TRoot`, then `TItem = class(TRoot)`, then `TDiscount = class(TItem)`.
+struct Shop {
+    symbols: Symbols,
+    memory: MemoryPieces,
+    item: u32,
+    discount: u32,
+    text: u32,
+}
+
+impl Shop {
+    fn open(prefix: &str) -> Self {
+        Self::describe(prefix, |_| ())
+    }
+
+    fn describe(prefix: &str, more: impl FnOnce(&mut DebugInfo)) -> Self {
+        let mut info = DebugInfo::new("Shop.pas");
+        let text = info.text();
+        let property = info.property(CURRENCY);
+        let name = |class: &str| format!("{prefix}{class}");
+        let root = info.class(&name("TRoot"));
+        let fields = [
+            ("FName", 4, text),
+            ("FPrice", 8, CURRENCY),
+            ("Price", 0, property),
+            ("FNext", 16, 0),
+            ("FTag", 20, INTEGER),
+        ];
+        let item = info.class_with(&name("TItem"), Some(root), 24, &fields);
+        let fields = [("FPercent", 24, INTEGER), ("FTag", 28, INTEGER)];
+        let discount = info.class_with(&name("TDiscount"), Some(item), 32, &fields);
+        more(&mut info);
+        info.line(1, 0, 1);
+        let exe = info.build_exe();
+
+        let mut memory = MemoryPieces::default();
+        memory.put_class(ROOT, "Shop", "TRoot", 8, 0);
+        memory.put_class(GOODS, "Shop", "TItem", 28, ROOT);
+        memory.put_class(DISCOUNT, "Shop", "TDiscount", 36, GOODS);
+        Self {
+            symbols: Symbols::read(exe).unwrap(),
+            memory,
+            item,
+            discount,
+            text,
+        }
+    }
+
+    /// An object with price 8.5, percent 10, tags 1 and 2.
+    fn put(&mut self, at: u32) {
+        self.memory.put_word(at, DISCOUNT);
+        self.memory.put_word(at + 4, 0);
+        self.memory.put(at + 8, &85_000_i64.to_le_bytes());
+        for (distance, value) in [(16, 0), (20, 1), (24, 10), (28, 2)] {
+            self.memory.put_word(at + distance, value);
+        }
+    }
+
+    fn ask<T>(&self, question: impl FnOnce(&Program) -> T) -> T {
+        question(&Program {
+            memory: &Pieces(self.memory.clone()),
+            symbols: &self.symbols,
+            base: Address(0),
+        })
+    }
+
+    fn walk(&self, ty: u32, path: &str) -> Result<(Found, Value), PathError> {
+        let fields: Vec<_> = path.split('.').collect();
+        self.ask(|program| {
+            let found = program.walk(place(ty), "Item", &fields)?;
+            let value = program.show(found.place);
+            Ok((found, value))
+        })
+    }
+
+    fn value(&self, path: &str) -> Value {
+        self.walk(self.item, path).unwrap().1
+    }
+}
+
+fn place(ty: u32) -> Place {
+    Place {
+        at: Address(ITEM),
+        ty: TypeId(ty),
+    }
+}
+
+#[test]
+fn walks_through_fields_of_the_actual_class() {
+    for prefix in ["@Shop@", ""] {
+        let mut shop = Shop::open(prefix);
+        shop.put(0x5000);
+        shop.put(0x6000);
+        shop.memory.put_word(ITEM, 0x5000);
+        shop.memory.put_word(0x5010, 0x6000);
+        shop.memory.put_word(0x6018, 25);
+        assert_eq!(shop.value("FPrice"), Value::Currency(85_000));
+        // The variable is of the class `TItem`, which has no percent.
+        assert_eq!(shop.value("FPercent"), Value::Integer(10));
+        assert_eq!(shop.value("FNext.FPercent"), Value::Integer(25));
+        assert_eq!(shop.value("FNext.FNext"), Value::Nil);
+        let (found, _) = shop.walk(shop.item, "fnext.fprice").unwrap();
+        assert_eq!(found.path, "Item.FNext.FPrice");
+        assert_eq!((found.reached, found.also_in), (Life::Unconfirmed, None));
+    }
+}
+
+#[test]
+fn takes_the_field_that_the_declared_class_sees() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    for (ty, value, other) in [(shop.item, 1, "TDiscount"), (shop.discount, 2, "TItem")] {
+        let (found, shown) = shop.walk(ty, "FTag").unwrap();
+        assert_eq!(shown, Value::Integer(value));
+        assert_eq!(found.also_in.as_deref(), Some(other));
+    }
+}
+
+#[test]
+fn says_why_a_path_ends() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    let missing = |path| match shop.walk(shop.item, path) {
+        Err(PathError::NoField(missing)) => *missing,
+        other => panic!("{other:?}"),
+    };
+    let price = missing("price");
+    assert!(price.is_property);
+    assert_eq!(price.similar.as_deref(), Some("FPrice"));
+    assert_eq!((&*price.class, price.unknown.len()), ("TDiscount", 0));
+    let other = missing("Nothing");
+    assert_eq!((other.is_property, other.similar), (false, None));
+
+    let stopped = |path| match shop.walk(shop.item, path) {
+        Err(PathError::NoObject { before, value, .. }) => (before, value),
+        other => panic!("{other:?}"),
+    };
+    let nil = stopped("FNext.FPrice");
+    assert_eq!(nil, ("Item.FNext".to_owned(), Value::Nil));
+    let number = stopped("FPrice.Value");
+    let price = Value::Currency(85_000);
+    assert_eq!(number, ("Item.FPrice".to_owned(), price));
+}
+
+/// A wrong class would give wrong values that look right.
+#[test]
+fn fields_of_another_class_are_not_taken() {
+    let unknown = |shop: &Shop| match shop.walk(shop.item, "FPercent") {
+        Err(PathError::NoField(missing)) => missing.unknown,
+        other => panic!("{other:?}"),
+    };
+    let open = |prefix: &str| {
+        let mut shop = Shop::open(prefix);
+        shop.put(0x5000);
+        shop.memory.put_word(ITEM, 0x5000);
+        shop
+    };
+    for prefix in ["@Shop@", ""] {
+        // The size in memory is not the size in the debug information.
+        let mut shop = open(prefix);
+        shop.memory.put_word(DISCOUNT - 52, 40);
+        assert_eq!(unknown(&shop), ["TDiscount"]);
+        // Its ancestor is still known.
+        assert_eq!(shop.value("FPrice"), Value::Currency(85_000));
+        // A class without debug information.
+        let mut shop = open(prefix);
+        shop.memory.put_class(DISCOUNT, "Shop", "TOther", 36, GOODS);
+        assert_eq!(unknown(&shop), ["TOther"]);
+        assert_eq!(shop.value("FPrice"), Value::Currency(85_000));
+    }
+    // The same name in another unit.
+    let mut shop = open("@Shop@");
+    shop.memory
+        .put_class(DISCOUNT, "Other", "TDiscount", 36, GOODS);
+    assert_eq!(unknown(&shop), ["TDiscount"]);
+
+    // Two classes with one name, no units and different fields.
+    for (field, is_known) in [("FPercent", true), ("FOther", false)] {
+        let mut shop = Shop::describe("", |info| {
+            // Types are numbered in order, so this is `TItem` of the shop.
+            let item = 0x1000 + 7;
+            let fields = [(field, 24, INTEGER), ("FTag", 28, INTEGER)];
+            info.class_with("TDiscount", Some(item), 32, &fields);
+        });
+        shop.put(0x5000);
+        shop.memory.put_word(ITEM, 0x5000);
+        assert_eq!(
+            shop.walk(shop.item, "FPercent").is_ok(),
+            is_known,
+            "{field}"
+        );
+    }
+    // Without units a stranger with the same name does not count.
+    let mut shop = Shop::describe("", |info| {
+        info.class_with("TDiscount", None, 32, &[("FStrange", 24, INTEGER)]);
+    });
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    assert_eq!(shop.value("FPercent"), Value::Integer(10));
+}
+
+#[test]
+fn a_loop_of_classes_ends() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    shop.memory.put_class(ROOT, "Shop", "TRoot", 8, DISCOUNT);
+    assert!(shop.walk(shop.item, "Nothing").is_err());
+}
+
+#[test]
+fn lists_fields_in_parts() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    let list = |from, most| shop.ask(|program| program.list_fields(place(shop.item), from, most));
+    let all = list(0, 100).unwrap();
+    let names: Vec<_> = all.shown.iter().map(|f| (&*f.class, &*f.name)).collect();
+    let expected = [
+        ("TDiscount", "FPercent"),
+        ("TDiscount", "FTag"),
+        ("TItem", "FName"),
+        ("TItem", "FPrice"),
+        ("TItem", "FNext"),
+        ("TItem", "FTag"),
+    ];
+    assert_eq!(names, expected);
+    let count = |class: &str, count| (class.to_owned(), Some(count));
+    let classes = [count("TDiscount", 2), count("TItem", 4), count("TRoot", 0)];
+    assert_eq!(all.classes, classes);
+    assert_eq!(all.count(), 6);
+    let part = list(1, 3).unwrap();
+    assert_eq!((part.from, part.count()), (1, 6));
+    assert_eq!(part.shown, all.shown[1..4]);
+    assert!(list(6, 3).unwrap().shown.is_empty());
+}
+
+#[test]
+fn a_value_is_as_doubtful_as_the_way_to_it() {
+    let mut shop = Shop::open("@Shop@");
+    let mut heap = DelphiHeap::default();
+    let blocks = [heap.allocate(36), heap.allocate(36), heap.allocate(36)];
+    heap.free(blocks[1]);
+    shop.memory.put_pieces(&heap.memory);
+    // The word before the block belongs to the manager.
+    for block in blocks {
+        shop.put(block);
+    }
+    shop.memory.put_word(ITEM, blocks[0]);
+    shop.memory.put_word(blocks[0] + 16, blocks[1]);
+    shop.memory.put_word(blocks[1] + 16, blocks[2]);
+    let reached = |path| shop.walk(shop.item, path).unwrap().0.reached;
+    assert_eq!(reached("FPrice"), Life::Allocated);
+    assert_eq!(reached("FNext"), Life::Allocated);
+    assert_eq!(reached("FNext.FPrice"), Life::Freed);
+    // The last object is alive, but only a freed one leads to it.
+    assert_eq!(reached("FNext.FNext.FPrice"), Life::Freed);
+}
+
+#[test]
+fn follows_var_parameters() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let number = info.reference(INTEGER);
+    let twice = info.reference(number);
+    let itself = info.reference(0x1002);
+    info.line(1, 0, 1);
+    let exe = info.build_exe();
+    let symbols = Symbols::read(exe).unwrap();
+    let mut memory = MemoryPieces::default();
+    memory.put_word(ITEM, 0x200);
+    memory.put_word(0x200, 0x300);
+    memory.put_word(0x300, 0x300);
+    let show = |ty| {
+        let program = Program {
+            memory: &Pieces(memory.clone()),
+            symbols: &symbols,
+            base: Address(0),
+        };
+        program.show(place(ty))
+    };
+    assert_eq!(show(number), Value::Integer(0x300));
+    assert_eq!(show(twice), Value::Integer(0x300));
+    let endless = Value::Unknown(Reason::UnsupportedType(TypeId(itself)));
+    assert_eq!(show(itself), endless);
+}
+
+fn show_text(shop: &Shop, from: u32, most: u32) -> Value {
+    shop.ask(|program| program.show_part(place(shop.text), from, most))
+}
+
+fn text(units: &str, from: u32, length: u32, life: Life) -> Value {
+    Value::Text(Text {
+        units: units.encode_utf16().collect(),
+        from,
+        length,
+        life,
+    })
+}
+
+#[test]
+fn reads_texts_in_parts() {
+    let mut shop = Shop::open("");
+    shop.memory.put_word(ITEM, 0);
+    assert_eq!(show_text(&shop, 0, 9), text("", 0, 0, Life::Allocated));
+    // A constant lies in the program file.
+    shop.memory.put_word(ITEM, 0x210);
+    shop.memory.put_text(0x210, -1, "Zażółć");
+    assert_eq!(
+        show_text(&shop, 0, 6),
+        text("Zażółć", 0, 6, Life::Allocated)
+    );
+    assert_eq!(show_text(&shop, 0, 2), text("Za", 0, 6, Life::Allocated));
+    assert_eq!(show_text(&shop, 4, 9), text("łć", 4, 6, Life::Allocated));
+    assert_eq!(show_text(&shop, 6, 9), text("", 6, 6, Life::Allocated));
+    assert_eq!(
+        show_text(&shop, u32::MAX, 9),
+        text("", u32::MAX, 6, Life::Allocated)
+    );
+}
+
+#[test]
+fn a_text_that_makes_no_sense_is_unknown() {
+    const AT: u32 = 0x7010;
+    let show = |change: &dyn Fn(&mut MemoryPieces)| {
+        let mut shop = Shop::open("");
+        shop.memory.put_word(ITEM, AT);
+        shop.memory.put_text(AT, 1, "coffee");
+        change(&mut shop.memory);
+        show_text(&shop, 0, 200)
+    };
+    let unknown = Value::Unknown(Reason::NotText(Address(AT)));
+    assert_eq!(show(&|_| ()), text("coffee", 0, 6, Life::Unconfirmed));
+    assert_eq!(
+        show(&|m| m.put(AT - 12, &[0xe2, 0x04])),
+        unknown,
+        "encoding"
+    );
+    assert_eq!(
+        show(&|m| m.put(AT - 10, &[1])),
+        unknown,
+        "size of characters"
+    );
+    assert_eq!(show(&|m| m.put_word(AT - 4, 0)), unknown, "no characters");
+    assert_eq!(show(&|m| m.put_word(AT - 4, 5)), unknown, "wrong end");
+    assert_eq!(
+        show(&|m| m.put_word(AT - 4, u32::MAX)),
+        unknown,
+        "no memory"
+    );
+    let small = show(&|m| m.put_word(ITEM, 4));
+    assert_eq!(small, Value::Unknown(Reason::NotText(Address(4))));
+    // Nobody refers to it any more.
+    let freed = show(&|m| m.put_word(AT - 8, 0));
+    assert_eq!(freed, text("coffee", 0, 6, Life::Freed));
+}
+
+#[test]
+fn a_text_lives_as_long_as_its_block() {
+    let mut heap = DelphiHeap::default();
+    // 12 bytes before the text, 6 characters and the final zero.
+    let blocks = [heap.allocate(26), heap.allocate(26)];
+    let show = |heap: &DelphiHeap, change: &dyn Fn(&mut MemoryPieces)| {
+        let mut shop = Shop::open("");
+        shop.memory.put_pieces(&heap.memory);
+        shop.memory.put_word(ITEM, blocks[0] + 12);
+        shop.memory.put_text(blocks[0] + 12, 1, "coffee");
+        change(&mut shop.memory);
+        show_text(&shop, 0, 200)
+    };
+    assert_eq!(show(&heap, &|_| ()), text("coffee", 0, 6, Life::Allocated));
+    // Longer than its block.
+    let long = show(&heap, &|m| m.put_text(blocks[0] + 12, 1, &"x".repeat(9)));
+    let unknown = Reason::NotText(Address(blocks[0] + 12));
+    assert_eq!(long, Value::Unknown(unknown));
+    heap.free(blocks[0]);
+    assert_eq!(show(&heap, &|_| ()), text("coffee", 0, 6, Life::Freed));
+    let reused = show(&heap, &|m| m.put_word(blocks[0], 0));
+    let freed = Reason::Freed(Address(blocks[0] + 12));
+    assert_eq!(reused, Value::Unknown(freed));
+}

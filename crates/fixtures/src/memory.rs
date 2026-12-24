@@ -21,6 +21,10 @@ impl MemoryPieces {
         bytes.map_or(0, u32::from_le_bytes)
     }
 
+    pub fn put_pieces(&mut self, other: &Self) {
+        self.bytes.extend(&other.bytes);
+    }
+
     /// Nobody can read these bytes any more.
     pub fn remove(&mut self, at: u32, length: u32) {
         self.bytes
@@ -36,6 +40,37 @@ impl MemoryPieces {
         self.put_word(class - 52, 8);
         self.put(text, &name.len().to_le_bytes()[..1]);
         self.put(text + 1, name.as_bytes());
+    }
+
+    /// A class with everything a program keeps about it. Takes 0x200 bytes on both
+    /// sides of `at`. The unit may be empty, then the class has no description.
+    pub fn put_class(&mut self, at: u32, unit: &str, name: &str, size: u32, parent: u32) {
+        self.put_object(at + 0x1f0, at, name);
+        self.put_word(at - 52, size);
+        self.put_word(at - 48, if parent == 0 { 0 } else { at - 0x100 });
+        self.put_word(at - 0x100, parent);
+        self.put_word(at - 72, if unit.is_empty() { 0 } else { at + 0x140 });
+        let short = |text: &str| {
+            let mut bytes = text.len().to_le_bytes()[..1].to_vec();
+            bytes.extend(text.as_bytes());
+            bytes
+        };
+        let mut description = vec![7];
+        description.extend(short(name));
+        description.extend([0; 10]);
+        description.extend(short(unit));
+        self.put(at + 0x140, &description);
+    }
+
+    /// The characters of a `string` start at `at`.
+    pub fn put_text(&mut self, at: u32, references: i32, text: &str) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        self.put(at - 12, &[0xb0, 0x04, 2, 0]);
+        self.put(at - 8, &references.to_le_bytes());
+        self.put(at - 4, &units.len().to_le_bytes()[..4]);
+        for (place, unit) in (at..).step_by(2).zip(units.iter().chain(&[0])) {
+            self.put(place, &unit.to_le_bytes());
+        }
     }
 
     /// An exception object of a class right below `Exception`.

@@ -3,7 +3,7 @@
 use crate::bytes::Bytes;
 use crate::names::make_readable;
 use crate::td32::{Line, Procedure, Variable, hide_temporaries};
-use crate::{Rva, Shape, Storage, Symbols, TypeId};
+use crate::{ClassInfo, Rva, Shape, Storage, Symbols, TypeId};
 
 /// `push ebp; mov ebp, esp`
 const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
@@ -62,6 +62,13 @@ pub struct Scope {
     /// Variables of the unit the procedure belongs to.
     pub globals: Vec<VariableInfo>,
     pub hidden_temporaries: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoundClasses<'a> {
+    InUnit(&'a [TypeId]),
+    /// The unit is not written, so it may be the class of another one.
+    ByName(&'a [TypeId]),
 }
 
 impl Symbols {
@@ -160,8 +167,12 @@ impl Symbols {
         let distance = at.0.checked_sub(procedure.start.0)?;
         let globals = self.tables.globals.iter();
         let globals = globals.filter(|variable| variable.module == procedure.module);
-        let (locals, hidden_locals) = self.describe(procedure.variables.iter());
-        let (globals, hidden_globals) = self.describe(globals);
+        let (locals, hidden_locals) = self.describe(procedure.variables.iter(), short_name);
+        let name_global = match self.tables.has_units {
+            true => short_name,
+            false => short_global_name,
+        };
+        let (globals, hidden_globals) = self.describe(globals, name_global);
         Some(Scope {
             frame_ready: self.has_frame(procedure, distance),
             locals,
@@ -172,6 +183,22 @@ impl Symbols {
 
     pub fn shape(&self, ty: TypeId) -> Shape {
         self.tables.shape(ty)
+    }
+
+    /// Nothing when the type is no class or its fields cannot be read.
+    pub fn class(&self, ty: TypeId) -> Option<ClassInfo> {
+        self.tables.class(ty, Bytes::new(&self.image))
+    }
+
+    /// Every class with this name. The compiler writes the unit of a class only
+    /// in some programs and never for a class of an implementation section, so
+    /// several may share a name without one.
+    pub fn find_classes(&self, unit: &str, class: &str) -> FoundClasses<'_> {
+        let path = format!("{unit}.{class}").replace('.', "@");
+        match self.tables.find_classes(&format!("@{path}")) {
+            [] => FoundClasses::ByName(self.tables.find_classes(class)),
+            found => FoundClasses::InUnit(found),
+        }
     }
 
     fn starts_with(&self, at: Rva, code: &[u8]) -> bool {
@@ -202,7 +229,10 @@ impl Symbols {
             .saturating_add(procedure.length.saturating_sub(1)));
         let last_line = self.line_at(procedure, last);
         let last_line = last_line.map_or(0, |line| line.at.0.saturating_sub(procedure.start.0));
+        // Optimized code has a start of the frame even where it builds none, and
+        // counts variables from the top of the stack.
         procedure.frame_start > 0
+            && self.starts_with(procedure.start, &BUILD_FRAME)
             && distance >= procedure.frame_start
             && distance <= procedure.frame_end.max(last_line)
     }
@@ -229,11 +259,12 @@ impl Symbols {
     fn describe<'a>(
         &self,
         variables: impl Iterator<Item = &'a Variable>,
+        shorten: impl Fn(&str) -> String,
     ) -> (Vec<VariableInfo>, usize) {
         let named = variables
             .map(|variable| {
                 let stored = self.tables.name(variable.name, Bytes::new(&self.image));
-                (short_name(&stored), *variable)
+                (shorten(&stored), *variable)
             })
             .collect();
         let (visible, hidden) = hide_temporaries(named);
@@ -256,6 +287,11 @@ fn short_name(stored: &str) -> String {
         Some((_, name)) => name.to_owned(),
         None => readable,
     }
+}
+
+/// Without names of units the compiler puts `_` before a variable of a unit.
+fn short_global_name(stored: &str) -> String {
+    short_name(stored.strip_prefix('_').unwrap_or(stored))
 }
 
 fn file_name(path: &str) -> &str {

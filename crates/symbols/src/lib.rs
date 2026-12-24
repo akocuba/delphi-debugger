@@ -20,7 +20,9 @@ mod td32;
 use bytes::Bytes;
 use td32::Tables;
 
-pub use lookup::{CodePlace, LineError, ProcedureInfo, Scope, StopPlace, VariableInfo};
+pub use lookup::{
+    CodePlace, FoundClasses, LineError, ProcedureInfo, Scope, StopPlace, VariableInfo,
+};
 pub use pe::ExeIdentity;
 
 /// Address relative to the start of the loaded program.
@@ -42,13 +44,46 @@ pub enum Storage {
 }
 
 /// Memory layout of a type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    Integer,
+    Integer {
+        bytes: u8,
+        is_signed: bool,
+    },
+    /// Eight bytes, a whole number of ten-thousandths.
+    Currency,
+    Single,
     Double,
+    Boolean,
+    /// One UTF-16 unit.
+    Char,
+    /// A reference to UTF-16 text, `string` in Delphi.
+    Text,
     /// A reference to an object. The declared class, not the actual one.
-    Class(String),
+    Class(TypeId),
+    /// The address of a variable of another type, a `var` parameter.
+    Reference(TypeId),
     Unsupported,
+}
+
+/// A class without the fields of its ancestors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassInfo {
+    pub parent: Option<TypeId>,
+    /// How many bytes its fields take, together with those of ancestors.
+    pub size: u32,
+    /// In the order of the source.
+    pub fields: Vec<FieldInfo>,
+    /// Names only. Reading a property may run code of the program.
+    pub properties: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldInfo {
+    pub name: String,
+    /// Distance from the start of the object.
+    pub offset: u32,
+    pub ty: TypeId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,9 +132,15 @@ impl Symbols {
         self.headers.identity
     }
 
-    /// Records of an unknown kind that were skipped.
+    /// Records of an unknown kind that were skipped, and classes whose fields
+    /// are written in an unknown way.
     pub fn skipped_records(&self) -> usize {
         self.tables.skipped_records
+    }
+
+    /// Records that say where in a procedure a variable is in a register.
+    pub fn register_ranges(&self) -> usize {
+        self.tables.register_ranges
     }
 }
 
@@ -118,6 +159,7 @@ pub struct DebugInfoCounts {
     pub procedures_without_frame: usize,
     pub variables: usize,
     pub register_variables: usize,
+    pub register_ranges: usize,
     pub skipped_records: usize,
 }
 

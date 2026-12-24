@@ -3,7 +3,7 @@
 //! The sample keeps a table right before its interesting procedures. It
 //! starts with a mark, so no address has to be written down here.
 
-use crate::{DOUBLE, DebugInfo, INTEGER, Procedure};
+use crate::{CURRENCY, DOUBLE, DebugInfo, INTEGER, Procedure};
 
 const MARK: &[u8] = b"DELPHI-DBG-TEST:";
 /// The length of the table behind the mark.
@@ -94,7 +94,8 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
         find(&|section| (section.rva..section.rva + section.virtual_size).contains(&product))?;
 
     let mut info = DebugInfo::new(SAMPLE_FILE);
-    let class = info.class(SAMPLE_CLASS);
+    let fields = [("FCount", 4, INTEGER), ("FPrice", 8, CURRENCY)];
+    let class = info.class_with(SAMPLE_CLASS, None, 16, &fields);
     info.procedure(&Procedure {
         name: "@Sample@TSample@Compute$qqri",
         section: text,

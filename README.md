@@ -2,7 +2,7 @@
 
 Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
 
-**Stan: etap 2 odebrany.** Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Czytelne typy to `Integer`, `Double` i klasa obiektu. Pozostałe mają opis „nieobsługiwany”. Dalsze typy są w planie.
+**Stan: etap 2 odebrany.** Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Z etapu 3 działają pola obiektów i ścieżki, na przykład `Item.FPrice`. Czytelne typy to liczby całkowite, `Currency`, `Single`, `Double`, `Boolean`, `Char`, `string`, obiekty i parametry `var` tych typów. Pozostałe, na przykład rekordy, tablice, wyliczenia i `Extended`, mają opis „nieobsługiwany”. Są w planie.
 
 ## Czego nie widzi
 
@@ -12,7 +12,7 @@ Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej l
 
 ## Użycie
 
-Program musi być zbudowany w Delphi z włączonym *Project Options, Linking, Debug information* i wyłączoną optymalizacją. Czy plik się nadaje, sprawdza polecenie, które go nie uruchamia:
+Program musi być zbudowany w Delphi z włączonym *Project Options, Linking, Debug information* i wyłączoną optymalizacją. Z optymalizacją część zmiennych żyje w rejestrach albo na stosie bez ramki i jest wtedy „nieznana”. Czy plik się nadaje, sprawdza polecenie, które go nie uruchamia:
 
 ```powershell
 delphi-debugger.exe check-exe C:\Projekt\Program.exe
@@ -42,7 +42,7 @@ Klient MCP uruchamia serwer z argumentami:
 | `step` | krok od breakpointu lub poprzedniego kroku: `over` do następnej linii, `into` także do naszej procedury wywołanej wprost z tej linii, `out` do naszej procedury, która wywołała bieżącą |
 | `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
 | `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. `thread` wybiera inny wątek |
-| `variables` | zmienne procedury i jej modułu. `frame` to numer ze `stack` wywołanego bez `thread`, a gdy go nie ma, najbliższa procedura ze źródłem |
+| `variables` | zmienne procedury i jej modułu. Z `name` jedna wartość dokładniej: ścieżka przez pola, wszystkie pola obiektu, dłuższy tekst. `from` oddaje dalszą część. `frame` to numer ze `stack` wywołanego bez `thread`, a gdy go nie ma, najbliższa procedura ze źródłem |
 | `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu |
 | `end` | kończy sesję |
 
@@ -61,7 +61,10 @@ Klient MCP uruchamia serwer z argumentami:
 - **Lista wyjątków jest pełna od Windows 10.** W starszym może zabraknąć wyjątku zgłoszonego dokładnie w chwili pauzy lub przechodzenia breakpointu.
 - **Tekst wyjątku pochodzi z programu**, więc może zawierać dane użytkownika. Nie ma go w części „Do raportu”.
 - **Pauza pokazuje główny wątek**, bo to on obsługuje okna. Pod stosem są inne wątki z naszym kodem.
-- **Obiekt po `Free` ma dopisek.** Delphi zostawia w pamięci stare bajty, więc zwolniony obiekt wygląda jak żywy. Debugger sprawdza zapis menedżera pamięci Delphi i dopisuje „pamięć już zwolniona”. Gdy zapis nie jest jasny, na przykład przy innym menedżerze pamięci albo gdy wątek stanął w środku jego pracy, dopisek brzmi „nie potwierdzono”. Jednego nie da się wykryć: gdy program zajął to samo miejsce nowym obiektem, widać nowy.
+- **Nazwa znaczy to samo, co w kodzie.** Najpierw zmienna lokalna, potem pole `Self`, potem zmienna modułu. Gdy kilka bloków ma zmienną o tej samej nazwie, widać wszystkie. Debugger czyta tylko pola. Właściwość może uruchamiać kod programu, więc jej nie oblicza, ale podpowiada pole o nazwie z `F` na początku.
+- **Pola pochodzą z klasy, którą obiekt naprawdę ma**, nie z typu zmiennej. Debugger bierze jej opis tylko wtedy, gdy zgadzają się nazwa, moduł i rozmiar. Inaczej wymienia klasę, której pola są nieznane, i pokazuje pola pozostałych.
+- **Zmienna przed pierwszym przypisaniem ma przypadkową wartość z pamięci.** Debugger tego nie wykryje, trzeba sprawdzić w źródle, czy linia z przypisaniem już się wykonała. Przykład to `Result` na początku funkcji.
+- **Obiekt i tekst po zwolnieniu mają dopisek.** Delphi zostawia w pamięci stare bajty, więc zwolniony obiekt wygląda jak żywy. Dopisek ma też wartość, do której droga prowadzi przez zwolniony obiekt. Debugger sprawdza zapis menedżera pamięci Delphi i dopisuje „pamięć już zwolniona”. Gdy zapis nie jest jasny, na przykład przy innym menedżerze pamięci albo gdy wątek stanął w środku jego pracy, dopisek brzmi „nie potwierdzono”. Jednego nie da się wykryć: gdy program zajął to samo miejsce nowym obiektem, widać nowy.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
 - **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Gdy pytanie przyjdzie tuż po takim wznowieniu, ten sam przebieg linii może zatrzymać się drugi raz i podnieść licznik trafień. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi. Tak samo działa `step`, którego odpowiedź podaje zatrzymanie. Program, który po `start` stoi przed pierwszą instrukcją, czeka bez limitu.
@@ -85,8 +88,8 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 | Moduł | Wie | Ukrywa |
 |---|---|---|
 | [`symbols`](crates/symbols/src/lib.rs) | co plik exe mówi o swoich źródłach | format TD32. Sprawdza cały plik raz, późniejsze pytania nie kończą się błędem formatu |
-| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów, klas i wyjątków, [zapis menedżera pamięci](crates/values/src/heap.rs). Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
-| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs), [koniec kroku](crates/session/src/step.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
+| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ tekstów, klas i wyjątków, [drogę do pola obiektu](crates/values/src/object.rs), [zapis menedżera pamięci](crates/values/src/heap.rs). Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
+| [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [znaczenie nazwy w danym miejscu](crates/session/src/look_up.rs), [odtwarzanie stosu](crates/session/src/stack.rs), [koniec kroku](crates/session/src/step.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
 | [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie, [praca poza procesem klienta](crates/server/src/apart.rs) |
 | [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |
@@ -136,6 +139,12 @@ Testy nie potrzebują Delphi. Część z nich wymusza odmowy Windows przez opcj�
 
 ```powershell
 $env:DELPHI_TEST_FILES = "C:\folder"; cargo test -p symbols --test delphi -- --ignored
+```
+
+Dwa testy losowe sprawdzają reguły, których złamania nikt by nie zauważył: [stos](crates/session/tests/stack.rs) i [wartości](crates/values/tests/random.rs) są prawdziwe, oznaczone albo nieznane. Dłuższy przebieg:
+
+```powershell
+$env:ROUNDS = "40000"; cargo test --release -p values --test random
 ```
 
 Pliki do przeniesienia na inny komputer tworzy `python tools/package.py`. CI robi to samo dla każdego commitu w `main` i podaje sumy SHA256.

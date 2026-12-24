@@ -63,7 +63,7 @@ global_asm!(
     ".globl _sample_compute",
     "_sample_compute:", // line 10: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp, as Delphi writes it
     "add esp, -12",
     "mov [ebp-4], eax",
     "mov [ebp-8], edx",
@@ -107,7 +107,7 @@ global_asm!(
     ".globl _sample_total",
     "_sample_total:", // line 30: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "31:", // Apply(Amount)
     "call _sample_apply",
@@ -136,7 +136,7 @@ global_asm!(
     ".globl _sample_fail",
     "_sample_fail:", // line 40: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "41:", // raise ESampleError.Create(...)
     "mov eax, offset _sample_error",
@@ -149,7 +149,7 @@ global_asm!(
     ".globl _sample_descend",
     "_sample_descend:", // line 50: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "51:", // if Depth > 0 then Descend(Depth - 1)
     "mov edx, [ebp-4]",
@@ -167,7 +167,7 @@ global_asm!(
     ".globl _sample_rest",
     "_sample_rest:", // line 60: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "61:", // Window.ShowModal
     "call _sample_wait",
@@ -179,7 +179,7 @@ global_asm!(
     ".globl _sample_spin",
     "_sample_spin:", // line 70: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "push eax",
     "71:", // while not Ready and (Rounds > 0) do Dec(Rounds); Spin(Depth - 1)
@@ -206,7 +206,7 @@ global_asm!(
     ".globl _sample_outer",
     "_sample_outer:", // line 80: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push 44",
     "81:", // Older
     "call _sample_older",
@@ -220,7 +220,7 @@ global_asm!(
     "84:",
     "_sample_older:", // line 85: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "add esp, -16",
     "86:", // Keep(77)
     "mov edx, 77",
@@ -232,7 +232,7 @@ global_asm!(
     "88:",
     "_sample_keep:", // line 90: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
     "add esp, -64", // an array that nothing has filled yet
     "91:",          // if Item <> 77 then Smash
@@ -246,7 +246,7 @@ global_asm!(
     "93:",
     "_sample_smash:", // line 95: begin
     "push ebp",
-    "mov ebp, esp",
+    ".byte 0x8b, 0xec", // mov ebp, esp
     "push dword ptr [ebp]",
     "96:", // Items[High(Items) + 1] := 5
     "mov dword ptr [ebp], 5",
@@ -263,12 +263,37 @@ global_asm!(
     ".long _sample_class", // a Delphi class table points to itself
     ".zero 28",
     ".long _sample_class_name",
-    ".zero 52",
+    ".long 20", // the size of an object with the hidden field at its end
+    ".long _sample_class_parent",
+    ".zero 44",
     "_sample_class:",
     ".long 0",
+    "_sample_class_parent:",
+    ".long _sample_known_class",
+    ".long _sample_known_class", // the only class with fields in the debug information
+    ".zero 12",
+    ".long _sample_known_description",
+    ".zero 12",
+    ".long _sample_known_name",
+    ".long 20",
+    ".zero 48",
+    "_sample_known_class:",
+    ".long 0",
+    "_sample_known_description:",
+    ".byte 7",
+    "_sample_known_name:",
+    ".byte 7",
+    ".ascii \"TSample\"",
+    ".zero 10",
+    ".byte 6",
+    ".ascii \"Sample\"",
+    ".balign 4",
     ".globl _sample_object",
     "_sample_object:",
     ".long _sample_class",
+    ".long 21",
+    ".quad 85000", // 8.5 as Currency
+    ".long 0",
     "_sample_class_name:",
     ".byte 14",
     ".ascii \"TDerivedSample\"",

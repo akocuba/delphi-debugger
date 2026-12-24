@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fixtures::sample_exe;
 use process::WindowsProgram;
@@ -170,6 +170,17 @@ fn shows_variables_of_a_launched_program() {
     assert_contains(&shown, &expected);
     let one = client.call_ok("variables", json!({ "name": "doubled" }));
     assert_eq!(one, "Sample.TSample.Compute, Sample.pas:12\nDoubled = 42");
+    let price = client.call_ok("variables", json!({ "name": "fprice" }));
+    assert!(price.ends_with("\nSelf.FPrice = 8.5000"), "{price}");
+    let whole = client.call_ok("variables", json!({ "name": "Self" }));
+    let expected = [
+        "pól 2: TDerivedSample nieznane, TSample 2",
+        "z TSample:\n  FCount = 21\n  FPrice = 8.5000",
+        "Nieznane pola klas: TDerivedSample.",
+    ];
+    assert_contains(&whole, &expected);
+    let missing = client.call("variables", json!({ "name": "Self.Price" }));
+    assert_contains(&missing.unwrap_err(), &["variables(name: \"Self.FPrice\")"]);
     let ended = client.call_ok("end", json!({}));
     assert_contains(&ended, &["z kodem 1.", "trafienia breakpointów: 2"]);
     // Delphi must be able to build the program again. Windows needs a moment.
@@ -486,7 +497,10 @@ fn explains_refusals() {
 fn warns_about_sources_newer_than_the_program() {
     let folder = sample_exe().with_file_name("sources");
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("SAMPLE.PAS"), "").unwrap();
+    // The program may have been built a moment ago.
+    let source = std::fs::File::create(folder.join("SAMPLE.PAS")).unwrap();
+    let later = SystemTime::now() + Duration::from_secs(60);
+    source.set_modified(later).unwrap();
     let mut client = Client::new(sample_exe(), &["--sources", folder.to_str().unwrap()]);
     client.call_ok("start", json!({}));
     let place = json!({ "file": "Sample.pas", "line": 12 });
@@ -538,6 +552,7 @@ fn check_exe_reports_numbers_without_names() {
     let expected = [
         "Informacje TD32: tak",
         "Linie: 35",
+        "Zakresy rejestrów: 0",
         "Ślady optymalizacji: nie",
         "Pakiety BPL: nie",
     ];

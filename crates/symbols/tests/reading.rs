@@ -1,8 +1,11 @@
 //! Reads small files built by the tests. No Delphi and no Windows needed.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use fixtures::{CURRENCY, DOUBLE, DebugInfo, INTEGER, Procedure, build_empty_exe};
-use symbols::{Inspection, LineError, Rva, Shape, StopPlace, Storage, Symbols, SymbolsError};
+use fixtures::{CURRENCY, DOUBLE, DebugInfo, EXTENDED, INTEGER, Procedure, build_empty_exe};
+use symbols::{
+    FoundClasses, Inspection, LineError, Rva, Shape, StopPlace, Storage, Symbols, SymbolsError,
+    TypeId,
+};
 
 const CODE: u16 = 1;
 const DATA: u16 = 2;
@@ -10,7 +13,14 @@ const DATA: u16 = 2;
 /// Line 20 is `begin`, line 21 the first statement, line 23 `end`.
 fn describe_basket() -> DebugInfo {
     let mut info = DebugInfo::new("Basket.pas");
-    let class = info.class("@Basket@TBasket");
+    let base = info.class_with("@Basket@TBase", None, 8, &[("FCount", 4, INTEGER)]);
+    let property = info.property(CURRENCY);
+    let fields = [
+        ("FTotal", 8, CURRENCY),
+        ("Total", 0, property),
+        ("FNext", 16, 0),
+    ];
+    let class = info.class_with("@Basket@TBasket", Some(base), 20, &fields);
     info.procedure(&Procedure {
         name: "@Basket@TBasket@Add$qqri",
         section: CODE,
@@ -47,9 +57,7 @@ fn describe_basket() -> DebugInfo {
 }
 
 fn build(info: &DebugInfo) -> Vec<u8> {
-    let mut exe = build_empty_exe();
-    exe.extend(info.build());
-    exe
+    info.build_exe()
 }
 
 fn read_basket() -> Symbols {
@@ -59,9 +67,7 @@ fn read_basket() -> Symbols {
 /// Only the code tells whether a library procedure builds a frame.
 #[test]
 fn describes_procedures_without_lines() {
-    let mut exe = build(&describe_basket());
-    exe[0x210..0x213].copy_from_slice(&[0x55, 0x8b, 0xec]);
-    let symbols = Symbols::read(exe).unwrap();
+    let symbols = read_basket();
     let describe = |at| {
         let found = symbols.describe_procedure(Rva(at))?;
         Some((found.name, found.start, found.builds_frame))
@@ -152,8 +158,144 @@ fn lists_variables_and_hides_the_ones_from_the_compiler() {
     assert_eq!(scope.globals[0].name, "Total");
     assert_eq!(scope.globals[0].storage, Storage::Global(Rva(0x2008)));
     let shapes: Vec<_> = scope.locals.iter().map(|v| symbols.shape(v.ty)).collect();
-    let class = Shape::Class("Basket.TBasket".to_owned());
-    assert_eq!(shapes, [class, Shape::Integer, Shape::Unsupported]);
+    let [Shape::Class(class), count, price] = shapes[..] else {
+        panic!("{shapes:?}");
+    };
+    assert_eq!(count, INTEGER_SHAPE);
+    assert_eq!(price, Shape::Currency);
+    let class = symbols.class(class).unwrap();
+    assert_eq!(class.size, 20);
+    let fields: Vec<_> = class.fields.iter().map(|f| (&*f.name, f.offset)).collect();
+    assert_eq!(fields, [("FTotal", 8), ("FNext", 16)]);
+    assert_eq!(class.properties, ["Total"]);
+    let base = symbols.class(class.parent.unwrap()).unwrap();
+    assert_eq!((base.parent, base.size), (None, 8));
+    assert_eq!(symbols.shape(base.fields[0].ty), INTEGER_SHAPE);
+}
+
+const INTEGER_SHAPE: Shape = Shape::Integer {
+    bytes: 4,
+    is_signed: true,
+};
+
+#[test]
+fn knows_the_size_and_the_sign_of_simple_types() {
+    let symbols = read_basket();
+    let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
+    for (ty, shape) in [
+        (0x20, integer(1, false)),
+        (0x30, Shape::Boolean),
+        (0x40, Shape::Single),
+        (DOUBLE, Shape::Double),
+        (0x71, Shape::Char),
+        (0x72, integer(2, true)),
+        (0x73, integer(2, false)),
+        (0x75, integer(4, false)),
+        (0x76, integer(8, true)),
+        (0x77, integer(8, false)),
+        (EXTENDED, Shape::Unsupported),
+        (0x5000, Shape::Unsupported),
+    ] {
+        assert_eq!(symbols.shape(TypeId(ty)), shape, "{ty:x}");
+    }
+}
+
+#[test]
+fn tells_references_from_pointers() {
+    let mut info = describe_basket();
+    let class = info.class("TItem");
+    let text = info.text();
+    let types = [
+        text,
+        info.reference(INTEGER),
+        info.reference(class),
+        info.visible_pointer(INTEGER),
+        info.visible_pointer(class - 1),
+    ];
+    let symbols = Symbols::read(build(&info)).unwrap();
+    assert_eq!(
+        types.map(|ty| symbols.shape(TypeId(ty))),
+        [
+            Shape::Text,
+            Shape::Reference(TypeId(INTEGER)),
+            Shape::Reference(TypeId(class)),
+            Shape::Unsupported,
+            Shape::Unsupported,
+        ]
+    );
+}
+
+#[test]
+fn finds_classes_by_unit_and_name() {
+    let mut info = describe_basket();
+    let first = info.class("TItem");
+    let second = info.class("TItem");
+    let nested = info.class("@System@Classes@TList@TPart");
+    let symbols = Symbols::read(build(&info)).unwrap();
+    let found = |unit, name| match symbols.find_classes(unit, name) {
+        FoundClasses::InUnit(found) => (true, found.iter().map(|ty| ty.0).collect::<Vec<_>>()),
+        FoundClasses::ByName(found) => (false, found.iter().map(|ty| ty.0).collect()),
+    };
+    assert_eq!(
+        found("Unit1", "TItem"),
+        (false, vec![first - 1, second - 1])
+    );
+    assert_eq!(
+        found("system.classes", "TList.TPart"),
+        (true, vec![nested - 1])
+    );
+    assert!(found("BASKET", "TBasket").0);
+    // The unit is written for this class, so it is not the one of another unit.
+    assert_eq!(found("Other", "TBasket"), (false, vec![]));
+}
+
+/// The number of members is written apart from the list.
+#[test]
+fn a_class_written_in_an_unknown_way_has_no_fields() {
+    let info = describe_basket();
+    let whole = build(&info);
+    let count = whole.windows(4).position(|bytes| bytes == [4, 0, 6, 0]);
+    let mut damaged = whole.clone();
+    damaged[count.unwrap() + 2] = 4;
+    let symbols = Symbols::read(damaged).unwrap();
+    assert_eq!(symbols.skipped_records(), 1);
+    let FoundClasses::InUnit([class]) = symbols.find_classes("Basket", "TBasket") else {
+        panic!("not found");
+    };
+    assert_eq!(symbols.class(*class), None);
+    assert_eq!(Symbols::read(whole).unwrap().skipped_records(), 0);
+}
+
+#[test]
+fn drops_the_mark_of_unit_variables() {
+    let names = |stored: &[&str]| {
+        let mut info = DebugInfo::new("Basket.pas");
+        info.procedure(&Procedure {
+            name: "@Show",
+            section: CODE,
+            distance: 0,
+            length: 8,
+            frame_start: 1,
+            frame_end: 8,
+            locals: &[("_Own", -4, INTEGER)],
+            registers: &[],
+        });
+        for name in stored {
+            info.global(name, DATA, 0, INTEGER);
+        }
+        info.line(CODE, 0, 1);
+        let scope = Symbols::read(build(&info)).unwrap().scope_at(Rva(0x1000));
+        let scope = scope.unwrap();
+        assert_eq!(scope.locals[0].name, "_Own");
+        let globals = scope.globals.into_iter().map(|variable| variable.name);
+        globals.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&["_Counter", "__Own", "Fixed"]),
+        ["Counter", "_Own", "Fixed"]
+    );
+    // With names of units the underscore comes from the source.
+    assert_eq!(names(&["@Basket@Counter", "_Own"]), ["Counter", "_Own"]);
 }
 
 #[test]
@@ -173,6 +315,29 @@ fn knows_where_the_frame_exists() {
     );
     assert!(!is_ready(0x103b));
     assert!(!is_ready(0x1050), "a procedure without a frame");
+}
+
+/// The debug information gives a start of the frame here too, but variables are
+/// counted from the top of the stack. From a frame they would be wrong.
+#[test]
+fn optimized_code_without_a_frame_has_none() {
+    let mut info = describe_basket();
+    info.procedure_without_frame(&Procedure {
+        name: "@Basket@Quick$qqrv",
+        section: CODE,
+        distance: 0x60,
+        length: 0x20,
+        frame_start: 6,
+        frame_end: 0x1c,
+        locals: &[("Full", 8, CURRENCY)],
+        registers: &[],
+    });
+    info.line(CODE, 0x60, 35);
+    let symbols = Symbols::read(build(&info)).unwrap();
+    for at in 0x1060..0x1080 {
+        assert!(!symbols.scope_at(Rva(at)).unwrap().frame_ready);
+        assert!(!symbols.is_frame_ready(Rva(at)));
+    }
 }
 
 #[test]
@@ -198,6 +363,24 @@ fn skips_records_of_an_unknown_kind() {
     info.symbol(0x7777, &[1, 2, 3]);
     let symbols = Symbols::read(build(&info)).unwrap();
     assert_eq!(symbols.skipped_records(), 1);
+}
+
+#[test]
+fn checks_ranges_of_registers() {
+    let read = |data: &[u8]| {
+        let mut info = DebugInfo::new("Basket.pas");
+        // Outside every procedure, so the range has no room.
+        info.symbol(0x211, data);
+        info.line(CODE, 0, 1);
+        Symbols::read(build(&info)).map(|symbols| symbols.register_ranges())
+    };
+    let range = |length| [1, 0, 0, 0, 0, 0, length, 0, 0, 0, 17, 0];
+    assert_eq!(read(&range(0)), Ok(1));
+    assert!(read(&range(1)).is_err(), "outside the procedure");
+    assert!(read(&range(0)[..11]).is_err(), "too short");
+    let mut two = range(0);
+    two[0] = 2;
+    assert!(read(&two).is_err(), "two ranges in the place of one");
 }
 
 #[test]
@@ -246,7 +429,11 @@ fn survives_every_single_byte_change() {
                 let _ = symbols.locate(Rva(at));
                 if let Some(scope) = symbols.scope_at(Rva(at)) {
                     let all = scope.locals.iter().chain(&scope.globals);
-                    all.for_each(|variable| drop(symbols.shape(variable.ty)));
+                    for variable in all {
+                        if let Shape::Class(class) = symbols.shape(variable.ty) {
+                            drop(symbols.class(class));
+                        }
+                    }
                 }
             }
         }
@@ -275,6 +462,8 @@ fn inspection_counts_without_names() {
     });
     info.line(CODE, 0x60, 50);
     assert_eq!(counts(&info).register_variables, 1);
+    assert_eq!(counts(&info).register_ranges, 1);
+    assert_eq!(counts(&info).skipped_records, 0);
     assert!(counts(&info).looks_optimized());
 }
 

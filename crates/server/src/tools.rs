@@ -34,6 +34,7 @@ pub enum Request {
     Variables {
         name: Option<String>,
         frame: usize,
+        from: u32,
     },
     End(End),
 }
@@ -151,18 +152,24 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "variables",
-        description: "Pokazuje zmienne lokalne procedury i zmienne jej modułu.",
+        description: "Pokazuje zmienne lokalne procedury i zmienne jej modułu, a z name jedną wartość dokładniej: pola obiektu albo dłuższy tekst. Zmienna przed pierwszym przypisaniem ma przypadkową wartość z pamięci, więc sprawdź w źródle, czy linia z przypisaniem już się wykonała.",
         arguments: &[
             (
                 "name",
                 "string",
-                "Tylko zmienna o tej nazwie. Bez nazwy: do 100 zmiennych, najpierw lokalne.",
+                "Zmienna albo ścieżka przez pola, np. Item, Item.FPrice, Self.FOwner.FName. Samo FPrice znaczy w metodzie Self.FPrice. Tylko pola, bez właściwości, wywołań i działań. Bez name: do 100 zmiennych, najpierw lokalne.",
                 false,
             ),
             (
                 "frame",
                 "integer",
                 "Numer procedury ze stack bez argumentu thread, bo zmienne są tylko z wątku, który stoi w zatrzymaniu. Domyślnie 1, najbliższa procedura ze źródłem.",
+                false,
+            ),
+            (
+                "from",
+                "integer",
+                "Ile znaków tekstu albo pól obiektu z name pominąć, gdy odpowiedź mówi, że jest ich więcej.",
                 false,
             ),
         ],
@@ -256,6 +263,7 @@ pub fn read_request(tool: &str, arguments: &Value) -> Result<Request, String> {
         "variables" => Request::Variables {
             name: text("name")?,
             frame: number("frame")?.map_or(1, |frame| frame as usize),
+            from: number("from")?.unwrap_or(0),
         },
         "stack" => Request::Stack {
             thread: number("thread")?,

@@ -15,13 +15,14 @@ use std::ops::Range;
 
 use crate::{Address, Memory, Unreadable, read_address, read_array};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// From the best to the worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Life {
     Allocated,
-    /// The bytes may be old.
-    Freed,
     /// Another memory manager, or this one was stopped in the middle of its work.
     Unconfirmed,
+    /// The bytes may be old.
+    Freed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ const AFTER_FREE: u32 = 8;
 const MEDIUM_SIZE: u32 = 0x7fff_fff0;
 /// Medium blocks are cut from pieces of this size.
 const MEDIUM_PIECE: u32 = 0x14_0000;
+const SMALLEST_MEDIUM: u32 = 2864;
 
 const POOL_HEADER: u32 = 32;
 const LARGE_HEADER: u32 = 16;
@@ -127,10 +129,11 @@ fn examine_small(memory: &dyn Memory, at: u32, pool: u32) -> Result<Block, Unrea
     })
 }
 
-/// Both neighbours have to agree.
+/// Both neighbours have to agree. A new block may have anything where the word
+/// before an old one was, one letter of a text is enough to look like a size.
 fn examine_medium(memory: &dyn Memory, at: u32, header: u32) -> Result<Block, Unreadable> {
     let size = header & MEDIUM_SIZE;
-    if size == 0 || size > MEDIUM_PIECE {
+    if !(SMALLEST_MEDIUM..=MEDIUM_PIECE).contains(&size) {
         return Ok(UNCONFIRMED);
     }
     let next = read_before(memory, at.wrapping_add(size), 4)?;
@@ -139,6 +142,14 @@ fn examine_medium(memory: &dyn Memory, at: u32, header: u32) -> Result<Block, Un
             0 => UNCONFIRMED,
             _ => FREED,
         });
+    }
+    let is_last = next == MEDIUM;
+    let is_block = match next & KIND {
+        MEDIUM | POOL => (SMALLEST_MEDIUM..=MEDIUM_PIECE).contains(&(next & MEDIUM_SIZE)),
+        kind => kind == MEDIUM | FREE,
+    };
+    if !is_last && !is_block {
+        return Ok(UNCONFIRMED);
     }
     if header & AFTER_FREE != 0 {
         let distance = read_before(memory, at, 8)?;

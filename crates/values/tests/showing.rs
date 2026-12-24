@@ -1,7 +1,7 @@
 //! Reads values from memory put together by the tests.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, INTEGER, MemoryPieces, build_empty_exe};
+use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, EXTENDED, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{Address, Life, Memory, Place, Program, Reason, Unreadable, Value, read_message};
 
@@ -39,8 +39,7 @@ fn read_symbols() -> (Symbols, u32) {
     let mut info = DebugInfo::new("Unit1.pas");
     let class = info.class("@Unit1@TBase");
     info.line(1, 0, 1);
-    let mut exe = build_empty_exe();
-    exe.extend(info.build());
+    let exe = info.build_exe();
     (Symbols::read(exe).unwrap(), class)
 }
 
@@ -50,6 +49,27 @@ fn shows_numbers() {
     assert_eq!(integer, Value::Integer(-5));
     let double = show_at(DOUBLE, |m| m.put(0x100, &1.5_f64.to_le_bytes()));
     assert_eq!(double, Value::Double(1.5));
+    let show = |ty, bytes: &[u8]| show_at(ty, |m| m.put(0x100, bytes));
+    let full = [0xff; 8];
+    for (ty, expected) in [
+        (0x20, 0xff),
+        (0x72, -1),
+        (0x73, 0xffff),
+        (0x74, -1),
+        (0x75, 0xffff_ffff),
+        (0x76, -1),
+        (0x77, 0xffff_ffff_ffff_ffff),
+    ] {
+        assert_eq!(show(ty, &full), Value::Integer(expected), "{ty:x}");
+    }
+    assert_eq!(
+        show(0x76, &i64::MIN.to_le_bytes()),
+        Value::Integer(i64::MIN.into())
+    );
+    assert_eq!(show(CURRENCY, &full), Value::Currency(-1));
+    assert_eq!(show(0x40, &1.5_f32.to_le_bytes()), Value::Single(1.5));
+    assert_eq!(show(0x30, &[5]), Value::Boolean(5));
+    assert_eq!(show(0x71, &[0x42, 0x01]), Value::Char(0x142));
 }
 
 #[test]
@@ -79,6 +99,18 @@ fn tells_nil_from_a_stray_reference() {
         memory.put_word(0x5000, 0x5000);
     });
     assert_eq!(freed, Value::Unknown(Reason::NotAnObject(Address(0x5000))));
+
+    // Something else is written in the memory of a freed object.
+    let mut heap = DelphiHeap::default();
+    let block = heap.allocate(12);
+    heap.allocate(12);
+    heap.free(block);
+    let reused = show_at(class, |memory| {
+        *memory = heap.memory.clone();
+        memory.put_word(0x100, block);
+        memory.put_word(block, 0x10);
+    });
+    assert_eq!(reused, Value::Unknown(Reason::Freed(Address(block))));
 }
 
 const CLASS: u32 = 0x1800;
@@ -170,6 +202,28 @@ fn old_marks_do_not_make_a_block_alive() {
     assert_eq!(show_life(&heap, blocks[3], 12), Life::Unconfirmed);
 }
 
+/// A block of another size took the place, and its text is where the word before
+/// the old block was.
+#[test]
+fn a_letter_is_not_a_size() {
+    let mut heap = DelphiHeap::default();
+    let old = [heap.allocate(36), heap.allocate(36)][1];
+    // The word before the block, then the one before the next block.
+    let mut look = |own: u32, next: u32| {
+        heap.memory.put_word(old - 4, own);
+        heap.memory.put_word(old + (own & !15) - 4, next);
+        show_life(&heap, old, 36)
+    };
+    let (letter, sign) = (u32::from('b'), u32::from('\u{4e02}'));
+    let block = 2864 | 2;
+    assert_eq!(look(letter, block), Life::Unconfirmed, "too small");
+    assert_eq!(look(sign, 0), Life::Unconfirmed, "nothing follows");
+    assert_eq!(look(sign, letter), Life::Unconfirmed, "a letter follows");
+    // Everything agrees here, also with the last block of a piece.
+    assert_eq!(look(sign, block), Life::Allocated);
+    assert_eq!(look(sign, 2), Life::Allocated);
+}
+
 #[test]
 fn an_unclear_block_is_not_called_alive() {
     // Such a block has room for 12 bytes.
@@ -201,8 +255,8 @@ fn an_unclear_block_is_not_called_alive() {
 fn never_invents_a_value() {
     let missing = show_at(DOUBLE, |m| m.put_word(0x100, 0));
     assert_eq!(missing, Value::Unknown(Reason::Unreadable(Address(0x100))));
-    let unsupported = show_at(CURRENCY, |m| m.put(0x100, &[0; 8]));
-    let reason = Reason::UnsupportedType(TypeId(CURRENCY));
+    let unsupported = show_at(EXTENDED, |m| m.put(0x100, &[0; 10]));
+    let reason = Reason::UnsupportedType(TypeId(EXTENDED));
     assert_eq!(unsupported, Value::Unknown(reason));
 }
 

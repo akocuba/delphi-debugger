@@ -4,12 +4,14 @@
 //! reason, never a zero or `nil`.
 
 mod heap;
+mod object;
 
 use std::ops::Range;
 
 use symbols::{Shape, Symbols, TypeId};
 
 pub use heap::Life;
+pub use object::{Field, Fields, Found, MissingField, PathError};
 
 /// Address in the memory of the debugged program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,8 +46,15 @@ pub struct Place {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
-    Integer(i32),
+    Integer(i128),
+    /// Ten-thousandths.
+    Currency(i64),
+    Single(f32),
     Double(f64),
+    /// Zero is false. Anything else is true, though only 1 is usual.
+    Boolean(u8),
+    Char(u16),
+    Text(Text),
     /// An object with the class it really has, which may descend from the
     /// declared one.
     Object {
@@ -57,15 +66,35 @@ pub enum Value {
     Unknown(Reason),
 }
 
+/// A part of a text. Lengths count UTF-16 units, as `Length` in Delphi does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Text {
+    pub units: Vec<u16>,
+    /// How many units come before the read ones.
+    pub from: u32,
+    pub length: u32,
+    pub life: Life,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Unreadable(Address),
     /// The reference does not lead to an object.
     NotAnObject(Address),
+    /// The reference does not lead to a text.
+    NotText(Address),
+    /// The memory is given back and something else is written there.
+    Freed(Address),
     UnsupportedType(TypeId),
     /// The procedure has no frame at this point.
     NoFrame,
     InRegister,
+}
+
+impl From<Unreadable> for Reason {
+    fn from(Unreadable(at): Unreadable) -> Self {
+        Self::Unreadable(at)
+    }
 }
 
 /// Distances from the class pointer of an object, Win32.
@@ -82,20 +111,93 @@ const MESSAGE: u32 = 4;
 const MOST_ANCESTORS: usize = 64;
 const MOST_CHARACTERS: u32 = 200;
 
+/// Before the first character of a text: its encoding, the size of a character,
+/// the number of references and the length.
+const TEXT_HEADER: u32 = 12;
+const UTF_16: u16 = 1200;
+
 impl Program<'_> {
+    /// At most 200 characters of a text and only the class of an object.
     pub fn show(&self, place: Place) -> Value {
-        let memory = self.memory;
-        let read = match self.symbols.shape(place.ty) {
-            Shape::Integer => {
-                read_array(memory, place.at).map(|b| Value::Integer(i32::from_le_bytes(b)))
+        self.show_part(place, 0, MOST_CHARACTERS)
+    }
+
+    /// Another part of a long text. Other values are the same for every part.
+    pub fn show_part(&self, place: Place, from: u32, most: u32) -> Value {
+        let shown = self
+            .follow(place)
+            .and_then(|place| self.read(place, from, most));
+        shown.unwrap_or_else(Value::Unknown)
+    }
+
+    fn read(&self, place: Place, from: u32, most: u32) -> Result<Value, Reason> {
+        let (memory, at) = (self.memory, place.at);
+        Ok(match self.symbols.shape(place.ty) {
+            Shape::Integer { bytes, is_signed } => {
+                Value::Integer(read_integer(memory, at, bytes, is_signed)?)
             }
-            Shape::Double => {
-                read_array(memory, place.at).map(|b| Value::Double(f64::from_le_bytes(b)))
+            Shape::Currency => Value::Currency(i64::from_le_bytes(read_array(memory, at)?)),
+            Shape::Single => Value::Single(f32::from_le_bytes(read_array(memory, at)?)),
+            Shape::Double => Value::Double(f64::from_le_bytes(read_array(memory, at)?)),
+            Shape::Boolean => Value::Boolean(u8::from_le_bytes(read_array(memory, at)?)),
+            Shape::Char => Value::Char(u16::from_le_bytes(read_array(memory, at)?)),
+            Shape::Text => return self.show_text(read_address(memory, at)?, from, most),
+            Shape::Class(_) => self.show_object(read_address(memory, at)?),
+            Shape::Reference(_) | Shape::Unsupported => {
+                return Err(Reason::UnsupportedType(place.ty));
             }
-            Shape::Class(_) => read_address(memory, place.at).map(|at| self.show_object(at)),
-            Shape::Unsupported => return Value::Unknown(Reason::UnsupportedType(place.ty)),
+        })
+    }
+
+    /// Every number before the text has to make sense, also its final zero.
+    fn show_text(&self, at: Address, from: u32, most: u32) -> Result<Value, Reason> {
+        if at.0 == 0 {
+            return Ok(Value::Text(Text {
+                units: Vec::new(),
+                from,
+                length: 0,
+                life: Life::Allocated,
+            }));
+        }
+        let Some(start) = at.0.checked_sub(TEXT_HEADER).map(Address) else {
+            return Err(Reason::NotText(at));
         };
-        read.unwrap_or_else(|Unreadable(at)| Value::Unknown(Reason::Unreadable(at)))
+        let block = heap::examine(self.memory, &self.image(), start);
+        let wrong = match block.life {
+            Life::Freed => Reason::Freed(at),
+            _ => Reason::NotText(at),
+        };
+        let header: [u8; TEXT_HEADER as usize] = read_array(self.memory, start)?;
+        let [encoding, _, size, _, a, b, c, d, e, f, g, h] = header;
+        let encoding = u16::from_le_bytes([encoding, header[1]]);
+        let size = u16::from_le_bytes([size, header[3]]);
+        let references = i32::from_le_bytes([a, b, c, d]);
+        let length = u32::from_le_bytes([e, f, g, h]);
+        let end = length
+            .checked_mul(2)
+            .and_then(|bytes| at.0.checked_add(bytes))
+            .and_then(|end| Some((end, end.checked_add(2)?)));
+        let Some((zero, end)) = end.filter(|_| (encoding, size) == (UTF_16, 2) && length > 0)
+        else {
+            return Err(wrong);
+        };
+        let fits = block.life != Life::Allocated || end - start.0 <= block.room;
+        if !fits || read_array(self.memory, Address(zero)) != Ok([0; 2]) {
+            return Err(wrong);
+        }
+        let first = from.min(length);
+        let mut bytes = vec![0; 2 * (length - first).min(most) as usize];
+        self.memory.read(Address(at.0 + 2 * first), &mut bytes)?;
+        Ok(Value::Text(Text {
+            units: to_units(&bytes),
+            from,
+            length,
+            // Without references Delphi gives the memory back.
+            life: match references {
+                0 => Life::Freed,
+                _ => block.life,
+            },
+        }))
     }
 
     fn show_object(&self, at: Address) -> Value {
@@ -108,7 +210,10 @@ impl Program<'_> {
                 at,
                 life: self.examine_object(at),
             },
-            None => Value::Unknown(Reason::NotAnObject(at)),
+            None => Value::Unknown(match heap::examine(self.memory, &self.image(), at).life {
+                Life::Freed => Reason::Freed(at),
+                _ => Reason::NotAnObject(at),
+            }),
         }
     }
 
@@ -156,9 +261,7 @@ fn read_text(memory: &dyn Memory, at: Address) -> Option<String> {
     let length = read_address(memory, Address(at.0.checked_sub(4)?)).ok()?.0;
     let mut bytes = vec![0; 2 * length.min(MOST_CHARACTERS) as usize];
     memory.read(at, &mut bytes).ok()?;
-    let units = bytes.as_chunks::<2>().0.iter();
-    let units: Vec<_> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
-    let mut text = String::from_utf16_lossy(&units);
+    let mut text = String::from_utf16_lossy(&to_units(&bytes));
     if length > MOST_CHARACTERS {
         text.push('…');
     }
@@ -178,12 +281,35 @@ fn read_name_of_class(memory: &dyn Memory, class: Address) -> Option<String> {
         return None;
     }
     let name = read_address(memory, Address(class.0.checked_sub(CLASS_NAME)?)).ok()?;
-    let [length] = read_array(memory, name).ok()?;
+    read_short_text(memory, name)
+}
+
+/// A name inside the program: its length in one byte, then the text.
+fn read_short_text(memory: &dyn Memory, at: Address) -> Option<String> {
+    let [length] = read_array(memory, at).ok()?;
     let mut text = vec![0; usize::from(length)];
-    memory
-        .read(Address(name.0.checked_add(1)?), &mut text)
-        .ok()?;
+    memory.read(Address(at.0.checked_add(1)?), &mut text).ok()?;
     String::from_utf8(text).ok().filter(|text| !text.is_empty())
+}
+
+fn read_integer(
+    memory: &dyn Memory,
+    at: Address,
+    bytes: u8,
+    is_signed: bool,
+) -> Result<i128, Unreadable> {
+    let mut number = [0; 16];
+    let (own, rest) = number.split_at_mut(usize::from(bytes.min(8)));
+    memory.read(at, own)?;
+    if is_signed && own.last().is_some_and(|last| *last >= 0x80) {
+        rest.fill(0xff);
+    }
+    Ok(i128::from_le_bytes(number))
+}
+
+fn to_units(bytes: &[u8]) -> Vec<u16> {
+    let units = bytes.as_chunks::<2>().0.iter();
+    units.map(|unit| u16::from_le_bytes(*unit)).collect()
 }
 
 fn read_address(memory: &dyn Memory, at: Address) -> Result<Address, Unreadable> {

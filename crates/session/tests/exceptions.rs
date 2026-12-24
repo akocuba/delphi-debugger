@@ -39,6 +39,7 @@ fn open(file: &str) -> (Session<Script>, Rc<RefCell<Log>>) {
     info.line(1, 0, 10);
     info.line(1, 3, 11);
     let mut code = [0x90; 0x20];
+    code[..3].copy_from_slice(&[0x55, 0x8b, 0xec]);
     // A call of something outside the program.
     code[8] = 0xe8;
     code[9..13].copy_from_slice(&SYSTEM.wrapping_sub(CODE + 13).to_le_bytes());

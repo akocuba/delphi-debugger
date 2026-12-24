@@ -100,6 +100,10 @@ _Unikaj_: niepewne, uszkodzone
 Nazwy pól i numery elementów prowadzące do **Miejsca**, np. `Self.FTimer.FInterval`. Nie jest wyrażeniem Pascala.
 _Unikaj_: wyrażenie
 
+**Ścieżka** (`path`):
+Nazwa zmiennej i pól po kropkach, np. `Item.FNext.FPrice`. Prowadzi tylko przez pola, niczego w **Programie** nie uruchamia.
+_Unikaj_: wyrażenie
+
 **Zmienna tymczasowa** (`temporary`):
 Zmienna dodana przez kompilator, z nazwą od `$`, np. `$1`. Nie ma jej w źródle.
 _Unikaj_: zmienna ukryta

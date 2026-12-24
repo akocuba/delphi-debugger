@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use fixtures::{DOUBLE, DebugInfo, INTEGER, MemoryPieces, Procedure, build_empty_exe};
+use fixtures::{DOUBLE, DebugInfo, INTEGER, MemoryPieces, Procedure};
 use script::{BASE, Log, Script};
 use session::{
     Address, DebuggeeError, End, Ending, Event, LineError, Origin, Reason, Refused, Registers,
@@ -56,9 +56,7 @@ fn read_symbols() -> Symbols {
     for (distance, line) in [(0x10, 20), (0x19, 21), (0x20, 22), (0x3a, 23)] {
         info.line(1, distance, line);
     }
-    let mut exe = build_empty_exe();
-    exe.extend(info.build());
-    Symbols::read(exe).unwrap()
+    Symbols::read(info.build_exe()).unwrap()
 }
 
 fn hit(at: Address) -> Event {

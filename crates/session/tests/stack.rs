@@ -485,7 +485,7 @@ type Made = ((u32, Option<u32>), u32);
 /// A call that is really on the stack.
 struct Truth {
     name: String,
-    item: Option<i32>,
+    item: Option<i128>,
 }
 
 /// Where the thread stands.
@@ -628,7 +628,7 @@ fn build_random_stack(dice: &mut Dice, is_misleading: bool) -> Layout {
         let has_item = has_frame && name.starts_with("Sale.");
         truth.push(Truth {
             name: name.to_owned(),
-            item: has_item.then_some(i32::try_from(1000 + level).unwrap()),
+            item: has_item.then_some(i128::from(1000 + level)),
         });
         callee = procedure;
     }
@@ -975,7 +975,7 @@ fn reads_variables_of_the_chosen_call() {
     ] {
         let variables = session.variables(frame).unwrap();
         assert_eq!(variables.place.procedure, procedure);
-        assert_eq!(variables.locals[0].value, Value::Integer(item));
+        assert_eq!(variables.locals[0].value, Value::Integer(item.into()));
         assert_eq!(variables.is_certain, is_certain);
     }
     for wrong in [0, 4] {

@@ -34,10 +34,20 @@ pub fn run(path: &Path) -> Result<String, String> {
             } else {
                 "nie"
             };
+            report.push(format!("Zakresy rejestrów: {}", counts.register_ranges));
             report.push(format!("Ślady optymalizacji: {optimized}"));
             report.push(format!("Pominięte rekordy: {}", counts.skipped_records));
         }
-        Err(SymbolsError::NoDebugInfo) => report.push("Informacje TD32: nie".to_owned()),
+        Err(SymbolsError::NoDebugInfo) => report.extend(
+            [
+                "Informacje TD32: nie",
+                "Zmienne: nie oceniono",
+                "Ślady optymalizacji: nie oceniono",
+                "Włącz w Delphi: Project Options, Linking, Debug information, i zbuduj program \
+                 ponownie przez Build.",
+            ]
+            .map(str::to_owned),
+        ),
         Err(SymbolsError::NotWin32Program) => {
             report.push("Informacje TD32: nie, to nie jest program Win32".to_owned());
         }

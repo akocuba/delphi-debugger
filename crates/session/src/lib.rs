@@ -2,6 +2,7 @@
 
 mod debuggee;
 mod exceptions;
+mod look_up;
 mod stack;
 mod step;
 
@@ -11,16 +12,19 @@ use std::time::{Duration, Instant};
 
 pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, Stepped, ThreadId};
 pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
+pub use look_up::{Detail, LONG_TEXT, MOST_FIELDS, NotFound, Seen};
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
 pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
-pub use values::{Address, Life, Memory, Reason, Unreadable, Value};
+pub use values::{
+    Address, Field, Fields, Life, Memory, MissingField, PathError, Reason, Text, Unreadable, Value,
+};
 
 use exceptions::Exceptions;
 use stack::{OwnFilter, Walker};
 use step::ActiveStep;
-use symbols::{Rva, Storage, VariableInfo};
-use values::Place;
+use symbols::{Rva, Scope, Storage, VariableInfo};
+use values::{Place, Program};
 
 /// How long a closed program may take to disappear.
 const CLOSING_LIMIT: Duration = Duration::from_secs(5);
@@ -114,6 +118,14 @@ pub struct Variables {
 pub struct Named {
     pub name: String,
     pub value: Value,
+}
+
+/// A call with line information.
+struct OwnCall {
+    place: CodePlace,
+    is_certain: bool,
+    frame: Option<Address>,
+    scope: Scope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -500,6 +512,27 @@ impl<D: Debuggee> Session<D> {
     /// Variables of one procedure and of its unit. Only calls with line
     /// information are counted, from 1 for the innermost.
     pub fn variables(&self, frame: usize) -> Result<Variables, Refused> {
+        let own = self.find_call(frame)?;
+        let read = |variables: &[VariableInfo]| {
+            let named = variables.iter().map(|variable| Named {
+                name: variable.name.clone(),
+                value: match self.find_place(variable, own.frame) {
+                    Ok(place) => self.program().show(place),
+                    Err(reason) => Value::Unknown(reason),
+                },
+            });
+            named.collect()
+        };
+        Ok(Variables {
+            locals: read(&own.scope.locals),
+            globals: read(&own.scope.globals),
+            hidden_temporaries: own.scope.hidden_temporaries,
+            place: own.place,
+            is_certain: own.is_certain,
+        })
+    }
+
+    fn find_call(&self, frame: usize) -> Result<OwnCall, Refused> {
         let stack = self.stack(None)?;
         let own = stack.calls.iter().filter_map(|call| match &call.code {
             Code::Own(place) => Some((call, place)),
@@ -511,20 +544,11 @@ impl<D: Debuggee> Session<D> {
         }
         let found = frame.checked_sub(1).and_then(|index| own.get(index));
         let (call, place) = found.ok_or(Refused::NoSuchFrame(own.len()))?;
-        let scope = self.symbols.scope_at(call.at).ok_or(Refused::NoSource)?;
-        let read = |variables: &[VariableInfo]| {
-            let named = variables.iter().map(|variable| Named {
-                name: variable.name.clone(),
-                value: self.read_variable(variable, call.frame),
-            });
-            named.collect()
-        };
-        Ok(Variables {
+        Ok(OwnCall {
             place: (*place).clone(),
             is_certain: call.is_certain,
-            locals: read(&scope.locals),
-            globals: read(&scope.globals),
-            hidden_temporaries: scope.hidden_temporaries,
+            frame: call.frame,
+            scope: self.symbols.scope_at(call.at).ok_or(Refused::NoSource)?,
         })
     }
 
@@ -799,23 +823,25 @@ impl<D: Debuggee> Session<D> {
         hit
     }
 
-    fn read_variable(&self, variable: &VariableInfo, frame: Option<Address>) -> Value {
+    fn find_place(&self, variable: &VariableInfo, frame: Option<Address>) -> Result<Place, Reason> {
         let at = match (variable.storage, frame) {
             (Storage::Global(rva), _) => self.debuggee.base().0.wrapping_add(rva.0),
             (Storage::Frame(distance), Some(frame)) => frame.0.wrapping_add_signed(distance),
-            (Storage::Frame(_), None) => return Value::Unknown(Reason::NoFrame),
-            (Storage::Register, _) => return Value::Unknown(Reason::InRegister),
+            (Storage::Frame(_), None) => return Err(Reason::NoFrame),
+            (Storage::Register, _) => return Err(Reason::InRegister),
         };
-        let place = Place {
+        Ok(Place {
             at: Address(at),
             ty: variable.ty,
-        };
-        let program = values::Program {
+        })
+    }
+
+    fn program(&self) -> Program<'_> {
+        Program {
             memory: &self.debuggee,
             symbols: &self.symbols,
             base: self.debuggee.base(),
-        };
-        program.show(place)
+        }
     }
 }
 
