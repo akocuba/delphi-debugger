@@ -287,10 +287,10 @@ fn a_class_written_in_an_unknown_way_has_no_fields() {
     damaged[count.unwrap() + 2] = 4;
     let symbols = Symbols::read(damaged).unwrap();
     assert_eq!(symbols.skipped_records(), 1);
-    let FoundClasses::InUnit([class]) = symbols.find_classes("Basket", "TBasket") else {
+    let FoundClasses::InUnit(classes) = symbols.find_classes("Basket", "TBasket") else {
         panic!("not found");
     };
-    assert_eq!(symbols.class(*class), None);
+    assert_eq!(symbols.class(classes[0]), None);
     assert_eq!(Symbols::read(whole).unwrap().skipped_records(), 0);
 }
 

@@ -8,8 +8,8 @@ mod dates;
 use std::fmt::Write;
 
 use session::{
-    Detail, Elements, Enumeration, Fields, LONG_TEXT, Life, MOST_ELEMENTS, MOST_FIELDS, Named,
-    NotFound, PathError, Reason, Seen, Text, Value, Variables,
+    Detail, Elements, Enumeration, Fields, LONG_TEXT, Life, MOST_ELEMENTS, MOST_FIELDS, NotFound,
+    PathError, Reason, SameName, Seen, Text, Value, Variables,
 };
 
 use crate::text::describe_refusal;
@@ -19,6 +19,9 @@ const MOST_VARIABLES: usize = 100;
 /// A shorter run of numbers in a set is written one by one.
 const SHORTEST_RANGE: usize = 3;
 const UNCONFIRMED: &str = ", nie potwierdzono, że ta pamięć jest nadal zajęta";
+/// For a parameter that refers to a variable of somebody else.
+const OUTSIDE_STACK: &str =
+    " (parametr prowadzi poza stos, nie potwierdzono, że ta pamięć jest nadal zajęta)";
 /// Units of UTF-16 that would break a row or change how it looks.
 const INVISIBLE: [u16; 2] = [0x2028, 0x2029];
 const UNREADABLE: u16 = 0xfffd;
@@ -39,8 +42,13 @@ pub fn describe_variables(variables: &Variables) -> String {
         if !list.is_empty() {
             let _ = writeln!(text, "{title}:");
         }
-        for Named { name, value } in list {
-            let _ = writeln!(text, "  {name} = {}", describe_value(value, is_shared));
+        for variable in list {
+            let value = describe_value(&variable.value, is_shared);
+            let doubt = match variable.reached {
+                Life::Allocated => "",
+                _ => OUTSIDE_STACK,
+            };
+            let _ = writeln!(text, "  {} = {value}{doubt}", variable.name);
         }
     }
     if text.is_empty() {
@@ -74,6 +82,8 @@ pub fn suggest_object(variables: &Variables, frame: usize) -> String {
     })
 }
 
+const NESTED: &str = "Procedura jest zagnieżdżona, a wtedy w kodzie pierwszeństwo mają zmienne i Self \
+     procedury zewnętrznej. Ich nie sprawdzono, podaj jej numer ze stosu w frame.";
 const SHARED_DOUBT: &str =
     "Nie potwierdzono, że pamięć obiektów, tekstów i tablic z tej odpowiedzi jest nadal zajęta.\n";
 
@@ -122,7 +132,10 @@ pub fn describe_detail(detail: &Detail, frame: usize, from: u32) -> Result<Strin
     let mut parts = Vec::new();
     for found in &detail.found {
         parts.push(match found {
-            Ok(seen) => describe_seen(seen, frame, from)?,
+            Ok(seen) => match describe_seen(seen, frame, from) {
+                Err(refusal) if detail.found.len() > 1 => refusal,
+                described => described?,
+            },
             // Another variable of this name may still have an answer.
             Err(error) if detail.found.len() > 1 => describe_path_error(error, frame),
             Err(error) => return Err(describe_path_error(error, frame)),
@@ -140,6 +153,9 @@ pub fn describe_detail(detail: &Detail, frame: usize, from: u32) -> Result<Strin
                 .to_owned(),
         );
     }
+    if detail.is_nested {
+        parts.push(format!("To zmienna modułu. {}", NESTED));
+    }
     Ok(parts.join("\n"))
 }
 
@@ -148,7 +164,8 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
     let mut text = match (&seen.value, &seen.fields) {
         (value @ Value::Object { .. }, Some(fields)) => describe_object(path, value, fields, frame),
         (Value::Text(text), _) if from > 0 && from >= text.length => {
-            format!("{path}: tekst ma {} znaków.", text.length)
+            let life = describe_life(text.life, false);
+            format!("{path}: tekst ma {} znaków{life}.", text.length)
         }
         (value @ Value::Record { .. }, _) => describe_record(path, value, frame, from),
         (value @ (Value::Array { .. } | Value::List { .. }), _) => {
@@ -190,11 +207,22 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
             ),
         };
     }
-    if let Some(class) = &seen.also_in {
-        let _ = write!(
-            text,
-            "\nPole o tej nazwie ma w tym obiekcie też klasa {class}."
-        );
+    if seen.reached != Life::Allocated && !path.contains(['.', '[']) {
+        let _ = write!(text, "\nUwaga, {path}:{OUTSIDE_STACK}.");
+    }
+    for other in &seen.also_in {
+        let SameName { path, class, .. } = other;
+        let _ = match other.is_certain {
+            true => write!(
+                text,
+                "\nUwaga, {path}: pole o tej nazwie ma w tym obiekcie też klasa {class}."
+            ),
+            false => write!(
+                text,
+                "\nUwaga, {path}: pole o tej nazwie może mieć też klasa {class}, jej pola są nieznane. \
+                 Wtedy w kodzie może chodzić o tamto pole."
+            ),
+        };
     }
     Ok(text)
 }
@@ -255,7 +283,11 @@ fn describe_array(path: &str, value: &Value, frame: usize, from: u32) -> String 
     };
     if from > 0 && from >= *count {
         let kind = if is_list { "lista" } else { "tablica" };
-        return format!("{path}: {kind} ma {count} {}.", count_elements(*count));
+        let life = describe_life(*life, false);
+        return format!(
+            "{path}: {kind} ma {count} {}{life}.",
+            count_elements(*count)
+        );
     }
     let is_long = |value: &Value| {
         matches!(
@@ -305,7 +337,12 @@ fn describe_array(path: &str, value: &Value, frame: usize, from: u32) -> String 
 fn describe_object(path: &str, value: &Value, fields: &Fields, frame: usize) -> String {
     let count = fields.count();
     if fields.from > 0 && fields.from >= count {
-        return format!("{path}: obiekt ma {count} pól.");
+        let mut text = format!("{path}: obiekt ma {count} {}.", count_fields(count));
+        let unknown = fields.list_unknown();
+        if !unknown.is_empty() {
+            let _ = write!(text, " {}", describe_unknown_classes(&unknown));
+        }
+        return text;
     }
     let own = fields
         .classes
@@ -349,8 +386,7 @@ fn describe_object(path: &str, value: &Value, fields: &Fields, frame: usize) -> 
         let next = u32::try_from(fields.from + MOST_FIELDS).unwrap_or(u32::MAX);
         let _ = write!(text, " Dalej: {}", write_call(path, frame, next));
     }
-    let unknown = fields.classes.iter().filter(|(_, count)| count.is_none());
-    let unknown: Vec<_> = unknown.map(|(class, _)| class.as_str()).collect();
+    let unknown = fields.list_unknown();
     if !unknown.is_empty() {
         let _ = write!(text, "\n{}", describe_unknown_classes(&unknown));
     }
@@ -387,7 +423,11 @@ pub fn describe_not_found(error: &NotFound, frame: usize) -> String {
         NotFound::NoPath => "Podaj w name nazwę zmiennej albo ścieżkę, np. Item.FPrice lub \
              Items[2].FPrice, najwyżej 20 kroków."
             .to_owned(),
-        NotFound::Variable { name, in_self } => {
+        NotFound::Variable {
+            name,
+            in_self,
+            is_nested,
+        } => {
             let mut text = format!("Nie ma tu zmiennej {name}.");
             match in_self {
                 None => {}
@@ -401,6 +441,9 @@ pub fn describe_not_found(error: &NotFound, frame: usize) -> String {
                         describe_value(value, false)
                     );
                 }
+            }
+            if *is_nested {
+                let _ = write!(text, " {NESTED}");
             }
             text
         }
@@ -436,6 +479,9 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
             _ => format!("{before} nie jest tablicą ani listą, nie ma elementów."),
         },
         PathError::NoElement {
+            before, count: 0, ..
+        } => format!("{before} nie ma elementów."),
+        PathError::NoElement {
             before,
             index,
             low,
@@ -450,7 +496,10 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
                     "{} to właściwość, debugger odczytuje tylko pola.",
                     missing.name
                 ),
-                false => format!("{} nie ma pola {}.", missing.class, missing.name),
+                false if missing.unknown.is_empty() => {
+                    format!("{} nie ma pola {}.", missing.class, missing.name)
+                }
+                false => format!("Nie znaleziono pola {} w znanych klasach.", missing.name),
             };
             if let Some(similar) = &missing.similar {
                 let _ = write!(
@@ -801,6 +850,11 @@ fn describe_reason(reason: Reason) -> String {
         Reason::UnsupportedType(ty) => {
             format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
         }
+        Reason::Interface(at) => format!(
+            "interfejs pod adresem ${:08X}, debugger odczytuje tylko obiekty",
+            at.0
+        ),
+        Reason::UnclearElements => "nie wiadomo, ile bajtów zajmuje element tablicy".to_owned(),
         Reason::NoFrame => "nie wiadomo, gdzie na stosie są teraz zmienne tej procedury".to_owned(),
         Reason::InRegister => "zmienna w rejestrze, wyłącz optymalizację".to_owned(),
         Reason::UnclearParameter => {

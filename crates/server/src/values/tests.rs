@@ -1,5 +1,7 @@
 use session::{Address, CodePlace, Field, MissingField};
 
+use session::Named;
+
 use super::*;
 
 fn place() -> CodePlace {
@@ -48,6 +50,7 @@ fn name(name: &str, value: Value) -> Named {
     Named {
         name: name.to_owned(),
         value,
+        reached: Life::Allocated,
     }
 }
 
@@ -183,7 +186,7 @@ fn see(path: &str, value: Value) -> Seen {
         value,
         fields: None,
         reached: Life::Allocated,
-        also_in: None,
+        also_in: Vec::new(),
     }
 }
 
@@ -193,6 +196,7 @@ fn detail(found: Vec<Result<Seen, PathError>>) -> Detail {
         is_certain: true,
         found,
         is_self_unknown: false,
+        is_nested: false,
     }
 }
 
@@ -244,7 +248,10 @@ fn shows_an_object_with_its_classes() {
     assert!(first.contains("Pokazano pola 1–1 z 3. Dalej: variables(name: \"Item\", from: 100)"));
     let last = show(see(2, 1), 2);
     assert!(last.contains("Pokazano pola 3–3 z 3.\n"), "{last}");
-    assert_eq!(show(see(3, 0), 3), "Item: obiekt ma 3 pól.");
+    assert_eq!(
+        show(see(3, 0), 3),
+        format!("Item: obiekt ma 3 pola. {tail}")
+    );
 }
 
 #[test]
@@ -641,4 +648,135 @@ fn short_names_of_classes_keep_what_tells_them_apart() {
     ] {
         assert_eq!(shorten_class(class), short);
     }
+}
+
+#[test]
+fn a_parameter_outside_the_stack_is_marked() {
+    let price = || Value::Currency(85_000);
+    let doubt = "(parametr prowadzi poza stos, nie potwierdzono, że ta pamięć jest nadal zajęta)";
+    let row = |reached| {
+        let variable = Named {
+            reached,
+            ..name("APrice", price())
+        };
+        describe_variables(&list(vec![variable], Vec::new()))
+    };
+    assert_eq!(row(Life::Allocated), "Zmienne lokalne:\n  APrice = 8.5000");
+    let marked = format!("Zmienne lokalne:\n  APrice = 8.5000 {doubt}");
+    assert_eq!(row(Life::Unconfirmed), marked);
+    let seen = Seen {
+        reached: Life::Unconfirmed,
+        ..see("APrice", price())
+    };
+    let expected = format!("APrice = 8.5000\nUwaga, APrice: {doubt}.");
+    assert_eq!(show(seen, 0), expected);
+}
+
+#[test]
+fn says_which_class_may_have_the_same_field() {
+    let other = |is_certain| SameName {
+        path: "Item.FTag".to_owned(),
+        class: "TDiscount".to_owned(),
+        is_certain,
+    };
+    let shown = |is_certain| {
+        let seen = Seen {
+            also_in: vec![other(is_certain)],
+            ..see("Item.FTag", Value::Integer(1))
+        };
+        show(seen, 0)
+    };
+    assert_eq!(
+        shown(true),
+        "Item.FTag = 1\nUwaga, Item.FTag: pole o tej nazwie ma w tym obiekcie też klasa TDiscount."
+    );
+    assert!(shown(false).contains("może mieć też klasa TDiscount, jej pola są nieznane"));
+}
+
+#[test]
+fn a_nested_procedure_points_to_the_outer_one() {
+    let nested = Detail {
+        is_nested: true,
+        ..detail(vec![Ok(see("Total", Value::Integer(0)))])
+    };
+    let shown = describe_detail(&nested, 1, 0).unwrap_or_default();
+    let start = "Total = 0\nTo zmienna modułu. Procedura jest zagnieżdżona";
+    assert!(shown.starts_with(start), "{shown}");
+    let missing = |is_nested| NotFound::Variable {
+        name: "Sum".to_owned(),
+        in_self: None,
+        is_nested,
+    };
+    assert_eq!(
+        describe_not_found(&missing(false), 1),
+        "Nie ma tu zmiennej Sum."
+    );
+    let shown = describe_not_found(&missing(true), 1);
+    assert!(
+        shown.ends_with("podaj jej numer ze stosu w frame."),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_length_from_freed_memory_is_marked() {
+    let note = Text {
+        life: Life::Freed,
+        from: 5000,
+        length: 5000,
+        ..text("")
+    };
+    let shown = show(see("Note", Value::Text(note)), 5000);
+    assert!(
+        shown.contains("5000 znaków, pamięć już zwolniona"),
+        "{shown}"
+    );
+    let mut row = array(Vec::new(), 0, 3);
+    if let Value::Array { life, .. } = &mut row {
+        *life = Life::Freed;
+    }
+    let shown = show(see("Row", row), 3);
+    assert!(
+        shown.contains("3 elementy, pamięć już zwolniona"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_missing_field_or_element_is_not_overstated() {
+    let field = PathError::NoField(Box::new(MissingField {
+        before: "Item".to_owned(),
+        class: "TOther".to_owned(),
+        name: "FPercent".to_owned(),
+        is_property: false,
+        similar: None,
+        unknown: vec!["TOther".to_owned()],
+    }));
+    let shown = describe_path_error(&field, 1);
+    let start = "Nie znaleziono pola FPercent w znanych klasach. Nieznane pola klas: TOther.";
+    assert!(shown.starts_with(start), "{shown}");
+    let element = PathError::NoElement {
+        before: "Items".to_owned(),
+        index: "0".to_owned(),
+        low: 0,
+        count: 0,
+    };
+    assert_eq!(describe_path_error(&element, 1), "Items nie ma elementów.");
+}
+
+/// Two variables of one name, only one of them is long.
+#[test]
+fn a_part_of_one_value_does_not_hide_another() {
+    let note = Text {
+        from: 3,
+        length: 9,
+        ..text("abc")
+    };
+    let both = vec![
+        Ok(see("Twice", Value::Integer(2))),
+        Ok(see("Twice", Value::Text(note))),
+    ];
+    let shown = describe_detail(&detail(both), 1, 3).unwrap_or_default();
+    assert!(shown.contains("to jedna wartość"), "{shown}");
+    assert!(shown.contains("'abc…'"), "{shown}");
 }

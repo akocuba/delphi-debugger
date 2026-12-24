@@ -33,6 +33,10 @@ const CLASS_POINTER: u16 = 0x040a;
 /// A smaller number stands for itself. Others say how the real one is written.
 const FIRST_LONG_NUMBER: u16 = 0x8000;
 /// The length of an array that is only known while the program runs.
+/// The ancestor of every interface. Every class comes from `TObject` instead.
+const ROOT_INTERFACE: &str = "IInterface";
+/// More only in a damaged file.
+const MOST_ANCESTORS: usize = 64;
 const NO_LENGTH: i64 = -1;
 /// A range may be cut from another range.
 const MOST_RANGES: usize = 4;
@@ -327,6 +331,47 @@ impl Tables {
                 .map(|(name, number)| (self.name(name, file), number))
                 .collect(),
         })
+    }
+
+    /// An interface is described as a class. Its address leads into the middle of
+    /// an object, where nothing of a class can be found.
+    pub(super) fn mark_interfaces(&mut self, file: Bytes) {
+        let is_interface = |shape: &Shape| {
+            let Shape::Class(mut ty) = *shape else {
+                return false;
+            };
+            for _ in 0..MOST_ANCESTORS {
+                let members = self.classes.get(&ty).and_then(|own| own.members.as_ref());
+                match members.and_then(|members| members.parent) {
+                    Some(parent) => ty = parent,
+                    None => break,
+                }
+            }
+            self.type_name(ty, file).as_deref() == Some(ROOT_INTERFACE)
+        };
+        let found: Vec<_> = self.types.iter().map(is_interface).collect();
+        for (shape, is_interface) in self.types.iter_mut().zip(found) {
+            if is_interface {
+                *shape = Shape::Interface;
+            }
+        }
+    }
+
+    /// The units that list a class. Nothing for a class made from a generic one,
+    /// which is listed wherever it is used.
+    pub fn units_of(&self, ty: TypeId, file: Bytes) -> Vec<String> {
+        let name = self
+            .classes
+            .get(&ty)
+            .map(|class| self.name(class.name, file));
+        if name.is_none_or(|name| name.contains('%')) {
+            return Vec::new();
+        }
+        let modules = self.class_modules.get(&ty).into_iter().flatten();
+        modules
+            .filter_map(|module| self.modules.get(module))
+            .map(|name| self.name(*name, file))
+            .collect()
     }
 
     /// The types of the parameters of a procedure, hidden ones included, `Self`

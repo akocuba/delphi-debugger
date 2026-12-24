@@ -12,9 +12,12 @@ const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
 /// How much code at the start of a procedure may deal with its parameters.
 const ENTRY_CODE: usize = 160;
 const STORE_REGISTER: u8 = 0x89;
+const LOAD_REGISTER: u8 = 0x8b;
 const TAKE_ADDRESS: u8 = 0x8d;
 /// The register that says where to copy to.
 const DESTINATION: u8 = 7;
+/// Up to this size a record is copied through registers.
+const SMALL_RECORD: u32 = 8;
 
 /// Where a breakpoint can really stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,13 +74,15 @@ pub struct Scope {
     /// Variables of the unit the procedure belongs to.
     pub globals: Vec<VariableInfo>,
     pub hidden_temporaries: usize,
+    /// The procedure stands inside another one, whose variables it can use too.
+    pub is_nested: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FoundClasses<'a> {
-    InUnit(&'a [TypeId]),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundClasses {
+    InUnit(Vec<TypeId>),
     /// The unit is not written, so it may be the class of another one.
-    ByName(&'a [TypeId]),
+    ByName(Vec<TypeId>),
 }
 
 impl Symbols {
@@ -198,6 +203,7 @@ impl Symbols {
             locals,
             globals,
             hidden_temporaries: hidden_locals.saturating_add(hidden_globals),
+            is_nested: procedure.is_nested,
         })
     }
 
@@ -221,6 +227,7 @@ impl Symbols {
             | Shape::Text
             | Shape::AnsiText
             | Shape::Class(_)
+            | Shape::Interface
             | Shape::Reference(_)
             | Shape::DynamicArray { .. }
             | Shape::Pointer => 4,
@@ -243,14 +250,29 @@ impl Symbols {
         self.tables.class(ty, Bytes::new(&self.image))
     }
 
-    /// Every class with this name. The compiler writes the unit of a class only
-    /// in some programs and never for a class of an implementation section, so
-    /// several may share a name without one.
-    pub fn find_classes(&self, unit: &str, class: &str) -> FoundClasses<'_> {
+    /// Every class with this name. The compiler writes the unit into the name of a
+    /// class only in some programs and never for a class of an implementation
+    /// section. Then the unit that lists the class may still tell it. A class of
+    /// another unit is left out.
+    pub fn find_classes(&self, unit: &str, class: &str) -> FoundClasses {
         let path = format!("{unit}.{class}").replace('.', "@");
-        match self.tables.find_classes(&format!("@{path}")) {
-            [] => FoundClasses::ByName(self.tables.find_classes(class)),
-            found => FoundClasses::InUnit(found),
+        let found = self.tables.find_classes(&format!("@{path}"));
+        if !found.is_empty() {
+            return FoundClasses::InUnit(found.to_vec());
+        }
+        let file = Bytes::new(&self.image);
+        let (mut proven, mut open) = (Vec::new(), Vec::new());
+        for ty in self.tables.find_classes(class) {
+            let units = self.tables.units_of(*ty, file);
+            if units.iter().any(|own| own.eq_ignore_ascii_case(unit)) {
+                proven.push(*ty);
+            } else if units.is_empty() || unit.is_empty() {
+                open.push(*ty);
+            }
+        }
+        match proven.is_empty() {
+            true => FoundClasses::ByName(open),
+            false => FoundClasses::InUnit(proven),
         }
     }
 
@@ -366,6 +388,15 @@ impl Symbols {
         let length = usize::try_from(procedure.length).unwrap_or(ENTRY_CODE);
         let code = code.get(..length.min(ENTRY_CODE)).unwrap_or(code);
         let stored = find_frame_access(code, STORE_REGISTER, 0..=DESTINATION, distance);
+        // A copy this small goes through a register, so a stored register alone
+        // proves nothing.
+        if size <= SMALL_RECORD {
+            return match (stored, has_no_room) {
+                (_, true) => Passing::ByAddress,
+                (Some(stored), false) if is_loaded_before(code, stored) => Passing::Direct,
+                _ => Passing::Unclear,
+            };
+        }
         let copied = find_frame_access(code, TAKE_ADDRESS, DESTINATION..=DESTINATION, distance);
         match (stored, copied, has_no_room) {
             (Some(_), None, _) | (None, None, true) => Passing::ByAddress,
@@ -419,6 +450,17 @@ fn find_frame_access(
             && (near.is_some_and(|near| is_for(0x45) && rest.starts_with(&near))
                 || is_for(0x85) && rest.starts_with(&far))
     })
+}
+
+/// Whether the register stored at `at` was filled right before from where another
+/// register points, like in `mov ecx,[eax]` and `mov [ebp-8],ecx`.
+fn is_loaded_before(code: &[u8], at: usize) -> bool {
+    let before = at.checked_sub(2).and_then(|start| code.get(start..));
+    let Some([LOAD_REGISTER, from, _, stored, ..]) = before else {
+        return false;
+    };
+    // Numbers 4 and 5 stand for other kinds of places.
+    from >> 6 == 0 && ![4, 5].contains(&(from & 7)) && from >> 3 & 7 == stored >> 3 & 7
 }
 
 /// `@Main@Total` is `Total` inside its own unit.

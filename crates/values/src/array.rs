@@ -19,8 +19,8 @@ const LARGEST_ENUMERATION: u32 = 4;
 pub(crate) struct Row {
     pub first: Address,
     pub element: TypeId,
-    /// Nothing when it is not known how large an element is.
-    pub stride: Option<u32>,
+    /// Or why it is not known how large an element is.
+    pub stride: Result<u32, Reason>,
     /// The number of the first element in the source.
     pub low: i32,
     pub count: u32,
@@ -42,7 +42,7 @@ impl Row {
         let skipped = index.checked_sub(self.low.into())?;
         let skipped = u32::try_from(skipped).ok()?;
         (skipped < self.count).then(|| {
-            let distance = self.stride.and_then(|stride| stride.checked_mul(skipped));
+            let distance = self.stride?.checked_mul(skipped);
             let at = distance.and_then(|distance| self.first.0.checked_add(distance));
             let at = at.ok_or(Reason::UnsupportedType(self.element))?;
             Ok(Place::new(Address(at), self.element))
@@ -71,7 +71,7 @@ impl Program<'_> {
                     | Shape::DynamicArray { .. }
             );
         let most = match (row.stride, is_long) {
-            (None, _) => 0,
+            (Err(_), _) => 0,
             (_, true) => part.long_elements,
             (_, false) => part.elements,
         };
@@ -109,7 +109,7 @@ impl Program<'_> {
             } => Ok(Some(Row {
                 first: place.at,
                 element,
-                stride: Some(stride),
+                stride: Ok(stride),
                 low,
                 count,
                 life: Life::Allocated,
@@ -149,7 +149,11 @@ impl Program<'_> {
         Ok(Row {
             first: at,
             element,
-            stride: size.filter(|_| !could_be_larger),
+            stride: match size {
+                Some(_) if could_be_larger => Err(Reason::UnclearElements),
+                Some(size) => Ok(size),
+                None => Err(Reason::UnsupportedType(element)),
+            },
             low: 0,
             count: array.count,
             life: array.life,

@@ -136,7 +136,10 @@ impl Program<'_> {
             row: Row {
                 first,
                 element,
-                stride: strange.is_none().then_some(POINTER_SIZE),
+                stride: match strange {
+                    None => Ok(POINTER_SIZE),
+                    Some(_) => Err(Reason::UnsupportedType(element)),
+                },
                 low: 0,
                 count,
                 life: object.life.max(life),

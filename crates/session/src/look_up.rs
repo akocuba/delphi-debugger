@@ -1,7 +1,7 @@
 //! Finding a value by the name the source uses for it.
 
 use symbols::{CodePlace, VariableInfo};
-use values::{Fields, Life, Part, PathError, Step, Value};
+use values::{Fields, Life, Part, PathError, SameName, Step, Value};
 
 use crate::{Debuggee, OwnCall, Refused, Session};
 
@@ -25,6 +25,9 @@ pub struct Detail {
     /// The name belongs to a variable of the unit, but `Self` could not be
     /// searched, and its field would hide that variable.
     pub is_self_unknown: bool,
+    /// The name belongs to a variable of the unit, but the procedure stands inside
+    /// another one, whose variable or `Self` would hide it.
+    pub is_nested: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,8 +39,8 @@ pub struct Seen {
     pub fields: Option<Fields>,
     /// The worst life of the objects on the way.
     pub reached: Life,
-    /// Another class of the same object with a field of the same name.
-    pub also_in: Option<String>,
+    /// Every place on the way where the name may mean another field.
+    pub also_in: Vec<SameName>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +52,8 @@ pub enum NotFound {
         name: String,
         /// What `Self` says about the name, if there is one.
         in_self: Option<PathError>,
+        /// The procedure stands inside another one, which may have the variable.
+        is_nested: bool,
     },
 }
 
@@ -87,7 +92,9 @@ impl<D: Debuggee> Session<D> {
             }
         }
         let mut is_self_unknown = false;
+        let mut is_nested = false;
         if found.is_empty() {
+            is_nested = call.scope.is_nested;
             found.extend(call.scope.globals.iter().filter(is_wanted).map(see));
             is_self_unknown = in_self.as_ref().is_some_and(|error| match error {
                 PathError::NoObject { .. } => true,
@@ -99,6 +106,7 @@ impl<D: Debuggee> Session<D> {
             return Err(NotFound::Variable {
                 name: (*name).to_owned(),
                 in_self,
+                is_nested,
             });
         }
         Ok(Detail {
@@ -106,6 +114,7 @@ impl<D: Debuggee> Session<D> {
             is_certain: call.is_certain,
             found,
             is_self_unknown,
+            is_nested,
         })
     }
 
@@ -116,15 +125,15 @@ impl<D: Debuggee> Session<D> {
         steps: &[Step],
         from: u32,
     ) -> Result<Seen, PathError> {
-        let start = match (self.find_place(variable, call.frame), steps.first()) {
-            (Ok(place), _) => place,
+        let (start, life) = match (self.find_place(variable, call.frame), steps.first()) {
+            (Ok(found), _) => found,
             (Err(reason), None) => {
                 return Ok(Seen {
                     path: variable.name.clone(),
                     value: Value::Unknown(reason),
                     fields: None,
                     reached: Life::Allocated,
-                    also_in: None,
+                    also_in: Vec::new(),
                 });
             }
             (Err(reason), Some(Step::Field(field))) => {
@@ -141,7 +150,7 @@ impl<D: Debuggee> Session<D> {
                 });
             }
         };
-        let program = self.program();
+        let program = self.program(call.frame);
         let found = program.walk(start, &variable.name, steps)?;
         let skipped = usize::try_from(from).unwrap_or(usize::MAX);
         let part = Part {
@@ -154,7 +163,7 @@ impl<D: Debuggee> Session<D> {
             value: program.show_part(found.place, part),
             fields: program.list_fields(found.place, skipped, MOST_FIELDS),
             path: found.path,
-            reached: found.reached,
+            reached: found.reached.max(life),
             also_in: found.also_in,
         })
     }

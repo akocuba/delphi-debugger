@@ -4,8 +4,8 @@
 use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Found, Life, Memory, Part, PathError, Place, Program, Reason, Step, Text, Unreadable,
-    Value,
+    Address, Found, Life, Memory, Part, PathError, Place, Program, Reason, SameName, Step, Text,
+    Unreadable, Value,
 };
 
 struct Pieces(MemoryPieces);
@@ -90,6 +90,7 @@ impl Shop {
             memory: &Pieces(self.memory.clone()),
             symbols: &self.symbols,
             base: Address(0),
+            frame: None,
         })
     }
 
@@ -127,7 +128,7 @@ fn walks_through_fields_of_the_actual_class() {
         assert_eq!(shop.value("FNext.FNext"), Value::Nil);
         let (found, _) = shop.walk(shop.item, "fnext.fprice").unwrap();
         assert_eq!(found.path, "Item.FNext.FPrice");
-        assert_eq!((found.reached, found.also_in), (Life::Unconfirmed, None));
+        assert_eq!((found.reached, found.also_in), (Life::Unconfirmed, vec![]));
     }
 }
 
@@ -139,8 +140,119 @@ fn takes_the_field_that_the_declared_class_sees() {
     for (ty, value, other) in [(shop.item, 1, "TDiscount"), (shop.discount, 2, "TItem")] {
         let (found, shown) = shop.walk(ty, "FTag").unwrap();
         assert_eq!(shown, Value::Integer(value));
-        assert_eq!(found.also_in.as_deref(), Some(other));
+        assert_eq!(found.also_in, [same_name("Item.FTag", other, true)]);
     }
+}
+
+fn same_name(path: &str, class: &str, is_certain: bool) -> SameName {
+    SameName {
+        path: path.to_owned(),
+        class: class.to_owned(),
+        is_certain,
+    }
+}
+
+#[test]
+fn a_class_without_known_fields_may_have_the_field() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    shop.memory.put_word(0x5010, 0x5000);
+    // Then nobody knows the fields of `TDiscount`.
+    shop.memory.put_word(DISCOUNT - 52, 40);
+    let also_in = |ty, path| shop.walk(ty, path).unwrap().0.also_in;
+    let doubt = |path| same_name(path, "TDiscount", false);
+    assert_eq!(also_in(shop.discount, "FTag"), [doubt("Item.FTag")]);
+    // The variable is a `TItem`, which has the field.
+    assert_eq!(also_in(shop.item, "FTag"), []);
+    // The type of `FNext` tells nothing about its class. A doubt stays on the way.
+    let both = [doubt("Item.FNext"), doubt("Item.FNext.FTag")];
+    let found = also_in(shop.discount, "FNext.FTag");
+    assert_eq!(found[..1], both[..1]);
+}
+
+/// `TItem` has no percent, so the source cannot mean one without a cast.
+#[test]
+fn a_field_below_the_declared_class_may_be_hidden_too() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x5000);
+    shop.memory.put_word(ITEM, 0x5000);
+    let also_in = |shop: &Shop| shop.walk(shop.item, "FPercent").unwrap().0.also_in;
+    assert_eq!(also_in(&shop), []);
+    // Its own class has no debug information.
+    const PLUGIN: u32 = 0x2400;
+    shop.memory
+        .put_class(PLUGIN, "Plugin", "TSale", 40, DISCOUNT);
+    shop.memory.put_word(0x5000, PLUGIN);
+    let expected = [same_name("Item.FPercent", "TSale", false)];
+    assert_eq!(also_in(&shop), expected);
+}
+
+/// Without the unit a class of a library may share the name and the size.
+#[test]
+fn an_object_of_any_class_needs_a_proof_of_its_unit() {
+    let open = |is_listed: bool| {
+        let mut info = DebugInfo::new("Shop.pas");
+        info.unit("Shop");
+        let root = info.class("TObject");
+        let item = info.class_with("TItem", Some(root), 8, &[("FId", 4, INTEGER)]);
+        if is_listed {
+            info.type_of_unit("TItem", item);
+        }
+        info.line(1, 0, 1);
+        (Symbols::read(info.build_exe()).unwrap(), root, item)
+    };
+    for (is_listed, unit, declared_as_item, is_known) in [
+        (true, "Shop", false, true),
+        (true, "Other", false, false),
+        (true, "Other", true, false),
+        (false, "Shop", false, false),
+        (false, "Shop", true, true),
+    ] {
+        let (symbols, root, item) = open(is_listed);
+        let mut memory = MemoryPieces::default();
+        memory.put_class(ROOT, "System", "TObject", 8, 0);
+        memory.put_class(GOODS, unit, "TItem", 12, ROOT);
+        memory.put_word(ITEM, 0x5000);
+        memory.put_word(0x5000, GOODS);
+        memory.put_word(0x5004, 7);
+        let program = Program {
+            memory: &Pieces(memory),
+            symbols: &symbols,
+            base: Address(0),
+            frame: None,
+        };
+        let ty = if declared_as_item { item } else { root };
+        let found = program.walk(place(ty), "Sender", &[Step::Field("FId")]);
+        let case = (is_listed, unit, declared_as_item);
+        assert_eq!(found.is_ok(), is_known, "{case:?}");
+    }
+}
+
+/// The word before the address is a field of the object, here its number of
+/// references. For the memory manager 1 would mean a free block.
+#[test]
+fn an_interface_is_never_called_freed() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let service = info.class("IInterface");
+    info.line(1, 0, 1);
+    let symbols = Symbols::read(info.build_exe()).unwrap();
+    let show = |at: u32| {
+        let mut memory = MemoryPieces::default();
+        memory.put_word(ITEM, at);
+        memory.put_word(0x5004, 1);
+        memory.put_word(0x5008, 0x300);
+        let program = Program {
+            memory: &Pieces(memory),
+            symbols: &symbols,
+            base: Address(0),
+            frame: None,
+        };
+        program.show(place(service))
+    };
+    let unknown = Reason::Interface(Address(0x5008));
+    assert_eq!(show(0x5008), Value::Unknown(unknown));
+    assert_eq!(show(0), Value::Nil);
 }
 
 #[test]
@@ -303,6 +415,7 @@ fn follows_var_parameters() {
             memory: &Pieces(memory.clone()),
             symbols: &symbols,
             base: Address(0),
+            frame: None,
         };
         program.show(place(ty))
     };

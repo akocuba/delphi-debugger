@@ -154,18 +154,20 @@ fn reads_names_of_enumerations_and_records() {
     assert_eq!(symbols.skipped_records(), 0);
     // A record is never taken for a class of the same name.
     let found = symbols.find_classes("Shop", "TPrice");
-    assert_eq!(found, symbols::FoundClasses::ByName(&[]));
+    assert_eq!(found, symbols::FoundClasses::ByName(vec![]));
 }
 
 /// How the last of `locals` is passed to a procedure that starts with `code`.
-/// The type 1 stands for a record of 24 bytes, 2 for one of 4 bytes.
+/// The type 1 stands for a record of 24 bytes, 2 for one of 4 bytes, 3 for 8.
 fn pass(locals: &[(&str, i32, u32)], parameters: &[u32], code: &[u8]) -> Passing {
     let mut info = DebugInfo::new("Shop.pas");
     let big = info.record_with("TBig", 24, &[("Id", 0, INTEGER)]);
     let small = info.record_with("TSmall", 4, &[("Id", 0, INTEGER)]);
+    let pair = info.record_with("TPair", 8, &[("Id", 0, INTEGER)]);
     let resolve = |ty: u32| match ty {
         1 => big,
         2 => small,
+        3 => pair,
         ty => ty,
     };
     let parameters: Vec<_> = parameters.iter().map(|ty| resolve(*ty)).collect();
@@ -218,6 +220,109 @@ fn a_record_whose_address_was_stored_is_elsewhere() {
     assert_eq!(pass(&[("Big", -8, 1)], &[1], &[]), Passing::ByAddress);
     let on_stack = [("Tail", 12, INTEGER), ("Big", 8, 1)];
     assert_eq!(pass(&on_stack, &[INTEGER, 1], &[]), Passing::ByAddress);
+}
+
+/// Delphi copies 8 bytes with `mov ecx,[eax]`, `mov [ebp-32],ecx` and the same
+/// for the second half.
+#[test]
+fn a_stored_half_of_a_small_record_is_not_its_address() {
+    let locals = [("Item", -4, INTEGER), ("Pair", -32, 3)];
+    let types = [INTEGER, 3];
+    let half = [&[0x8b, 0x08], STORE_AT_32].concat();
+    assert_eq!(pass(&locals, &types, &half), Passing::Direct);
+    // An address, or a half that was read earlier.
+    assert_eq!(pass(&locals, &types, STORE_AT_32), Passing::Unclear);
+    for before in [
+        [0x8b, 0x10],
+        [0x8b, 0x4d],
+        [0x8b, 0x0d],
+        [0x89, 0x08],
+        // `mov ecx,eax` keeps an address.
+        [0x8b, 0xc8],
+    ] {
+        let other = [&before, STORE_AT_32].concat();
+        assert_eq!(pass(&locals, &types, &other), Passing::Unclear);
+    }
+    let no_room = [("Item", -4, INTEGER), ("Next", -28, INTEGER), locals[1]];
+    let types = [INTEGER, INTEGER, 3];
+    assert_eq!(pass(&no_room, &types, STORE_AT_32), Passing::ByAddress);
+}
+
+#[test]
+fn the_unit_that_lists_a_class_tells_its_unit() {
+    use symbols::FoundClasses::{ByName, InUnit};
+    let find = |is_listed: bool, name: &str, unit: &str| {
+        let mut info = DebugInfo::new("Shop.pas");
+        info.unit("Shop.Goods");
+        let class = info.class(name);
+        if is_listed {
+            info.type_of_unit(name, class);
+        }
+        let symbols = read(info);
+        let is_own = |found: &[TypeId]| {
+            // A variable has the type of a pointer to the class.
+            let own = found.first().map(|ty| Shape::Class(*ty));
+            own == Some(symbols.shape(TypeId(class)))
+        };
+        match symbols.find_classes(unit, "TItem") {
+            InUnit(found) => (true, is_own(&found)),
+            ByName(found) => (false, is_own(&found)),
+        }
+    };
+    assert_eq!(find(true, "TItem", "shop.goods"), (true, true));
+    assert_eq!(find(true, "TItem", "Other"), (false, false));
+    assert_eq!(find(false, "TItem", "Other"), (false, true));
+    assert_eq!(find(true, "TItem", ""), (false, true));
+    assert_eq!(find(true, "@Shop@Goods@TItem", "Shop.Goods"), (true, true));
+}
+
+/// The compiler lists a class made from a generic one wherever it is used.
+#[test]
+fn the_unit_of_a_generic_class_stays_open() {
+    let mut info = DebugInfo::new("Shop.pas");
+    info.unit("Shop");
+    let class = info.class("%TList__1$i%");
+    info.type_of_unit("%TList__1$i%", class);
+    let symbols = read(info);
+    let find = |unit| symbols.find_classes(unit, "%TList__1$i%");
+    assert!(matches!(find("Lists"), symbols::FoundClasses::ByName(found) if found.len() == 1));
+    assert!(matches!(find("Shop"), symbols::FoundClasses::ByName(_)));
+}
+
+#[test]
+fn an_interface_is_no_class() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let root = info.class("@System@IInterface");
+    let own = info.class_with("IService", Some(root), 4, &[]);
+    let class = info.class_with("TInterfaced", None, 4, &[]);
+    let symbols = read(info);
+    for ty in [root, own] {
+        assert_eq!(symbols.shape(TypeId(ty)), Shape::Interface);
+        assert_eq!(symbols.size(TypeId(ty)), Some(4));
+    }
+    assert!(matches!(symbols.shape(TypeId(class)), Shape::Class(_)));
+}
+
+#[test]
+fn a_procedure_knows_that_it_is_inside_another_one() {
+    let own = Procedure {
+        name: "Inner",
+        section: 1,
+        distance: START - 0x1000,
+        length: 0x60,
+        frame_start: FRAME_READY - START,
+        frame_end: 0x50,
+        locals: &[],
+        registers: &[],
+    };
+    let mut outer = DebugInfo::new("Shop.pas");
+    outer.procedure(&own);
+    let mut inner = DebugInfo::new("Shop.pas");
+    inner.nested_procedure(&own);
+    for (info, is_nested) in [(outer, false), (inner, true)] {
+        let scope = read(info).scope_at(Rva(FRAME_READY)).unwrap();
+        assert_eq!(scope.is_nested, is_nested);
+    }
 }
 
 #[test]

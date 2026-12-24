@@ -28,6 +28,7 @@ fn show_at(ty: u32, fill: impl FnOnce(&mut MemoryPieces)) -> Value {
         memory: &Pieces(memory),
         symbols: &read_symbols().0,
         base: Address(0),
+        frame: None,
     };
     program.show(place)
 }

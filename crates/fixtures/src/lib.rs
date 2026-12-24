@@ -27,6 +27,7 @@ pub struct DebugInfo {
     names: Vec<String>,
     types: Vec<Vec<u8>>,
     symbols: Vec<u8>,
+    unit: Option<u32>,
     lines: Vec<(u16, u32, u16)>,
     file: u32,
     /// Where procedures with a frame begin in the code section, and the code that
@@ -53,6 +54,7 @@ impl DebugInfo {
             names: Vec::new(),
             types: Vec::new(),
             symbols: Vec::new(),
+            unit: None,
             lines: Vec::new(),
             file: 0,
             frames: Vec::new(),
@@ -73,6 +75,15 @@ impl DebugInfo {
     pub fn procedure_with_code(&mut self, procedure: &Procedure, ty: u32, code: &[u8]) {
         self.frames.push((procedure.distance, code.to_vec()));
         self.add_procedure(procedure, ty);
+    }
+
+    /// A procedure inside another one.
+    pub fn nested_procedure(&mut self, procedure: &Procedure) {
+        self.procedure(procedure);
+        // Before the end of the procedure.
+        self.symbols.truncate(self.symbols.len() - 4);
+        self.symbol(0x230, &8_u32.to_le_bytes());
+        self.symbol(0x006, &[]);
     }
 
     /// Optimized code keeps the numbers of the frame in the debug information
@@ -125,6 +136,18 @@ impl DebugInfo {
         self.symbol(0x201, &words(&[distance, u32::from(section), ty, name]));
     }
 
+    /// The name of the unit everything belongs to.
+    pub fn unit(&mut self, name: &str) {
+        self.unit = Some(self.name(name));
+    }
+
+    /// Lists a type among the ones of the unit.
+    pub fn type_of_unit(&mut self, name: &str, ty: u32) {
+        let name = self.name(name).to_le_bytes();
+        let data = [&ty.to_le_bytes()[..], &[4, 0], &name, &[0; 4]];
+        self.symbol(4, &data.concat());
+    }
+
     pub fn line(&mut self, section: u16, distance: u32, number: u16) {
         self.lines.push((section, distance, number));
     }
@@ -139,12 +162,14 @@ impl DebugInfo {
 
     /// The complete block with its trailer, ready to follow a program.
     pub fn build(&self) -> Vec<u8> {
-        let parts = [
+        let unit = self.unit.map(|name| (0x120, 1, words(&[0, 0, name, 0, 0])));
+        let others = [
             (0x125_u16, 1_u16, self.build_symbols()),
             (0x127, 1, self.build_lines()),
             (0x12b, 0, self.build_types()),
             (0x130, 0, self.build_names()),
         ];
+        let parts: Vec<_> = unit.into_iter().chain(others).collect();
         let mut block = b"FB09".to_vec();
         block.extend([0; 4]);
         let mut directory = Vec::new();

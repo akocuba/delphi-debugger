@@ -21,6 +21,8 @@ const BLOCK_OF_OBJECT: u32 = 36;
 /// Variables of the program: objects, texts, arrays of numbers, arrays of
 /// names from an enumeration, lists, as many of each.
 const VARIABLES: u32 = 0x100;
+/// `var` parameters that refer to the price of every object.
+const PRICES: u32 = 0x200;
 const COUNT: u32 = 6;
 const KINDS: u32 = 5;
 const TEXT_HEADER: u32 = 12;
@@ -244,6 +246,7 @@ impl World {
         let index = first + self.dice.roll(COUNT);
         self.variables[index as usize] = value;
         self.heap.memory.put_word(VARIABLES + 4 * index, value);
+        self.heap.memory.put_word(PRICES + 4 * index, value + 8);
     }
 
     /// Variables keep the address, as in every program that forgets one.
@@ -274,8 +277,45 @@ impl World {
         self.heap.free(at);
     }
 
-    /// Writes nonsense into one word that describes a class or a block.
     fn damage(&mut self) {
+        match self.dice.roll(8) {
+            0 => self.damage_count(),
+            1 => {
+                let index = self.dice.roll(KINDS * COUNT);
+                let value = self.variables[index as usize] ^ (4 << self.dice.roll(24));
+                self.variables[index as usize] = value;
+                self.heap.memory.put_word(VARIABLES + 4 * index, value);
+                self.heap.memory.put_word(PRICES + 4 * index, value + 8);
+            }
+            // Windows takes memory back in whole pages.
+            2 => {
+                let at = self.variables[self.dice.roll(KINDS * COUNT) as usize];
+                let page = (at & !0xfff) + 0x1000 * self.dice.roll(2);
+                if page >= 0x1_0000 {
+                    self.heap.memory.remove(page, 0x1000);
+                }
+            }
+            _ => self.damage_word(),
+        }
+    }
+
+    /// A list that says it has more elements than its array.
+    fn damage_count(&mut self) {
+        let at = self.variables[(4 * COUNT + self.dice.roll(COUNT)) as usize];
+        let array = match self.blocks.get(&at) {
+            Some(Block::List { array, .. }) => *array,
+            _ => return,
+        };
+        let room = match self.blocks.get(&array) {
+            Some(Block::Room(room)) => *room,
+            _ => 0,
+        };
+        let count = room + 1 + self.dice.roll(1000);
+        self.heap.memory.put_word(at + 8, count);
+    }
+
+    /// Writes nonsense into one word that describes a class or a block.
+    fn damage_word(&mut self) {
         let class = [CLASS, PARENT, LISTS[0], LISTS[1]][self.dice.roll(4) as usize];
         let place = match self.dice.roll(6) {
             0 => class - [88, 72, 68, 56, 52, 48][self.dice.roll(6) as usize],
@@ -319,6 +359,7 @@ struct Judge<'a> {
     world: &'a World,
     program: Program<'a>,
     types: [u32; KINDS as usize],
+    price: u32,
     is_damaged: bool,
     has_units: bool,
     tally: Tally,
@@ -344,6 +385,7 @@ impl Judge<'_> {
                 0 => {
                     self.check_object(&value, at);
                     self.check_date(index, at);
+                    self.check_price(index, at);
                     for path in [&["FPrice"][..], &["FNext", "FPrice"], &["FName"]] {
                         self.check_path(index, path, at);
                     }
@@ -404,6 +446,23 @@ impl Judge<'_> {
             Value::Unknown(_) => self.count_unknown(is_alive),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Nothing proves that a price in the middle of a block is alive.
+    fn check_price(&mut self, index: u32, from: u32) {
+        // A damaged address of a variable in the program file looks like any other.
+        if self.is_damaged && from < 0x1_0000 {
+            return;
+        }
+        let place = Place::new(Address(PRICES + 4 * index), TypeId(self.price));
+        let life = self.program.examine_reference(place);
+        let truth = match self.world.blocks.get(&from) {
+            Some(Block::Object { price, .. }) => Some(Value::Currency(*price)),
+            _ => None,
+        };
+        let is_right = truth == Some(self.program.show(place));
+        let is_known = !matches!(self.program.show(place), Value::Unknown(_));
+        assert!(!is_known || is_right || life != Life::Allocated, "a price");
     }
 
     fn check_date(&mut self, index: u32, from: u32) {
@@ -579,7 +638,8 @@ impl Judge<'_> {
     }
 }
 
-fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize]) {
+/// The last type is a `var` parameter.
+fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize], u32) {
     let mut info = DebugInfo::new("Shop.pas");
     let text = info.text();
     let name = |unit: &str, class: &str| match is_whole {
@@ -614,10 +674,11 @@ fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize]) {
     let items = info.dynamic_array(pointer);
     let fields = [("FList", 4, items), ("FCount", 8, INTEGER)];
     info.class_with(&name("System@Classes", "TList"), None, 16, &fields);
+    let price = info.reference(CURRENCY);
     info.line(1, 0, 1);
     let exe = info.build_exe();
     let types = [class, text, numbers, names, list];
-    (Symbols::read(exe).unwrap(), types)
+    (Symbols::read(exe).unwrap(), types, price)
 }
 
 fn read_number(name: &str, usual: u64) -> u64 {
@@ -640,7 +701,7 @@ fn a_value_is_right_or_marked_or_unknown() {
             if step % 6 != 5 {
                 continue;
             }
-            let (symbols, types) = &known[usize::from(round % 4 < 2)];
+            let (symbols, types, price) = &known[usize::from(round % 4 < 2)];
             let pieces = Pieces(&world.heap.memory);
             let mut judge = Judge {
                 world: &world,
@@ -648,8 +709,10 @@ fn a_value_is_right_or_marked_or_unknown() {
                     memory: &pieces,
                     symbols,
                     base: Address(0),
+                    frame: None,
                 },
                 types: *types,
+                price: *price,
                 is_damaged,
                 has_units: round % 4 >= 2,
                 tally: Tally::default(),
@@ -671,4 +734,73 @@ fn a_value_is_right_or_marked_or_unknown() {
     assert!(whole.other_array < whole.right / 20);
     // The rule must not hold because nothing is shown.
     assert!(whole.right > whole.marked / 2 && whole.marked > 0);
+}
+
+struct Counted<'a> {
+    bytes: &'a [u8],
+    reads: std::cell::Cell<u32>,
+}
+
+impl Memory for Counted<'_> {
+    fn read(&self, at: Address, into: &mut [u8]) -> Result<(), Unreadable> {
+        self.reads.set(self.reads.get() + 1);
+        let start = usize::try_from(at.0).unwrap();
+        let end = start.saturating_add(into.len());
+        into.copy_from_slice(self.bytes.get(start..end).ok_or(Unreadable(at))?);
+        Ok(())
+    }
+
+    fn find_end(&self, at: Address) -> Result<Address, Unreadable> {
+        Err(Unreadable(at))
+    }
+}
+
+/// Nothing here means anything. Half of the words lead to other words.
+#[test]
+fn random_bytes_end_every_question_soon() {
+    const SIZE: u32 = 0x8000;
+    let (symbols, types, price) = read_symbols(true);
+    for seed in 0..60 {
+        let mut dice = Dice((seed + 1) * 0x9e37_79b9);
+        let mut words = Vec::new();
+        for _ in 0..SIZE / 4 {
+            words.push(match dice.roll(4) {
+                0 | 1 => 4 * dice.roll(SIZE / 4),
+                2 => dice.roll(40),
+                _ => dice.roll(u32::MAX),
+            });
+        }
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let memory = Counted {
+            bytes: &bytes,
+            reads: 0.into(),
+        };
+        let program = Program {
+            memory: &memory,
+            symbols: &symbols,
+            base: Address(0),
+            frame: None,
+        };
+        let steps = [
+            Step::Field("FNext"),
+            Step::Element("0"),
+            Step::Field("FName"),
+        ];
+        for at in (0x100..0x900).step_by(4) {
+            for ty in types.iter().chain([&price]) {
+                let place = Place::new(Address(at), TypeId(*ty));
+                memory.reads.set(0);
+                let part = Part {
+                    characters: 2000,
+                    elements: 100,
+                    long_elements: 100,
+                    ..Part::BRIEF
+                };
+                program.show_part(place, part);
+                let _ = program.walk(place, "Item", &steps);
+                program.list_fields(place, 0, 100);
+                assert!(memory.reads.get() < 20_000, "SEED={seed}, {at:x}");
+            }
+        }
+    }
 }

@@ -21,6 +21,7 @@ const MARK: &[u8] = b"FB09";
 const MARK_SEARCH: usize = 4096;
 const FIRST_STORED_TYPE: u32 = 0x1000;
 
+const MODULE: u16 = 0x120;
 const SYMBOLS: u16 = 0x125;
 const LINES: u16 = 0x127;
 const TYPES: u16 = 0x12b;
@@ -28,17 +29,20 @@ const NAMES: u16 = 0x130;
 
 const END: u16 = 0x0006;
 const REGISTER_VARIABLE: u16 = 0x0002;
+const TYPE_OF_MODULE: u16 = 0x0004;
 const FRAME_VARIABLE: u16 = 0x0200;
 const LOCAL_DATA: u16 = 0x0201;
 const GLOBAL_DATA: u16 = 0x0202;
 const LOCAL_PROCEDURE: u16 = 0x0204;
 const GLOBAL_PROCEDURE: u16 = 0x0205;
 const BLOCK: u16 = 0x0207;
+/// Where a procedure keeps the frame of the one it stands in.
+const OUTER_FRAME: u16 = 0x0230;
 const REGISTER_RANGE: u16 = 0x0211;
 const REGISTER_RANGE_PART: usize = 10;
 /// Known records that carry nothing a debugger needs.
-const IGNORED: [u16; 10] = [
-    0x0001, 0x0004, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0230, 0x0000,
+const IGNORED: [u16; 8] = [
+    0x0001, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0000,
 ];
 
 #[derive(Debug, Default)]
@@ -51,6 +55,9 @@ pub(crate) struct Tables {
     classes: HashMap<TypeId, Class>,
     /// By name in lower case, because the compiler changes the case of units.
     class_names: HashMap<String, Vec<TypeId>>,
+    modules: HashMap<u16, NameId>,
+    /// The modules that list a class among their types.
+    class_modules: HashMap<TypeId, Vec<u16>>,
     /// Sorted by address. Overlapping ones in a damaged file only make answers
     /// wrong, never unsafe.
     pub procedures: Vec<Procedure>,
@@ -99,6 +106,7 @@ pub(crate) struct Procedure {
     pub name: NameId,
     pub ty: TypeId,
     pub variables: Vec<Variable>,
+    pub is_nested: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,10 +144,11 @@ pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, Symb
         records: Vec::new(),
     };
     // Other tables refer to names and types by number.
-    for kind in [NAMES, TYPES, SYMBOLS, LINES] {
+    for kind in [NAMES, MODULE, TYPES, SYMBOLS, LINES] {
         for entry in entries.iter().filter(|entry| entry.kind == kind) {
             match kind {
                 NAMES => reader.read_names(entry)?,
+                MODULE => reader.read_module(entry)?,
                 TYPES => reader.read_types(entry)?,
                 SYMBOLS => reader.read_symbols(entry)?,
                 _ => reader.read_lines(entry)?,
@@ -256,6 +265,12 @@ impl Reader<'_> {
         Ok(())
     }
 
+    fn read_module(&mut self, entry: &Entry) -> Result<(), Damage> {
+        let name = self.read_name_id(offset(entry.start, 1, 8)?)?;
+        self.tables.modules.insert(entry.module, name);
+        Ok(())
+    }
+
     fn read_types(&mut self, entry: &Entry) -> Result<(), Damage> {
         let count = self.file.size(offset(entry.start, 1, 4)?)?;
         let first = offset(entry.start, 1, 8)?;
@@ -287,6 +302,7 @@ impl Reader<'_> {
                 self.read_class(at, TypeId(number))?;
             }
         }
+        self.tables.mark_interfaces(self.file);
         Ok(())
     }
 
@@ -332,6 +348,18 @@ impl Reader<'_> {
                         self.read_variable(data, 8, 12, Storage::Global(rva), entry.module)?;
                     self.tables.globals.push(variable);
                 }
+                OUTER_FRAME => {
+                    let owner = open.last().copied().flatten();
+                    if let Some(owner) = owner.and_then(|at| self.tables.procedures.get_mut(at)) {
+                        owner.is_nested = true;
+                    }
+                }
+                TYPE_OF_MODULE => {
+                    if let Shape::Class(class) = self.tables.shape(TypeId(self.file.u32(data)?)) {
+                        let modules = self.tables.class_modules.entry(class).or_default();
+                        modules.push(entry.module);
+                    }
+                }
                 REGISTER_RANGE => self.read_register_range(&open, data, length)?,
                 kind if IGNORED.contains(&kind) => {}
                 _ => self.tables.skipped_records = self.tables.skipped_records.saturating_add(1),
@@ -368,6 +396,7 @@ impl Reader<'_> {
             // Number 0 for library code. A wrong number tells nothing later.
             ty: TypeId(self.file.u32(offset(data, 1, 32)?)?),
             variables: Vec::new(),
+            is_nested: false,
         })
     }
 

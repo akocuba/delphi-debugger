@@ -106,6 +106,7 @@ impl Shop {
             memory: &Pieces(&self.heap.memory),
             symbols: &self.symbols,
             base: Address(0),
+            frame: None,
         };
         question(&program, Place::new(Address(VARIABLE), TypeId(self.ty)))
     }
@@ -300,6 +301,7 @@ fn the_program_tells_dates_from_numbers() {
             memory: &Pieces(memory),
             symbols: &symbols,
             base: Address(0),
+            frame: None,
         };
         let place = Place::new(Address(VARIABLE), TypeId(ty));
         let listed = program.list_fields(place, 0, 100).unwrap().shown;

@@ -18,7 +18,7 @@ pub use step::{How, StepNote, StepProgress};
 pub use symbols::{CodePlace, Enumeration, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{
     Address, Declared, Elements, Field, Fields, Life, Memory, MissingField, PathError, Reason,
-    Text, Unreadable, Value,
+    SameName, Text, Unreadable, Value,
 };
 
 use exceptions::Exceptions;
@@ -122,6 +122,8 @@ pub struct Variables {
 pub struct Named {
     pub name: String,
     pub value: Value,
+    /// Of the variable that a parameter refers to.
+    pub reached: Life,
 }
 
 /// A call with line information.
@@ -518,12 +520,21 @@ impl<D: Debuggee> Session<D> {
     pub fn variables(&self, frame: usize) -> Result<Variables, Refused> {
         let own = self.find_call(frame)?;
         let read = |variables: &[VariableInfo]| {
-            let named = variables.iter().map(|variable| Named {
-                name: variable.name.clone(),
-                value: match self.find_place(variable, own.frame) {
-                    Ok(place) => self.program().show(place),
-                    Err(reason) => Value::Unknown(reason),
-                },
+            let named = variables.iter().map(|variable| {
+                let found = self.find_place(variable, own.frame);
+                let program = self.program(own.frame);
+                let (value, reached) = match found {
+                    Ok((place, life)) => (
+                        program.show(place),
+                        life.max(program.examine_reference(place)),
+                    ),
+                    Err(reason) => (Value::Unknown(reason), Life::Allocated),
+                };
+                Named {
+                    name: variable.name.clone(),
+                    value,
+                    reached,
+                }
             });
             named.collect()
         };
@@ -827,7 +838,12 @@ impl<D: Debuggee> Session<D> {
         hit
     }
 
-    fn find_place(&self, variable: &VariableInfo, frame: Option<Address>) -> Result<Place, Reason> {
+    /// Also whether the place still belongs to somebody.
+    fn find_place(
+        &self,
+        variable: &VariableInfo,
+        frame: Option<Address>,
+    ) -> Result<(Place, Life), Reason> {
         let at = match (variable.storage, frame) {
             (Storage::Global(rva), _) => self.debuggee.base().0.wrapping_add(rva.0),
             (Storage::Frame(distance), Some(frame)) => frame.0.wrapping_add_signed(distance),
@@ -836,17 +852,18 @@ impl<D: Debuggee> Session<D> {
         };
         let place = Place::new(Address(at), variable.ty);
         match variable.passing {
-            Passing::Direct => Ok(place),
-            Passing::ByAddress => self.program().follow_address(place),
+            Passing::Direct => Ok((place, Life::Allocated)),
+            Passing::ByAddress => self.program(frame).follow_address(place),
             Passing::Unclear => Err(Reason::UnclearParameter),
         }
     }
 
-    fn program(&self) -> Program<'_> {
+    fn program(&self, frame: Option<Address>) -> Program<'_> {
         Program {
             memory: &self.debuggee,
             symbols: &self.symbols,
             base: self.debuggee.base(),
+            frame,
         }
     }
 }

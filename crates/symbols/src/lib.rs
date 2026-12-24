@@ -115,6 +115,8 @@ pub enum Shape {
     Pointer,
     /// A reference to an object. The declared class, not the actual one.
     Class(TypeId),
+    /// A reference to a part of an object that nothing describes.
+    Interface,
     /// The address of a variable of another type, a `var` parameter.
     Reference(TypeId),
     Unsupported,

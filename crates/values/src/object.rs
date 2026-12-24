@@ -13,6 +13,7 @@ use crate::{
 };
 
 /// From the class pointer to the description a program keeps for itself.
+const ROOT_CLASS: &str = "TObject";
 const CLASS_DESCRIPTION: u32 = 72;
 /// Delphi adds a hidden field at the end of every object, for `TMonitor`.
 const HIDDEN_FIELD: u32 = 4;
@@ -51,6 +52,12 @@ impl Fields {
     pub fn count(&self) -> usize {
         self.classes.iter().filter_map(|class| class.1).sum()
     }
+
+    /// Classes whose fields are not known, so there may be more of them.
+    pub fn list_unknown(&self) -> Vec<&str> {
+        let unknown = self.classes.iter().filter(|(_, count)| count.is_none());
+        unknown.map(|(class, _)| class.as_str()).collect()
+    }
 }
 
 /// Where a path leads.
@@ -61,8 +68,18 @@ pub struct Found {
     pub path: String,
     /// The worst life of the objects on the way.
     pub reached: Life,
-    /// Another class of the same object with a field of the same name.
-    pub also_in: Option<String>,
+    /// Every place on the way where the name may mean another field.
+    pub also_in: Vec<SameName>,
+}
+
+/// Another class of the same object with a field of the same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SameName {
+    /// The path of the field that was taken.
+    pub path: String,
+    pub class: String,
+    /// False when the fields of the class are not known, so it only may have one.
+    pub is_certain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,8 +163,8 @@ impl Program<'_> {
         let mut found = Found {
             place: start,
             path: name.to_owned(),
-            reached: Life::Allocated,
-            also_in: None,
+            reached: self.examine_reference(start),
+            also_in: Vec::new(),
         };
         for step in steps {
             found = match step {
@@ -189,9 +206,10 @@ impl Program<'_> {
             .collect();
         // The source means the field its declared class can see.
         let is_declared = |level: &Level| level.known.as_ref().is_some_and(|k| k.0 == declared);
-        let visible = levels.iter().position(is_declared).unwrap_or(0);
+        let declared_at = levels.iter().position(is_declared);
+        let visible = declared_at.unwrap_or(0);
         matching.sort_by_key(|(index, ..)| *index < visible);
-        let Some((_, level, field)) = matching.first() else {
+        let Some((taken, level, field)) = matching.first() else {
             let known: Vec<_> = levels
                 .iter()
                 .filter_map(|level| Some(&level.known.as_ref()?.1))
@@ -200,11 +218,27 @@ impl Program<'_> {
             let unknown = unknown.map(|level| level.name.clone()).collect();
             return Err(miss_field(before, object.class, name, &known, unknown));
         };
+        let path = format!("{}.{}", before.path, field.name);
+        // Between the declared class and the taken one all are known, unless the
+        // description of one of them does not fit.
+        let is_sure = declared_at.is_some_and(|declared| {
+            let between = levels.get(declared..*taken).unwrap_or_default();
+            *taken >= declared && between.iter().all(|level| level.known.is_some())
+        });
+        let others = matching.iter().skip(1).map(|(_, level, _)| (*level, true));
+        let unknown = levels.iter().filter(|level| level.known.is_none());
+        let unknown = unknown.filter(|_| !is_sure).map(|level| (level, false));
+        let mut also_in = before.also_in.clone();
+        also_in.extend(others.chain(unknown).map(|(level, is_certain)| SameName {
+            path: path.clone(),
+            class: level.name.clone(),
+            is_certain,
+        }));
         Ok(Found {
             place: self.place_field(object.at, field, &mut Doubles::of(level)),
-            path: format!("{}.{}", before.path, field.name),
+            path,
             reached: before.reached.max(object.life),
-            also_in: matching.get(1).map(|(_, level, _)| level.name.clone()),
+            also_in,
         })
     }
 
@@ -221,7 +255,7 @@ impl Program<'_> {
             place: Place::new(Address(place.at.0.wrapping_add(field.offset)), field.ty),
             path: format!("{}.{}", before.path, field.name),
             reached: before.reached,
-            also_in: None,
+            also_in: before.also_in.clone(),
         })
     }
 
@@ -243,7 +277,7 @@ impl Program<'_> {
                 place,
                 path: format!("{}[{index}]", before.path),
                 reached: before.reached.max(row.life),
-                also_in: None,
+                also_in: before.also_in.clone(),
             }),
             Some(Err(reason)) => Err(PathError::NoArray {
                 before: format!("{}[{index}]", before.path),
@@ -387,8 +421,12 @@ impl Program<'_> {
         let fitting: Vec<_> = match self.symbols.find_classes(&class.unit, &class.name) {
             FoundClasses::InUnit(found) => found.iter().filter_map(accept).collect(),
             // Without the unit only the declared class proves whose name it is.
+            // Every class descends from `TObject`, so that one proves nothing.
             FoundClasses::ByName(found) => {
-                let own = found.iter().filter(|ty| self.descends(**ty, declared));
+                let is_root = self.symbols.type_name(declared).as_deref() == Some(ROOT_CLASS);
+                let own = found
+                    .iter()
+                    .filter(|ty| **ty == declared || !is_root && self.descends(**ty, declared));
                 own.filter_map(accept).collect()
             }
         };

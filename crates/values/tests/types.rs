@@ -49,6 +49,7 @@ impl Shown {
             memory: &Pieces(&self.memory),
             symbols: &self.symbols,
             base: Address(0),
+            frame: None,
         };
         let place = Place::new(Address(AT), TypeId(self.ty));
         question(&program, place)
@@ -312,7 +313,13 @@ fn elements_need_a_proof_of_their_size() {
             panic!("{:?}", array.value());
         };
         assert_eq!(shown, count);
-        (elements.len(), array.walk(&[Step::Element("0")]).is_ok())
+        let first = array.walk(&[Step::Element("0")]);
+        let is_unclear = |error: &PathError| {
+            let reason = Value::Unknown(Reason::UnclearElements);
+            matches!(error, PathError::NoArray { value, .. } if **value == reason)
+        };
+        assert!(first.as_ref().err().is_none_or(is_unclear), "{first:?}");
+        (elements.len(), first.is_ok())
     };
     // A block for 12 bytes has no room for four elements of four bytes.
     assert_eq!(ask(4, 12), (4, true));

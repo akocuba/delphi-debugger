@@ -17,7 +17,7 @@ use symbols::{Enumeration, Shape, Symbols, TypeId};
 
 pub use declared::Declared;
 pub use heap::Life;
-pub use object::{Field, Fields, Found, MissingField, PathError, Step};
+pub use object::{Field, Fields, Found, MissingField, PathError, SameName, Step};
 pub use text::Text;
 
 use object::Object;
@@ -44,6 +44,9 @@ pub struct Program<'a> {
     pub memory: &'a dyn Memory,
     pub symbols: &'a Symbols,
     pub base: Address,
+    /// The frame of the procedure whose variables are read. Whatever its
+    /// parameters refer to on the stack lies above and lives.
+    pub frame: Option<Address>,
 }
 
 /// Something in memory together with its type.
@@ -191,6 +194,10 @@ pub enum Reason {
     /// A list that says it has more elements than its array.
     ImpossibleCount,
     UnsupportedType(TypeId),
+    /// It refers to a part of an object that nothing describes.
+    Interface(Address),
+    /// Nothing proves how large the elements are.
+    UnclearElements,
     /// The procedure has no frame at this point.
     NoFrame,
     InRegister,
@@ -234,12 +241,32 @@ impl Program<'_> {
         shown.unwrap_or_else(Value::Unknown)
     }
 
-    /// The place of a parameter whose own place has the address.
-    pub fn follow_address(&self, place: Place) -> Result<Place, Reason> {
-        Ok(Place {
-            at: read_address(self.memory, place.at)?,
-            ..place
-        })
+    /// The place of a parameter whose own place has the address, and whether that
+    /// place still belongs to somebody.
+    pub fn follow_address(&self, place: Place) -> Result<(Place, Life), Reason> {
+        let at = read_address(self.memory, place.at)?;
+        Ok((Place { at, ..place }, self.examine_target(at)))
+    }
+
+    /// Whether the variable behind a `var` parameter still belongs to somebody.
+    pub fn examine_reference(&self, place: Place) -> Life {
+        let is_reference = matches!(self.symbols.shape(place.ty), Shape::Reference(_));
+        match self.follow(place) {
+            Ok(target) if is_reference => self.examine_target(target.at),
+            _ => Life::Allocated,
+        }
+    }
+
+    /// Anywhere else a parameter may refer to the middle of a block, and an old
+    /// address may by chance be the beginning of a new one.
+    fn examine_target(&self, at: Address) -> Life {
+        let is_on_stack = self.frame.is_some_and(|frame| {
+            at > frame && self.memory.find_end(frame).is_ok_and(|end| at < end)
+        });
+        match is_on_stack || self.image().contains(&at.0) {
+            true => Life::Allocated,
+            false => Life::Unconfirmed,
+        }
     }
 
     fn read(&self, place: Place, part: Part) -> Result<Value, Reason> {
@@ -295,6 +322,10 @@ impl Program<'_> {
             Shape::Pointer => match read_address(memory, at)? {
                 Address(0) => Value::Nil,
                 at => Value::Pointer(at),
+            },
+            Shape::Interface => match read_address(memory, at)? {
+                Address(0) => Value::Nil,
+                at => return Err(Reason::Interface(at)),
             },
             Shape::OpenArray => return Err(Reason::UnknownLength),
             Shape::Class(declared) => {
