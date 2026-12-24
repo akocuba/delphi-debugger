@@ -505,7 +505,7 @@ fn warns_about_sources_newer_than_the_program() {
     client.call_ok("start", json!({}));
     let place = json!({ "file": "Sample.pas", "line": 12 });
     let answer = client.call_ok("set_breakpoint", place.clone());
-    assert_contains(&answer, &["jest nowszy"]);
+    assert_contains(&answer, &["po kompilacji programu"]);
     let mut unsure = Client::new(sample_exe(), &[]);
     unsure.call_ok("start", json!({}));
     let answer = unsure.call_ok("set_breakpoint", place);
@@ -582,6 +582,7 @@ fn a_step_answers_with_the_place_it_ends_at() {
         &into,
         &["po kroku", "Sample.pas:32", "tylko procedury bez źródeł"],
     );
+    assert!(!into.contains("w środek"), "{into}");
     let started = Instant::now();
     let over = client.call_ok("step", json!({}));
     assert!(started.elapsed() < Duration::from_secs(3), "it waited");
@@ -619,7 +620,15 @@ fn a_long_step_answers_after_five_seconds_and_goes_on() {
     }
     sample.go();
     let end = client.call_ok("wait", json!({}));
-    assert_contains(&end, &["po kroku", "Sample.pas:62", "Od zatrzymania"]);
+    assert_contains(
+        &end,
+        &[
+            "po kroku",
+            "Sample.pas:62",
+            "w środek linii 62",
+            "Od zatrzymania",
+        ],
+    );
     client.leave();
     drop(sample.0.stdin.take());
     assert_eq!(sample.finish(), Some(7));

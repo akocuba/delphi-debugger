@@ -37,6 +37,7 @@ impl SampleLines {
     /// `begin` of `Sample.TSample.Rest`, which waits in Windows.
     pub const REST: u16 = 60;
     pub const WAIT: u16 = 61;
+    /// Its beginning is never run.
     pub const REST_END: u16 = 62;
     /// `begin` of `Sample.TSample.Spin`, which calls itself.
     pub const SPIN: u16 = 70;

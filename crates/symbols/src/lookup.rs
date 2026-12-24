@@ -142,6 +142,14 @@ impl Symbols {
         .collect()
     }
 
+    /// Whether the code of a line begins here. A jump may lead behind that place.
+    pub fn starts_line(&self, at: Rva) -> bool {
+        self.tables
+            .lines
+            .binary_search_by_key(&at, |line| line.at)
+            .is_ok()
+    }
+
     /// The source line of an instruction.
     pub fn locate(&self, at: Rva) -> Option<CodePlace> {
         let procedure = self.procedure_at(at)?;

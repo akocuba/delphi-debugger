@@ -216,7 +216,9 @@ impl Scene {
         self.session.place().unwrap().place.line
     }
 
+    /// Of a step that ended at a beginning or behind a call.
     fn note(&self) -> Option<StepNote> {
+        assert!(!self.skipped_beginning());
         match self.session.state() {
             State::Stopped(stop) => match stop.reason {
                 StopReason::Step { note, .. } => note,
@@ -224,6 +226,11 @@ impl Scene {
             },
             state => panic!("{state:?}"),
         }
+    }
+
+    fn skipped_beginning(&self) -> bool {
+        matches!(self.session.state(), State::Stopped(stop)
+            if matches!(stop.reason, StopReason::Step { skipped_beginning: true, .. }))
     }
 
     fn has_no_traps(&self) -> bool {
@@ -303,7 +310,7 @@ fn into_a_library_passes_it_and_says_so() {
     scene.lead(&[(at(SORT, 0), STACK - 4)]);
     assert_eq!(*scene.turn(), State::Running);
     // `end` and the return are one line here, so the procedure is left.
-    scene.lead(&[(at(COMPARE, 4), STACK)]);
+    scene.lead(&[(at(COMPARE, 3), STACK)]);
     scene.hit(OWN, at(COMPARE, 0x15), STACK);
     scene.turn();
     assert_eq!(scene.note(), Some(StepNote::NotEntered));
@@ -629,9 +636,9 @@ fn a_return_inside_the_procedure_does_not_end_the_step() {
     let mut scene = Scene::in_compare(11);
     scene.log.borrow_mut().registers = registers(at(COMPARE, 0xe), STACK, FRAME);
     scene.session.step(How::Over).unwrap();
-    scene.lead(&[(at(COMPARE, 0x15), STACK), (at(COMPARE, 0x10), STACK)]);
+    scene.lead(&[(at(COMPARE, 0x15), STACK)]);
     scene.turn();
-    assert_eq!((scene.line(), scene.note()), (12, None));
+    assert_eq!((scene.line(), scene.skipped_beginning()), (12, true));
     let is_return = matches!(scene.session.state(), State::Stopped(stop)
         if matches!(stop.reason, StopReason::Step { is_return: true, .. }));
     assert!(!is_return);
@@ -652,6 +659,36 @@ fn a_breakpoint_in_the_line_of_the_step_stops_every_round() {
             if matches!(stop.reason, StopReason::Breakpoint { .. })));
         assert_eq!(scene.session.breakpoints()[0].hits, hits);
     }
+}
+
+/// Over a branch that was not taken, whose end has no line of its own.
+#[test]
+fn a_jump_into_a_line_is_not_its_beginning() {
+    let step_to = |from: u32, places: &[(u32, u32)]| {
+        let mut scene = Scene::in_compare(from);
+        // Not the call the line begins with.
+        let start = if from == 11 { 0xa } else { 0x16 };
+        scene.log.borrow_mut().registers = registers(at(COMPARE, start), STACK, FRAME);
+        scene.session.step(How::Over).unwrap();
+        scene.lead(places);
+        scene.turn();
+        (scene.line(), scene.skipped_beginning())
+    };
+    assert_eq!(step_to(11, &[(at(COMPARE, 0x18), STACK)]), (12, true));
+    assert_eq!(step_to(11, &[(at(COMPARE, 0x10), STACK)]), (12, false));
+    // The next round of a loop.
+    assert_eq!(step_to(12, &[(at(COMPARE, 3), STACK)]), (11, false));
+
+    // The next step begins in the middle and ends at a beginning.
+    let mut scene = Scene::in_compare(11);
+    scene.log.borrow_mut().registers = registers(at(COMPARE, 0xa), STACK, FRAME);
+    scene.session.step(How::Over).unwrap();
+    scene.lead(&[(at(COMPARE, 0x18), STACK)]);
+    scene.turn();
+    scene.session.step(How::Over).unwrap();
+    scene.lead(&[(at(COMPARE, 3), STACK)]);
+    scene.turn();
+    assert_eq!((scene.line(), scene.skipped_beginning()), (11, false));
 }
 
 /// Behind a library with a large variable.
@@ -716,7 +753,7 @@ fn a_step_refused_in_a_library_can_be_repeated() {
         assert_eq!(scene.session.step(How::Over), other);
         scene.session.step(How::Into).unwrap();
         assert_eq!(*scene.session.state(), State::Running);
-        scene.lead(&[(at(COMPARE, 4), STACK)]);
+        scene.lead(&[(at(COMPARE, 3), STACK)]);
         scene.hit(OWN, back.0, STACK);
         scene.turn();
         assert_eq!(scene.note(), Some(StepNote::NotEntered));

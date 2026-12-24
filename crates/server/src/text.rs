@@ -166,6 +166,14 @@ pub fn describe_nearest(nearest: Option<&Nearest>) -> String {
     }
 }
 
+/// Whoever reads the line alone takes its branch for one that ran.
+pub fn describe_skipped_beginning(line: u32) -> String {
+    format!(
+        " Uwaga: program przeskoczył w środek linii {line}, jej początek mógł się nie wykonać. \
+         Zatrzymanie w tej linii nie dowodzi, że warunek przed nią był spełniony."
+    )
+}
+
 pub fn describe_step_note(note: &StepNote) -> String {
     match note {
         StepNote::Refused(error) => format!(
@@ -446,7 +454,8 @@ pub fn describe_freshness(freshness: &Freshness) -> Option<String> {
     match freshness {
         Freshness::NotNewer => None,
         Freshness::Newer(later) => Some(format!(
-            "Uwaga: plik źródłowy jest nowszy niż program o {}. Numery linii mogą nie pasować.",
+            "Uwaga: plik źródłowy zmieniono {} po kompilacji programu, jej czas jest zapisany w \
+             pliku exe. Numery linii mogą nie pasować.",
             describe_long_time(*later)
         )),
         Freshness::Unknown => Some(

@@ -789,12 +789,20 @@ impl Server {
                     )
                 }
                 StopReason::Pause => format!("Zatrzymanie {} na pauzie.", stop.number),
-                StopReason::Step { note, .. } => {
+                StopReason::Step {
+                    note,
+                    skipped_beginning,
+                    ..
+                } => {
+                    let place = session.place().filter(|_| skipped_beginning);
+                    let skipped =
+                        place.map(|nearest| text::describe_skipped_beginning(nearest.place.line));
                     let note = note.as_ref().map(text::describe_step_note);
                     format!(
-                        "Zatrzymanie {} po kroku: {}.{}",
+                        "Zatrzymanie {} po kroku: {}.{}{}",
                         stop.number,
                         text::describe_nearest(session.place().as_ref()),
+                        skipped.unwrap_or_default(),
                         note.map(|note| format!(" {note}")).unwrap_or_default()
                     )
                 }
@@ -835,10 +843,12 @@ impl Server {
                 .map(|missed| self.describe_missed(missed)),
         );
         if let Some(session) = self.session() {
-            parts.push(match session.origin() {
-                Origin::Launched => "Program uruchomił debugger, end go zamknie.".to_owned(),
-                Origin::Attached => "Debugger się podłączył, end tylko go odłączy.".to_owned(),
-            });
+            let end = match session.origin() {
+                _ if matches!(session.state(), State::Ended(_)) => None,
+                Origin::Launched => Some("Program uruchomił debugger, end go zamknie."),
+                Origin::Attached => Some("Debugger się podłączył, end tylko go odłączy."),
+            };
+            parts.extend(end.map(str::to_owned));
             let breakpoints = session.breakpoints().iter();
             parts.extend(breakpoints.map(text::describe_breakpoint));
             if session.is_silenced() && self.is_program_running() {

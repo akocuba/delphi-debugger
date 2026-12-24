@@ -67,6 +67,8 @@ pub(crate) struct ActiveStep {
     /// It has run an instruction, so it may come by a breakpoint again.
     has_moved: bool,
     missed_library: bool,
+    /// See [`StopReason::Step`].
+    skipped_beginning: bool,
     /// The thread stands at this trap, but Windows did not tell more about it.
     unread_trap: Option<Address>,
     /// How long it has held the other threads.
@@ -193,6 +195,7 @@ impl<D: Debuggee> Session<D> {
             goal: Goal::Walk,
             has_moved: false,
             missed_library: false,
+            skipped_beginning: false,
             unread_trap: None,
             walked: Duration::ZERO,
             top: registers.stack,
@@ -281,6 +284,10 @@ impl<D: Debuggee> Session<D> {
                 .is_some_and(|place| is_other_line(&place, &step.line))
             {
                 let note = step.missed_library.then_some(StepNote::NotEntered);
+                let skipped_beginning = !self.symbols.starts_line(at);
+                if let Some(step) = &mut self.step {
+                    step.skipped_beginning = skipped_beginning;
+                }
                 self.finish_step(registers.instruction, false, note);
             } else {
                 match self.classify(registers.instruction) {
@@ -548,9 +555,10 @@ impl<D: Debuggee> Session<D> {
     }
 
     fn finish_step(&mut self, at: Address, is_return: bool, note: Option<StepNote>) {
-        let Some(thread) = self.step.as_ref().map(|step| step.thread) else {
+        let Some(step) = &self.step else {
             return;
         };
+        let (thread, skipped_beginning) = (step.thread, step.skipped_beginning);
         // The instruction under a breakpoint here will not report it again.
         let reason = match self.count_hit(at) {
             Some(id) => StopReason::Breakpoint { id, thread, at },
@@ -558,6 +566,7 @@ impl<D: Debuggee> Session<D> {
                 thread,
                 at,
                 is_return,
+                skipped_beginning,
                 note,
             },
         };
@@ -584,6 +593,7 @@ impl<D: Debuggee> Session<D> {
             thread,
             at,
             is_return: start == (at, true) || is_caller,
+            skipped_beginning: false,
             note: Some(StepNote::Refused(error)),
         });
         self.refused_step = refused;

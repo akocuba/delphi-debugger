@@ -169,9 +169,12 @@ global_asm!(
     "push ebp",
     ".byte 0x8b, 0xec", // mov ebp, esp
     "push edx",
-    "61:", // Window.ShowModal
+    "61:", // if Window.ShowModal = mrNo then
     "call _sample_wait",
-    "62:", // end
+    "jmp 4f",
+    "62:", // Inc(Level), and the end without a line of its own
+    "lock inc dword ptr [_sample_level]",
+    "4:",
     "mov esp, ebp",
     "pop ebp",
     "ret",

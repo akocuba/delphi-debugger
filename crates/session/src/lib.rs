@@ -82,6 +82,9 @@ pub enum StopReason {
         at: Address,
         /// The thread is back from a call. The line of the call is shown.
         is_return: bool,
+        /// A jump led behind the beginning of another line, usually over a branch
+        /// that was not taken. The shown line may not have run.
+        skipped_beginning: bool,
         note: Option<StepNote>,
     },
 }
