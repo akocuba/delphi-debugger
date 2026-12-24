@@ -1,12 +1,20 @@
 //! Questions about lines, addresses and variables.
 
+use std::ops::RangeInclusive;
+
 use crate::bytes::Bytes;
-use crate::names::make_readable;
-use crate::td32::{Line, Procedure, Variable, hide_temporaries};
-use crate::{ClassInfo, Rva, Shape, Storage, Symbols, TypeId};
+use crate::names::{is_temporary, make_readable};
+use crate::td32::{Line, Procedure, Variable};
+use crate::{ClassInfo, Enumeration, Passing, Rva, Shape, Storage, Symbols, TypeId};
 
 /// `push ebp; mov ebp, esp`
 const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
+/// How much code at the start of a procedure may deal with its parameters.
+const ENTRY_CODE: usize = 160;
+const STORE_REGISTER: u8 = 0x89;
+const TAKE_ADDRESS: u8 = 0x8d;
+/// The register that says where to copy to.
+const DESTINATION: u8 = 7;
 
 /// Where a breakpoint can really stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +58,7 @@ pub struct VariableInfo {
     pub name: String,
     pub ty: TypeId,
     pub storage: Storage,
+    pub passing: Passing,
 }
 
 /// Variables that can be named at one address.
@@ -167,12 +176,15 @@ impl Symbols {
         let distance = at.0.checked_sub(procedure.start.0)?;
         let globals = self.tables.globals.iter();
         let globals = globals.filter(|variable| variable.module == procedure.module);
-        let (locals, hidden_locals) = self.describe(procedure.variables.iter(), short_name);
+        let globals: Vec<_> = globals.copied().collect();
+        let (locals, hidden_locals) = self.describe(&procedure.variables, short_name, |index| {
+            self.find_passing(procedure, index)
+        });
         let name_global = match self.tables.has_units {
             true => short_name,
             false => short_global_name,
         };
-        let (globals, hidden_globals) = self.describe(globals, name_global);
+        let (globals, hidden_globals) = self.describe(&globals, name_global, |_| Passing::Direct);
         Some(Scope {
             frame_ready: self.has_frame(procedure, distance),
             locals,
@@ -183,6 +195,39 @@ impl Symbols {
 
     pub fn shape(&self, ty: TypeId) -> Shape {
         self.tables.shape(ty)
+    }
+
+    /// How many bytes a value takes. Nothing when it is not known.
+    pub fn size(&self, ty: TypeId) -> Option<u32> {
+        Some(match self.shape(ty) {
+            Shape::Integer { bytes, .. }
+            | Shape::Boolean { bytes }
+            | Shape::Enumeration { bytes, .. } => bytes.into(),
+            Shape::AnsiChar => 1,
+            Shape::Char => 2,
+            Shape::Currency | Shape::Double => 8,
+            Shape::Extended => 10,
+            Shape::Set { bytes, .. } | Shape::Record { bytes } => bytes.into(),
+            Shape::Array { count, stride, .. } => count.checked_mul(stride)?,
+            Shape::Single
+            | Shape::Text
+            | Shape::AnsiText
+            | Shape::Class(_)
+            | Shape::Reference(_)
+            | Shape::DynamicArray { .. }
+            | Shape::Pointer => 4,
+            Shape::OpenArray | Shape::Unsupported => return None,
+        })
+    }
+
+    /// Nothing when the type is no enumeration or its names cannot be read.
+    pub fn enumeration(&self, ty: TypeId) -> Option<Enumeration> {
+        self.tables.enumeration(ty, Bytes::new(&self.image))
+    }
+
+    /// The name of a class or a record, without its unit.
+    pub fn type_name(&self, ty: TypeId) -> Option<String> {
+        self.tables.type_name(ty, Bytes::new(&self.image))
     }
 
     /// Nothing when the type is no class or its fields cannot be read.
@@ -202,9 +247,7 @@ impl Symbols {
     }
 
     fn starts_with(&self, at: Rva, code: &[u8]) -> bool {
-        let position = self.headers.to_position(at.0).ok();
-        let found = position.and_then(|start| self.image.get(start..));
-        found.is_some_and(|found| found.starts_with(code))
+        self.code_from(at).starts_with(code)
     }
 
     fn code_at(&self, at: Rva) -> Option<u8> {
@@ -256,28 +299,118 @@ impl Symbols {
         })
     }
 
-    fn describe<'a>(
+    fn describe(
         &self,
-        variables: impl Iterator<Item = &'a Variable>,
+        variables: &[Variable],
         shorten: impl Fn(&str) -> String,
+        find_passing: impl Fn(usize) -> Passing,
     ) -> (Vec<VariableInfo>, usize) {
-        let named = variables
-            .map(|variable| {
-                let stored = self.tables.name(variable.name, Bytes::new(&self.image));
-                (shorten(&stored), *variable)
-            })
-            .collect();
-        let (visible, hidden) = hide_temporaries(named);
-        let visible = visible
-            .into_iter()
-            .map(|(name, variable)| VariableInfo {
-                name,
+        let named = variables.iter().enumerate().map(|(index, variable)| {
+            let stored = self.tables.name(variable.name, Bytes::new(&self.image));
+            VariableInfo {
+                name: shorten(&stored),
                 ty: variable.ty,
                 storage: variable.storage,
-            })
-            .collect();
+                passing: find_passing(index),
+            }
+        });
+        let visible: Vec<_> = named.filter(|named| !is_temporary(&named.name)).collect();
+        let hidden = variables.len().saturating_sub(visible.len());
         (visible, hidden)
     }
+
+    /// Delphi passes most records as an address, and the debug information
+    /// describes both the address and a copy as the record itself. A wrong guess
+    /// gives values that look right, so only code or the place may prove it:
+    /// the start of a procedure stores an address from a register, or copies the
+    /// record into its frame, and an address leaves no room for a record.
+    fn find_passing(&self, procedure: &Procedure, index: usize) -> Passing {
+        let variables = &procedure.variables;
+        let Some(variable) = variables.get(index) else {
+            return Passing::Unclear;
+        };
+        let size = match self.shape(variable.ty) {
+            Shape::Record { .. } | Shape::Array { .. } | Shape::Set { .. } => {
+                self.size(variable.ty)
+            }
+            _ => return Passing::Direct,
+        };
+        let (Storage::Frame(distance), Some(size)) = (variable.storage, size) else {
+            return Passing::Direct;
+        };
+        // These fit in a register.
+        if [1, 2, 4].contains(&size) || !self.is_parameter(procedure, index) {
+            return Passing::Direct;
+        }
+        let end = i64::from(distance).saturating_add(size.into());
+        let is_inside = |other: &Variable| match other.storage {
+            Storage::Frame(other) => distance < other && i64::from(other) < end,
+            _ => false,
+        };
+        let has_no_room = distance < 0 && end > 0 || variables.iter().any(is_inside);
+        if distance > 0 {
+            return match has_no_room {
+                true => Passing::ByAddress,
+                false => Passing::Unclear,
+            };
+        }
+        let code = self.code_from(procedure.start);
+        let length = usize::try_from(procedure.length).unwrap_or(ENTRY_CODE);
+        let code = code.get(..length.min(ENTRY_CODE)).unwrap_or(code);
+        let stored = find_frame_access(code, STORE_REGISTER, 0..=DESTINATION, distance);
+        let copied = find_frame_access(code, TAKE_ADDRESS, DESTINATION..=DESTINATION, distance);
+        match (stored, copied, has_no_room) {
+            (Some(_), None, _) | (None, None, true) => Passing::ByAddress,
+            (None, Some(_), false) => Passing::Direct,
+            // The copy may change before anything else happens.
+            (Some(stored), Some(copied), false) if copied < stored => Passing::Direct,
+            _ => Passing::Unclear,
+        }
+    }
+
+    /// Parameters come first and in order, but some of them have no name. So a
+    /// local variable may pass for a parameter of the same type, never the other
+    /// way round.
+    fn is_parameter(&self, procedure: &Procedure, index: usize) -> bool {
+        let file = Bytes::new(&self.image);
+        let Some(parameters) = self.tables.parameters(procedure.ty, file) else {
+            return true;
+        };
+        let variables = &procedure.variables;
+        let Some(ty) = variables.get(index).map(|variable| variable.ty) else {
+            return true;
+        };
+        let before = variables.iter().take(index).filter(|v| v.ty == ty).count();
+        before < parameters.iter().filter(|own| **own == ty).count()
+    }
+
+    fn code_from(&self, at: Rva) -> &[u8] {
+        let position = self.headers.to_position(at.0).ok();
+        position
+            .and_then(|start| self.image.get(start..))
+            .unwrap_or_default()
+    }
+}
+
+/// The first instruction of this kind that works on a place in the frame.
+fn find_frame_access(
+    code: &[u8],
+    instruction: u8,
+    registers: RangeInclusive<u8>,
+    distance: i32,
+) -> Option<usize> {
+    let near = i8::try_from(distance).map(i8::to_le_bytes).ok();
+    let far = distance.to_le_bytes();
+    let mut starts = 0..code.len();
+    starts.find(|start| {
+        let [first, operand, rest @ ..] = code.get(*start..).unwrap_or_default() else {
+            return false;
+        };
+        let is_for = |mode: u8| registers.clone().any(|r| *operand == mode | r << 3);
+        *first == instruction
+            && (near.is_some_and(|near| is_for(0x45) && rest.starts_with(&near))
+                || is_for(0x85) && rest.starts_with(&far))
+    })
 }
 
 /// `@Main@Total` is `Total` inside its own unit.

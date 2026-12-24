@@ -97,11 +97,7 @@ Pamięć, o której zapis menedżera pamięci nie mówi jasno, że jest zajęta.
 _Unikaj_: niepewne, uszkodzone
 
 **Ścieżka** (`path`):
-Nazwy pól i numery elementów prowadzące do **Miejsca**, np. `Self.FTimer.FInterval`. Nie jest wyrażeniem Pascala.
-_Unikaj_: wyrażenie
-
-**Ścieżka** (`path`):
-Nazwa zmiennej i pól po kropkach, np. `Item.FNext.FPrice`. Prowadzi tylko przez pola, niczego w **Programie** nie uruchamia.
+Nazwa zmiennej, a po niej pola i indeksy prowadzące do **Miejsca**, np. `Item.FNext.FPrice` albo `Items[2].FName`. Nie jest wyrażeniem Pascala i niczego w **Programie** nie uruchamia.
 _Unikaj_: wyrażenie
 
 **Zmienna tymczasowa** (`temporary`):

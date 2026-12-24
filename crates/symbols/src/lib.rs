@@ -43,6 +43,17 @@ pub enum Storage {
     Register,
 }
 
+/// What the place of a variable holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passing {
+    Direct,
+    /// The address of the value, though the debug information gives the type of
+    /// the value itself.
+    ByAddress,
+    /// Nothing proves which of the two it is.
+    Unclear,
+}
+
 /// Memory layout of a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -54,11 +65,54 @@ pub enum Shape {
     Currency,
     Single,
     Double,
-    Boolean,
+    /// Ten bytes with more digits than a `Double` holds.
+    Extended,
+    /// Zero is false. One byte, except types made for Windows.
+    Boolean {
+        bytes: u8,
+    },
     /// One UTF-16 unit.
     Char,
+    /// One byte of an older encoding.
+    AnsiChar,
     /// A reference to UTF-16 text, `string` in Delphi.
     Text,
+    /// A reference to text of bytes. The text says which encoding it has.
+    AnsiText,
+    /// The type with the names, also for a part of its values. An enumeration
+    /// made for Windows may take more bytes, the others are zero.
+    Enumeration {
+        ty: TypeId,
+        bytes: u8,
+    },
+    /// One bit for every possible element. Bytes that never have any are left
+    /// out, so the first kept one may not start at zero.
+    Set {
+        element: TypeId,
+        first_byte: u16,
+        bytes: u16,
+    },
+    /// Fields in place. [`Symbols::class`] describes them.
+    Record {
+        bytes: u16,
+    },
+    /// Elements in place, from `low` on, `stride` bytes apart.
+    Array {
+        element: TypeId,
+        index: TypeId,
+        low: i32,
+        count: u32,
+        stride: u32,
+    },
+    /// A reference to elements. Their number is in memory.
+    DynamicArray {
+        element: TypeId,
+    },
+    /// A parameter that takes arrays of any length. The length travels apart, and
+    /// the debug information does not say where.
+    OpenArray,
+    /// An address written as such in the source.
+    Pointer,
     /// A reference to an object. The declared class, not the actual one.
     Class(TypeId),
     /// The address of a variable of another type, a `var` parameter.
@@ -66,7 +120,7 @@ pub enum Shape {
     Unsupported,
 }
 
-/// A class without the fields of its ancestors.
+/// A class without the fields of its ancestors, or a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassInfo {
     pub parent: Option<TypeId>,
@@ -84,6 +138,13 @@ pub struct FieldInfo {
     /// Distance from the start of the object.
     pub offset: u32,
     pub ty: TypeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enumeration {
+    pub name: String,
+    /// In the order of the source. Several names may mean one number.
+    pub values: Vec<(String, i64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

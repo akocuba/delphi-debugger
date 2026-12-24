@@ -1,0 +1,295 @@
+//! Types with parts, and parameters that may be an address.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use fixtures::{CURRENCY, DebugInfo, INTEGER, Procedure};
+use symbols::{Passing, Rva, Shape, Symbols, TypeId};
+
+const BYTE: u32 = 0x20;
+const WORD: u32 = 0x73;
+const START: u32 = 0x1010;
+const FRAME_READY: u32 = START + 6;
+
+fn read(mut info: DebugInfo) -> Symbols {
+    info.line(1, 0, 1);
+    Symbols::read(info.build_exe()).unwrap()
+}
+
+/// Reads one type described by the test.
+fn shape(describe: impl FnOnce(&mut DebugInfo) -> u32) -> Shape {
+    let mut info = DebugInfo::new("Shop.pas");
+    let ty = describe(&mut info);
+    read(info).shape(TypeId(ty))
+}
+
+#[test]
+fn a_range_is_as_large_as_it_says() {
+    let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
+    for (name, base, low, high, bytes, expected) in [
+        ("", INTEGER, 0, 13, 1, integer(1, false)),
+        ("", INTEGER, -5, 5, 1, integer(1, true)),
+        ("", INTEGER, 0, 259, 2, integer(2, false)),
+        ("THandle", 0x75, 0, -1, 4, integer(4, false)),
+        ("LongBool", INTEGER, -5, 5, 4, Shape::Boolean { bytes: 4 }),
+        (
+            "@System@ByteBool",
+            0x10,
+            -5,
+            5,
+            1,
+            Shape::Boolean { bytes: 1 },
+        ),
+        ("", INTEGER, 0, 13, 3, Shape::Unsupported),
+        ("", CURRENCY, 0, 13, 1, Shape::Unsupported),
+    ] {
+        let found = shape(|info| info.range(name, base, low, high, bytes));
+        assert_eq!(found, expected, "{name} {base:x} {low}..{high}");
+    }
+    let of_range = shape(|info| {
+        let handle = info.range("THandle", 0x75, 0, -1, 4);
+        info.range("HWND", handle, 0, -1, 4)
+    });
+    assert_eq!(of_range, integer(4, false));
+}
+
+#[test]
+fn an_array_starts_where_its_index_does() {
+    let low = |describe: &dyn Fn(&mut DebugInfo) -> u32, count: i64| {
+        let found = shape(|info| {
+            let index = describe(info);
+            info.array(INTEGER, index, 4 * count, count)
+        });
+        match found {
+            Shape::Array {
+                low,
+                count: own,
+                stride: 4,
+                ..
+            } if i64::from(own) == count => Some(low),
+            Shape::Unsupported => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let range = |low, high| move |info: &mut DebugInfo| info.range("", INTEGER, low, high, 1);
+    assert_eq!(low(&range(2, 4), 3), Some(2));
+    assert_eq!(low(&range(-3, 0), 4), Some(-3));
+    assert_eq!(low(&range(2, 4), 4), None, "one element too many");
+    // `0..127` is written as the type `ShortInt`.
+    assert_eq!(low(&|_| 0x10, 128), Some(0));
+    assert_eq!(low(&|_| 0x10, 256), Some(-128));
+    assert_eq!(low(&|_| 0x72, 0x8000), Some(0));
+    assert_eq!(low(&|_| 0x72, 0x1_0000), Some(-0x8000));
+    assert_eq!(low(&|_| BYTE, 256), Some(0));
+    assert_eq!(low(&|_| 0x30, 2), Some(0));
+    assert_eq!(low(&|_| CURRENCY, 2), None);
+    let kinds = |values: &'static [(&str, u16)]| {
+        move |info: &mut DebugInfo| info.enumeration("TKind", 0x10, values)
+    };
+    assert_eq!(low(&kinds(&[("knA", 1), ("knB", 2)]), 2), Some(1));
+    assert_eq!(low(&kinds(&[("knA", 1), ("knB", 3)]), 2), None);
+}
+
+#[test]
+fn elements_may_take_more_room_than_their_type_says() {
+    let found = shape(|info| {
+        let kind = info.enumeration("TKind", 0x10, &[("knA", 0), ("knB", 1)]);
+        info.array(kind, kind, 8, 2)
+    });
+    assert!(matches!(found, Shape::Array { stride: 4, .. }), "{found:?}");
+    let uneven = shape(|info| info.array(BYTE, 0x30, 5, 2));
+    assert_eq!(uneven, Shape::Unsupported);
+    let empty = shape(|info| info.array(BYTE, 0x30, 0, 0));
+    assert_eq!(empty, Shape::Unsupported);
+}
+
+#[test]
+fn tells_arrays_of_unknown_length_apart() {
+    let element = TypeId(INTEGER);
+    let dynamic = shape(|info| info.dynamic_array(INTEGER));
+    assert_eq!(dynamic, Shape::DynamicArray { element });
+    let mut info = DebugInfo::new("Shop.pas");
+    let open = info.open_array(INTEGER);
+    let symbols = read(info);
+    let Shape::Reference(target) = symbols.shape(TypeId(open)) else {
+        panic!("{:?}", symbols.shape(TypeId(open)));
+    };
+    assert_eq!(symbols.shape(target), Shape::OpenArray);
+}
+
+#[test]
+fn reads_names_of_enumerations_and_records() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let small = info.enumeration("@Shop@TKind", 0x10, &[("knNone", 0), ("knCash", 1)]);
+    let large = info.enumeration("TLevel", WORD, &[("lvHigh", 0xa000)]);
+    let part = info.range("", small, 1, 1, 1);
+    let set = info.set(small, 0, 1);
+    let price = info.record_with(
+        "@Shop@TPrice",
+        16,
+        &[("Id", 0, INTEGER), ("Sum", 8, CURRENCY)],
+    );
+    let symbols = read(info);
+    let kind = symbols.enumeration(TypeId(small)).unwrap();
+    assert_eq!(kind.name, "TKind");
+    let named = |name: &str, number| (name.to_owned(), number);
+    assert_eq!(kind.values, [named("knNone", 0), named("knCash", 1)]);
+    let level = symbols.enumeration(TypeId(large)).unwrap();
+    assert_eq!(level.values, [named("lvHigh", 0xa000)]);
+    let enumeration = |ty, bytes| Shape::Enumeration {
+        ty: TypeId(ty),
+        bytes,
+    };
+    assert_eq!(symbols.shape(TypeId(small)), enumeration(small, 1));
+    assert_eq!(symbols.shape(TypeId(large)), enumeration(large, 2));
+    assert_eq!(symbols.shape(TypeId(part)), enumeration(small, 1));
+    let expected = Shape::Set {
+        element: TypeId(small),
+        first_byte: 0,
+        bytes: 1,
+    };
+    assert_eq!(symbols.shape(TypeId(set)), expected);
+    assert_eq!(symbols.shape(TypeId(price)), Shape::Record { bytes: 16 });
+    assert_eq!(symbols.type_name(TypeId(price)).unwrap(), "TPrice");
+    let fields = symbols.class(TypeId(price)).unwrap().fields;
+    assert_eq!(fields[1].offset, 8);
+    assert_eq!(symbols.skipped_records(), 0);
+    // A record is never taken for a class of the same name.
+    let found = symbols.find_classes("Shop", "TPrice");
+    assert_eq!(found, symbols::FoundClasses::ByName(&[]));
+}
+
+/// How the last of `locals` is passed to a procedure that starts with `code`.
+/// The type 1 stands for a record of 24 bytes, 2 for one of 4 bytes.
+fn pass(locals: &[(&str, i32, u32)], parameters: &[u32], code: &[u8]) -> Passing {
+    let mut info = DebugInfo::new("Shop.pas");
+    let big = info.record_with("TBig", 24, &[("Id", 0, INTEGER)]);
+    let small = info.record_with("TSmall", 4, &[("Id", 0, INTEGER)]);
+    let resolve = |ty: u32| match ty {
+        1 => big,
+        2 => small,
+        ty => ty,
+    };
+    let parameters: Vec<_> = parameters.iter().map(|ty| resolve(*ty)).collect();
+    let ty = info.routine(&parameters);
+    let locals: Vec<_> = locals
+        .iter()
+        .map(|(n, at, ty)| (*n, *at, resolve(*ty)))
+        .collect();
+    let procedure = Procedure {
+        name: "@Shop@Take",
+        section: 1,
+        distance: START - 0x1000,
+        length: 0x60,
+        frame_start: FRAME_READY - START,
+        frame_end: 0x50,
+        locals: &locals,
+        registers: &[],
+    };
+    info.procedure_with_code(&procedure, ty, code);
+    let scope = read(info).scope_at(Rva(FRAME_READY)).unwrap();
+    scope.locals.last().unwrap().passing
+}
+
+const STORE_AT_8: &[u8] = &[0x89, 0x55, 0xf8];
+const STORE_AT_32: &[u8] = &[0x89, 0x4d, 0xe0];
+const COPY_AT_32: &[u8] = &[0x8d, 0x7d, 0xe0];
+
+#[test]
+fn a_record_that_was_copied_is_in_its_place() {
+    let locals = [("Item", -4, INTEGER), ("Big", -32, 1)];
+    let types = [INTEGER, 1];
+    assert_eq!(pass(&locals, &types, COPY_AT_32), Passing::Direct);
+    // Later code may write into the copy.
+    let both = [COPY_AT_32, STORE_AT_32].concat();
+    assert_eq!(pass(&locals, &types, &both), Passing::Direct);
+    let far = [0x8d, 0xbd, 0x00, 0xfe, 0xff, 0xff];
+    assert_eq!(pass(&[("Big", -512, 1)], &[1], &far), Passing::Direct);
+}
+
+#[test]
+fn a_record_whose_address_was_stored_is_elsewhere() {
+    let locals = [("Item", -4, INTEGER), ("Big", -8, 1)];
+    let types = [INTEGER, 1];
+    assert_eq!(pass(&locals, &types, STORE_AT_8), Passing::ByAddress);
+    // The place alone would not tell: the record would fit there.
+    let deep = [("Item", -4, INTEGER), ("Big", -32, 1)];
+    assert_eq!(pass(&deep, &types, STORE_AT_32), Passing::ByAddress);
+    // Without the instruction there is still no room for a record.
+    assert_eq!(pass(&locals, &types, &[]), Passing::ByAddress);
+    assert_eq!(pass(&[("Big", -8, 1)], &[1], &[]), Passing::ByAddress);
+    let on_stack = [("Tail", 12, INTEGER), ("Big", 8, 1)];
+    assert_eq!(pass(&on_stack, &[INTEGER, 1], &[]), Passing::ByAddress);
+}
+
+#[test]
+fn without_a_proof_a_record_is_unclear() {
+    let deep = [("Item", -4, INTEGER), ("Big", -32, 1)];
+    let types = [INTEGER, 1];
+    assert_eq!(pass(&deep, &types, &[]), Passing::Unclear);
+    let both = [STORE_AT_32, COPY_AT_32].concat();
+    assert_eq!(pass(&deep, &types, &both), Passing::Unclear);
+    assert_eq!(pass(&[("Big", 8, 1)], &[1], &[]), Passing::Unclear);
+    let no_room = [("Item", -4, INTEGER), ("Big", -8, 1)];
+    assert_eq!(
+        pass(&no_room, &types, &[0x8d, 0x7d, 0xf8]),
+        Passing::Unclear
+    );
+}
+
+#[test]
+fn only_a_parameter_may_be_an_address() {
+    // The second record of the type is a local variable.
+    let locals = [("Big", -4, 1), ("Copy", -32, 1)];
+    assert_eq!(pass(&locals, &[1], STORE_AT_32), Passing::Direct);
+    assert_eq!(pass(&locals, &[1, 1], STORE_AT_32), Passing::ByAddress);
+    assert_eq!(pass(&[("Copy", -32, 1)], &[INTEGER], &[]), Passing::Direct);
+    // Four bytes travel in a register.
+    assert_eq!(pass(&[("Small", -4, 2)], &[2], &[]), Passing::Direct);
+}
+
+/// Damage may change what a type means, but no question may crash.
+#[test]
+fn survives_every_single_byte_change() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let kind = info.enumeration("TKind", 0x10, &[("knNone", 0), ("knCash", 1)]);
+    let range = info.range("", kind, 0, 1, 1);
+    let record = info.record_with("TBig", 24, &[("Id", 0, INTEGER), ("Kind", 4, range)]);
+    let types = [
+        info.array(record, range, 48, 2),
+        info.set(kind, 0, 1),
+        info.dynamic_array(record),
+        info.open_array(kind),
+        info.ansi_text(),
+        range,
+    ];
+    let ty = info.routine(&[record, INTEGER]);
+    let procedure = Procedure {
+        name: "@Shop@Take",
+        section: 1,
+        distance: START - 0x1000,
+        length: 0x60,
+        frame_start: FRAME_READY - START,
+        frame_end: 0x50,
+        locals: &[("Big", -4, record)],
+        registers: &[],
+    };
+    info.procedure_with_code(&procedure, ty, STORE_AT_8);
+    info.line(1, START - 0x1000, 1);
+    let whole = info.build_exe();
+    // Only the debug information, other tests damage the headers.
+    for index in 0x400..whole.len() {
+        for value in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+            let mut damaged = whole.clone();
+            damaged[index] = value;
+            let Ok(symbols) = Symbols::read(damaged) else {
+                continue;
+            };
+            drop(symbols.scope_at(Rva(FRAME_READY)));
+            for ty in types.iter().copied().chain([kind, record]).map(TypeId) {
+                let _ = symbols.size(ty);
+                drop(symbols.enumeration(ty));
+                drop(symbols.class(ty));
+                drop(symbols.type_name(ty));
+            }
+        }
+    }
+}

@@ -6,14 +6,20 @@ use std::collections::HashMap;
 
 use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
-use values::{Address, Life, Memory, PathError, Place, Program, Text, Unreadable, Value};
+use values::{
+    Address, Life, Memory, PathError, Place, Program, Reason, Step, Text, Unreadable, Value,
+};
 
 const CLASS: u32 = 0x1400;
 const PARENT: u32 = 0x1800;
-/// Variables of the program, objects first, then as many texts.
+/// Variables of the program: objects, texts, arrays of numbers, arrays of
+/// names from an enumeration, as many of each.
 const VARIABLES: u32 = 0x100;
 const COUNT: u32 = 6;
 const TEXT_HEADER: u32 = 12;
+const ARRAY_HEADER: u32 = 8;
+/// The second is as large as the ones made for Windows.
+const NAME_SIZES: [u32; 2] = [1, 4];
 
 struct Pieces<'a>(&'a MemoryPieces);
 
@@ -45,6 +51,21 @@ impl Dice {
 enum Block {
     Object { price: i64, name: u32, next: u32 },
     Text(Vec<u16>),
+    Numbers(Vec<i32>),
+    Names(Vec<u8>),
+}
+
+impl Block {
+    /// How many bytes the program uses.
+    fn size(&self, name_size: u32) -> u32 {
+        let count = |length: usize| u32::try_from(length).unwrap();
+        match self {
+            Self::Object { .. } => 32,
+            Self::Text(units) => TEXT_HEADER + 2 * count(units.len()) + 2,
+            Self::Numbers(numbers) => ARRAY_HEADER + 4 * count(numbers.len()),
+            Self::Names(names) => ARRAY_HEADER + name_size * count(names.len()),
+        }
+    }
 }
 
 struct World {
@@ -52,6 +73,7 @@ struct World {
     heap: DelphiHeap,
     blocks: HashMap<u32, Block>,
     variables: Vec<u32>,
+    name_size: u32,
 }
 
 impl World {
@@ -64,7 +86,8 @@ impl World {
             dice: Dice((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             heap,
             blocks: HashMap::new(),
-            variables: vec![0; 2 * COUNT as usize],
+            variables: vec![0; 4 * COUNT as usize],
+            name_size: NAME_SIZES[usize::from(seed % 8 > 3)],
         }
     }
 
@@ -75,9 +98,11 @@ impl World {
     }
 
     fn play(&mut self) {
-        match self.dice.roll(6) {
+        match self.dice.roll(9) {
             0 | 1 => self.create_object(),
             2 | 3 => self.create_text(),
+            4 => self.create_numbers(),
+            5 => self.create_names(),
             _ if !self.blocks.is_empty() => self.free_one(),
             _ => {}
         }
@@ -110,6 +135,37 @@ impl World {
         self.remember(COUNT, at + TEXT_HEADER);
     }
 
+    fn create_numbers(&mut self) {
+        let count = 1 + self.dice.roll(12);
+        let numbers: Vec<_> = (0..count)
+            .map(|_| self.dice.roll(u32::MAX).cast_signed())
+            .collect();
+        let bytes: Vec<_> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        self.create_array(2, count, &bytes, Block::Numbers(numbers));
+    }
+
+    fn create_names(&mut self) {
+        let count = 1 + self.dice.roll(40);
+        let names: Vec<_> = (0..count).map(|_| self.dice.roll(3) as u8).collect();
+        let size = self.name_size as usize;
+        let bytes: Vec<_> = names
+            .iter()
+            .flat_map(|name| u32::from(*name).to_le_bytes()[..size].to_vec())
+            .collect();
+        self.create_array(3, count, &bytes, Block::Names(names));
+    }
+
+    fn create_array(&mut self, kind: u32, count: u32, bytes: &[u8], block: Block) {
+        let at = self
+            .heap
+            .allocate(ARRAY_HEADER + u32::try_from(bytes.len()).unwrap());
+        self.heap
+            .memory
+            .put_array(at + ARRAY_HEADER, 1, count, bytes);
+        self.blocks.insert(at, block);
+        self.remember(kind * COUNT, at + ARRAY_HEADER);
+    }
+
     fn remember(&mut self, first: u32, value: u32) {
         let index = first + self.dice.roll(COUNT);
         self.variables[index as usize] = value;
@@ -121,11 +177,16 @@ impl World {
         let mut all: Vec<_> = self.blocks.keys().copied().collect();
         all.sort_unstable();
         let at = all[self.dice.roll(u32::try_from(all.len()).unwrap()) as usize];
-        if let Some(Block::Text(_)) = self.blocks.remove(&at) {
-            // Delphi counts references down before it frees a text.
+        // Delphi counts references down before it frees a text or an array.
+        let place = match self.blocks.remove(&at) {
+            Some(Block::Text(_)) => Some(at + 4),
+            Some(Block::Numbers(_) | Block::Names(_)) => Some(at),
+            _ => None,
+        };
+        if let Some(place) = place {
             let is_counted = self.dice.roll(2) == 0;
             let references = u32::from(!is_counted);
-            self.heap.memory.put_word(at + 4, references);
+            self.heap.memory.put_word(place, references);
         }
         self.heap.free(at);
     }
@@ -133,9 +194,11 @@ impl World {
     /// Writes nonsense into one word that describes a class or a block.
     fn damage(&mut self) {
         let class = [CLASS, PARENT][self.dice.roll(2) as usize];
-        let place = match self.dice.roll(3) {
+        let place = match self.dice.roll(4) {
             0 => class - [88, 72, 56, 52, 48][self.dice.roll(5) as usize],
             1 => self.variables[self.dice.roll(COUNT) as usize].wrapping_sub(4),
+            2 => self.variables[(2 * COUNT + self.dice.roll(2 * COUNT)) as usize]
+                .wrapping_sub(ARRAY_HEADER + 4),
             _ => self.variables[(COUNT + self.dice.roll(COUNT)) as usize]
                 .wrapping_sub(TEXT_HEADER + 4),
         };
@@ -148,11 +211,7 @@ impl World {
         // A forgotten address may point into a new block. What a program writes
         // into its own block is the truth, not damage.
         let is_content = self.blocks.iter().any(|(at, block)| {
-            let size = match block {
-                Block::Object { .. } => 32,
-                Block::Text(units) => TEXT_HEADER + 2 * u32::try_from(units.len()).unwrap() + 2,
-            };
-            (at.saturating_sub(3)..at + size).contains(&place)
+            (at.saturating_sub(3)..at + block.size(self.name_size)).contains(&place)
         });
         if !is_content && self.heap.memory.get(place, 4).is_some() {
             self.heap.memory.put_word(place, new);
@@ -167,12 +226,14 @@ struct Tally {
     unknown: u32,
     /// Marked or unknown, though the block lives and nothing is damaged.
     needless: u32,
+    /// Nobody can tell that these arrays have another type.
+    other_array: u32,
 }
 
 struct Judge<'a> {
     world: &'a World,
     program: Program<'a>,
-    types: [u32; 2],
+    types: [u32; 4],
     is_damaged: bool,
     tally: Tally,
 }
@@ -181,22 +242,23 @@ impl Judge<'_> {
     fn place(&self, index: u32) -> Place {
         Place {
             at: Address(VARIABLES + 4 * index),
-            ty: TypeId(self.types[usize::from(index >= COUNT)]),
+            ty: TypeId(self.types[(index / COUNT) as usize]),
         }
     }
 
     fn check_all(&mut self) {
-        for index in 0..2 * COUNT {
+        for index in 0..4 * COUNT {
             let at = self.world.variables[index as usize];
             let value = self.program.show(self.place(index));
-            match index < COUNT {
-                true => {
+            match index / COUNT {
+                0 => {
                     self.check_object(&value, at);
                     for path in [&["FPrice"][..], &["FNext", "FPrice"], &["FName"]] {
                         self.check_path(index, path, at);
                     }
                 }
-                false => self.check_text(&value, at, Life::Allocated),
+                1 => self.check_text(&value, at, Life::Allocated),
+                _ => self.check_array(index, &value, at),
             }
         }
     }
@@ -239,6 +301,60 @@ impl Judge<'_> {
         }
     }
 
+    fn check_array(&mut self, index: u32, value: &Value, at: u32) {
+        let truth = self.world.blocks.get(&at.wrapping_sub(ARRAY_HEADER));
+        // An array does not say what it holds. A forgotten address of an array
+        // that now leads to one of another type looks like any other.
+        let is_array = matches!(truth, Some(Block::Numbers(_) | Block::Names(_)));
+        let truth = truth.filter(|block| {
+            matches!(block, Block::Numbers(_)) && index / COUNT == 2
+                || matches!(block, Block::Names(_)) && index / COUNT == 3
+        });
+        if is_array && truth.is_none() {
+            self.tally.other_array += 1;
+            return;
+        }
+        let expected: Vec<i64> = match truth {
+            Some(Block::Numbers(numbers)) => numbers.iter().map(|n| i64::from(*n)).collect(),
+            Some(Block::Names(names)) => names.iter().map(|n| i64::from(*n)).collect(),
+            _ => Vec::new(),
+        };
+        let read = |value: &Value| match value {
+            Value::Integer(number) => i64::try_from(*number).unwrap(),
+            Value::Enumeration { number, .. } => *number,
+            // Never right. What is left of a block may seem to reach over a gap.
+            Value::Unknown(Reason::Unreadable(_)) => i64::MIN,
+            other => panic!("{other:?}"),
+        };
+        match value {
+            Value::Array { count: 0, .. } => assert_eq!(at, 0),
+            Value::Array {
+                elements,
+                count,
+                life,
+                ..
+            } => {
+                let shown: Vec<_> = elements.iter().map(read).collect();
+                let is_right =
+                    *count as usize == expected.len() && shown == expected[..shown.len()];
+                self.count(is_right, *life);
+            }
+            Value::Unknown(_) => self.count_unknown(truth.is_some()),
+            other => panic!("{other:?}"),
+        }
+        let last = expected.len().max(1) - 1;
+        let step = [Step::Element(&last.to_string())];
+        match self.program.walk(self.place(index), "Table", &step) {
+            Ok(found) => {
+                let value = read(&self.program.show(found.place));
+                self.count(expected.get(last) == Some(&value), found.reached);
+            }
+            // Nothing proves how large names are. The count is still right.
+            Err(_) if index / COUNT == 3 => self.tally.unknown += 1,
+            Err(_) => self.count_unknown(truth.is_some()),
+        }
+    }
+
     fn check_path(&mut self, index: u32, path: &[&str], from: u32) {
         let blocks = &self.world.blocks;
         let holder = match path {
@@ -252,11 +368,10 @@ impl Judge<'_> {
             Some(Block::Object { price, name, .. }) => Some((*price, *name)),
             _ => None,
         };
-        let found = match self.program.walk(self.place(index), "Item", path) {
+        let steps: Vec<_> = path.iter().copied().map(Step::Field).collect();
+        let found = match self.program.walk(self.place(index), "Item", &steps) {
             Ok(found) => found,
-            Err(PathError::NoObject {
-                value: Value::Nil, ..
-            }) => {
+            Err(PathError::NoObject { value, .. }) if *value == Value::Nil => {
                 return assert!(truth.is_none(), "an object became nil");
             }
             Err(_) => return self.count_unknown(truth.is_some()),
@@ -291,7 +406,7 @@ impl Judge<'_> {
     }
 }
 
-fn read_symbols(prefix: &str) -> (Symbols, [u32; 2]) {
+fn read_symbols(prefix: &str) -> (Symbols, [u32; 4]) {
     let mut info = DebugInfo::new("Shop.pas");
     let text = info.text();
     let name = |class: &str| format!("{prefix}{class}");
@@ -303,9 +418,14 @@ fn read_symbols(prefix: &str) -> (Symbols, [u32; 2]) {
     let item = info.class_with(&name("TItem"), None, 24, &fields);
     let fields = [("FPercent", 24, INTEGER)];
     let class = info.class_with(&name("TDiscount"), Some(item), 28, &fields);
+    let numbers = info.dynamic_array(INTEGER);
+    let kinds = [("knNone", 0), ("knCash", 1), ("knCard", 2)];
+    let kind = info.enumeration("TKind", 0x10, &kinds);
+    let names = info.dynamic_array(kind);
     info.line(1, 0, 1);
     let exe = info.build_exe();
-    (Symbols::read(exe).unwrap(), [class, text])
+    let types = [class, text, numbers, names];
+    (Symbols::read(exe).unwrap(), types)
 }
 
 fn read_number(name: &str, usual: u64) -> u64 {
@@ -350,10 +470,12 @@ fn a_value_is_right_or_marked_or_unknown() {
             whole.marked += tally.marked;
             whole.unknown += tally.unknown;
             whole.needless += tally.needless;
+            whole.other_array += tally.other_array;
         }
     }
     println!("{whole:?}");
     assert_eq!(whole.needless, 0);
+    assert!(whole.other_array < whole.right / 20);
     // The rule must not hold because nothing is shown.
     assert!(whole.right > whole.marked / 2 && whole.marked > 0);
 }

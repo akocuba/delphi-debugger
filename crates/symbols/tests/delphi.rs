@@ -52,7 +52,10 @@ fn check_ancestor_of_all(symbols: &Symbols) {
         (field.offset, symbols.shape(field.ty))
     };
     assert_eq!(shape("FMessage"), (4, Shape::Text));
-    assert_eq!(shape("FAcquireInnerException").1, Shape::Boolean);
+    assert_eq!(
+        shape("FAcquireInnerException").1,
+        Shape::Boolean { bytes: 1 }
+    );
     let own = Shape::Class(find("System.SysUtils", "Exception"));
     assert_eq!(shape("FInnerException").1, own);
 }

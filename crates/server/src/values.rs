@@ -6,17 +6,22 @@
 use std::fmt::Write;
 
 use session::{
-    Detail, Fields, LONG_TEXT, Life, MOST_FIELDS, Named, NotFound, PathError, Reason, Seen, Text,
-    Value, Variables,
+    Detail, Elements, Enumeration, Fields, LONG_TEXT, Life, MOST_ELEMENTS, MOST_FIELDS, Named,
+    NotFound, PathError, Reason, Seen, Text, Value, Variables,
 };
 
 use crate::text::describe_refusal;
 
 /// A unit may have thousands of variables, an agent cannot read that many.
 const MOST_VARIABLES: usize = 100;
+/// A shorter run of numbers in a set is written one by one.
+const SHORTEST_RANGE: usize = 3;
 const UNCONFIRMED: &str = ", nie potwierdzono, że ta pamięć jest nadal zajęta";
 /// Units of UTF-16 that would break a row or change how it looks.
 const INVISIBLE: [u16; 2] = [0x2028, 0x2029];
+const UNREADABLE: u16 = 0xfffd;
+/// Where a character may take several bytes.
+const UTF_8: u16 = 65001;
 
 pub fn describe_variables(variables: &Variables) -> String {
     let mut text = String::new();
@@ -68,14 +73,27 @@ pub fn suggest_object(variables: &Variables, frame: usize) -> String {
 }
 
 const SHARED_DOUBT: &str =
-    "Nie potwierdzono, że pamięć obiektów i tekstów z tej odpowiedzi jest nadal zajęta.\n";
+    "Nie potwierdzono, że pamięć obiektów, tekstów i tablic z tej odpowiedzi jest nadal zajęta.\n";
 
 /// With another memory manager nothing can be confirmed. One sentence then says
 /// it better than every row.
 fn is_doubt_shared<'a>(values: impl Iterator<Item = &'a Value>) -> bool {
     let (mut unconfirmed, mut objects, mut allocated_objects, mut allocated) = (0, 0, 0, 0);
-    for value in values {
+    let mut left: Vec<_> = values.collect();
+    while let Some(value) = left.pop() {
         let (life, is_object) = match value {
+            Value::Array { elements, life, .. } => {
+                left.extend(elements);
+                // An array in place says nothing about the manager.
+                match life {
+                    Life::Allocated => continue,
+                    life => (*life, false),
+                }
+            }
+            Value::Record { fields, .. } => {
+                left.extend(fields.iter().flatten().map(|(_, value)| value));
+                continue;
+            }
             Value::Object { life, .. } => (*life, true),
             Value::Text(text) if text.length > 0 => (text.life, false),
             _ => continue,
@@ -126,6 +144,8 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
         (Value::Text(text), _) if from > 0 && from >= text.length => {
             format!("{path}: tekst ma {} znaków.", text.length)
         }
+        (value @ Value::Record { .. }, _) => describe_record(path, value, frame, from),
+        (value @ Value::Array { .. }, _) => describe_array(path, value, frame, from),
         (value @ Value::Text(text), _) => {
             let mut row = format!("{path} = {}", describe_value(value, false));
             let next = from.saturating_add(LONG_TEXT);
@@ -136,18 +156,31 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
         }
         _ if from > 0 => {
             return Err(format!(
-                "{path} nie jest tekstem ani obiektem, więc from nic nie znaczy. Powtórz bez from."
+                "{path} to jedna wartość, więc from nic nie znaczy. Powtórz bez from."
             ));
         }
         (value, _) => format!("{path} = {}", describe_value(value, false)),
     };
-    let doubt = match seen.reached {
-        Life::Allocated => None,
-        Life::Unconfirmed => Some("nie potwierdzono, że pamięć tego obiektu jest nadal zajęta"),
-        Life::Freed => Some("pamięć tego obiektu jest już zwolniona, wartość może być stara"),
-    };
-    if let (Some(doubt), Some((object, _))) = (doubt, path.rsplit_once('.')) {
-        let _ = write!(text, "\nUwaga, {object}: {doubt}.");
+    if let Some(end) = path
+        .rfind(['.', '['])
+        .filter(|_| seen.reached != Life::Allocated)
+    {
+        let (holder, last) = path.split_at(end);
+        let kind = if last.starts_with('[') {
+            "tej tablicy"
+        } else {
+            "tego obiektu"
+        };
+        let _ = match seen.reached {
+            Life::Freed => write!(
+                text,
+                "\nUwaga, {holder}: pamięć {kind} jest już zwolniona, wartość może być stara."
+            ),
+            _ => write!(
+                text,
+                "\nUwaga, {holder}: nie potwierdzono, że pamięć {kind} jest nadal zajęta."
+            ),
+        };
     }
     if let Some(class) = &seen.also_in {
         let _ = write!(
@@ -156,6 +189,93 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
         );
     }
     Ok(text)
+}
+
+/// Fields of a record in rows.
+fn describe_record(path: &str, value: &Value, frame: usize, from: u32) -> String {
+    let Value::Record {
+        name,
+        fields: Some(fields),
+        count,
+        ..
+    } = value
+    else {
+        return format!("{path} = {}", describe_value(value, false));
+    };
+    let skipped = usize::try_from(from).unwrap_or(usize::MAX);
+    let word = count_fields(*count);
+    if skipped > 0 && skipped >= *count {
+        return format!("{path}: rekord ma {count} {word}.");
+    }
+    let is_shared = is_doubt_shared(fields.iter().map(|(_, value)| value));
+    let mut text = format!("{path} = rekord {name}, {count} {word}");
+    for (name, value) in fields {
+        let _ = write!(text, "\n  {name} = {}", describe_value(value, is_shared));
+    }
+    if is_shared {
+        let _ = write!(text, "\n{}", SHARED_DOUBT.trim_end());
+    }
+    let shown = skipped + fields.len();
+    if skipped > 0 || shown < *count {
+        let _ = write!(text, "\nPokazano pola {}–{shown} z {count}.", skipped + 1);
+    }
+    if shown < *count {
+        let next = from.saturating_add(MOST_ELEMENTS);
+        let _ = write!(text, " Dalej: {}", write_call(path, frame, next));
+    }
+    text
+}
+
+/// Numbers in one row, anything longer in rows of its own.
+fn describe_array(path: &str, value: &Value, frame: usize, from: u32) -> String {
+    let Value::Array {
+        elements,
+        low,
+        count,
+        life,
+        ..
+    } = value
+    else {
+        return String::new();
+    };
+    if from > 0 && from >= *count {
+        return format!("{path}: tablica ma {count} {}.", count_elements(*count));
+    }
+    let is_long = |value: &Value| {
+        matches!(
+            value,
+            Value::Object { .. } | Value::Record { .. } | Value::Array { .. } | Value::Text(_)
+        )
+    };
+    let first = i64::from(*low) + i64::from(from);
+    let shown = u32::try_from(elements.len()).unwrap_or(u32::MAX);
+    let is_shared = is_doubt_shared(elements.iter());
+    let mut text = match elements.iter().any(is_long) {
+        true => {
+            let mut text = format!(
+                "{path} = tablica, {count} {}{}",
+                count_elements(*count),
+                describe_life(*life, false)
+            );
+            for (index, value) in (first..).zip(elements) {
+                let _ = write!(text, "\n  [{index}] {}", describe_value(value, is_shared));
+            }
+            text
+        }
+        false => format!("{path} = {}", describe_value(value, is_shared)),
+    };
+    if is_shared {
+        let _ = write!(text, "\n{}", SHARED_DOUBT.trim_end());
+    }
+    if shown > 0 && (from > 0 || shown < *count) {
+        let last = first + i64::from(shown) - 1;
+        let _ = write!(text, "\nPokazano elementy [{first}]–[{last}] z {count}.");
+    }
+    let next = from.saturating_add(shown);
+    if shown > 0 && next < *count {
+        let _ = write!(text, " Dalej: {}", write_call(path, frame, next));
+    }
+    text
 }
 
 fn describe_object(path: &str, value: &Value, fields: &Fields, frame: usize) -> String {
@@ -240,18 +360,17 @@ fn write_call(path: &str, frame: usize, from: u32) -> String {
 pub fn describe_not_found(error: &NotFound, frame: usize) -> String {
     match error {
         NotFound::Refused(refused) => describe_refusal(refused),
-        NotFound::NoPath => "Podaj w name nazwę zmiennej albo ścieżkę przez pola, np. \
-             Item.FPrice, najwyżej 20 nazw."
+        NotFound::NoPath => "Podaj w name nazwę zmiennej albo ścieżkę, np. Item.FPrice lub \
+             Items[2].FPrice, najwyżej 20 kroków."
             .to_owned(),
-        NotFound::Element => "Elementów tablic i list debugger jeszcze nie odczytuje.".to_owned(),
         NotFound::Variable { name, in_self } => {
             let mut text = format!("Nie ma tu zmiennej {name}.");
             match in_self {
                 None => {}
-                Some(error @ PathError::NoField(_)) => {
+                Some(error @ (PathError::NoField(_) | PathError::NoElement { .. })) => {
                     let _ = write!(text, " {}", describe_path_error(error, frame));
                 }
-                Some(PathError::NoObject { value, .. }) => {
+                Some(PathError::NoArray { value, .. } | PathError::NoObject { value, .. }) => {
                     let _ = write!(
                         text,
                         " Pól Self nie sprawdzono: Self = {}.",
@@ -268,19 +387,32 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
     match error {
         PathError::NoObject {
             before,
-            value: Value::Nil,
+            value,
             name,
-        } => format!("{before} jest nil, nie ma pola {name}."),
-        PathError::NoObject {
+        } => match &**value {
+            Value::Nil => format!("{before} jest nil, nie ma pola {name}."),
+            value @ Value::Unknown(_) => format!(
+                "Nie można odczytać pola {name}: {before} = {}.",
+                describe_value(value, false)
+            ),
+            _ => format!("{before} nie jest obiektem ani rekordem, nie ma pola {name}."),
+        },
+        PathError::NoArray { before, value } => match &**value {
+            Value::Nil | Value::Array { .. } => format!("{before} jest nil, nie ma elementów."),
+            value @ Value::Unknown(_) => format!(
+                "Nie można odczytać elementu: {before} = {}.",
+                describe_value(value, false)
+            ),
+            _ => format!("{before} nie jest tablicą, nie ma elementów."),
+        },
+        PathError::NoElement {
             before,
-            value: value @ Value::Unknown(_),
-            name,
-        } => format!(
-            "Nie można odczytać pola {name}: {before} = {}.",
-            describe_value(value, false)
-        ),
-        PathError::NoObject { before, name, .. } => {
-            format!("{before} nie jest obiektem, nie ma pola {name}.")
+            index,
+            low,
+            count,
+        } => {
+            let high = low + i64::from(*count) - 1;
+            format!("{before} nie ma elementu [{index}]. Ma elementy {low}–{high}.")
         }
         PathError::NoField(missing) => {
             let mut text = match missing.is_property {
@@ -307,28 +439,190 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
 }
 
 fn describe_value(value: &Value, is_doubt_shared: bool) -> String {
-    let describe_life = |life| match life {
-        Life::Allocated => "",
-        Life::Unconfirmed if is_doubt_shared => "",
-        Life::Unconfirmed => UNCONFIRMED,
-        Life::Freed => ", pamięć już zwolniona, wartości mogą być stare",
-    };
     match value {
         Value::Integer(number) => number.to_string(),
         Value::Currency(number) => describe_currency(*number),
         // All digits, because a rounding error may be what the user looks for.
         Value::Single(number) => describe_float(format!("{number:?}")),
         Value::Double(number) => describe_float(format!("{number:?}")),
+        Value::Extended {
+            value,
+            is_rounded: true,
+        } if value.is_infinite() => "liczba poza zakresem Double".to_owned(),
+        Value::Extended { value, is_rounded } => {
+            let mut text = describe_float(format!("{value:?}"));
+            if *is_rounded {
+                text.push_str(" (zaokrąglone do Double)");
+            }
+            text
+        }
         Value::Boolean(0) => "False".to_owned(),
         Value::Boolean(1) => "True".to_owned(),
         Value::Boolean(other) => format!("True (w pamięci {other})"),
         Value::Char(unit) => quote(&[*unit], false),
-        Value::Text(text) => format!("{}{}", describe_text(text), describe_life(text.life)),
+        Value::AnsiChar(byte) if byte.is_ascii() => quote(&[u16::from(*byte)], false),
+        Value::AnsiChar(byte) => format!("#{byte}"),
+        Value::Enumeration { number, of } => describe_enumeration(*number, of.as_ref()),
+        Value::Set { present, of } => describe_set(present, of),
+        Value::Record { .. } => describe_short_record(value, is_doubt_shared),
+        Value::Array { .. } => describe_short_array(value, is_doubt_shared),
+        Value::Pointer(at) => format!("wskaźnik ${:08X}", at.0),
+        Value::Text(text) => format!(
+            "{}{}",
+            describe_text(text),
+            describe_life(text.life, is_doubt_shared)
+        ),
         Value::Object { class, at, life } => {
-            format!("obiekt {class} (${:08X}){}", at.0, describe_life(*life))
+            format!(
+                "obiekt {class} (${:08X}){}",
+                at.0,
+                describe_life(*life, is_doubt_shared)
+            )
         }
         Value::Nil => "nil".to_owned(),
         Value::Unknown(reason) => format!("nieznana: {}", describe_reason(*reason)),
+    }
+}
+
+fn describe_life(life: Life, is_doubt_shared: bool) -> &'static str {
+    match life {
+        Life::Allocated => "",
+        Life::Unconfirmed if is_doubt_shared => "",
+        Life::Unconfirmed => UNCONFIRMED,
+        Life::Freed => ", pamięć już zwolniona, wartości mogą być stare",
+    }
+}
+
+fn describe_enumeration(number: i64, of: Option<&Enumeration>) -> String {
+    let Some(of) = of else {
+        return format!("{number} (nazwy wartości nieznane)");
+    };
+    if let Some(name) = find_name(of, number) {
+        return format!("{name} ({number})");
+    }
+    let numbers = || of.values.iter().map(|(_, number)| *number);
+    let (low, high) = (numbers().min(), numbers().max());
+    match low.zip(high) {
+        Some((low, high)) if !(low..=high).contains(&number) => {
+            format!("{number}, poza zakresem {} ({low}–{high})", of.name)
+        }
+        _ => format!("{number}, {} nie ma takiej wartości", of.name),
+    }
+}
+
+fn find_name(of: &Enumeration, number: i64) -> Option<&str> {
+    let found = of.values.iter().find(|(_, own)| *own == number);
+    found.map(|(name, _)| name.as_str())
+}
+
+/// As the source writes it. Numbers without a name stand apart.
+fn describe_set(present: &[u32], of: &Elements) -> String {
+    let Elements::Named(names) = of else {
+        let describe = |number: u32| match (of, u8::try_from(number)) {
+            (Elements::Characters, Ok(byte)) => describe_value(&Value::AnsiChar(byte), false),
+            _ => number.to_string(),
+        };
+        let runs = present.chunk_by(|left, right| left + 1 == *right);
+        let runs = runs.flat_map(|run| match run {
+            [first, .., last] if run.len() >= SHORTEST_RANGE => {
+                vec![format!("{}..{}", describe(*first), describe(*last))]
+            }
+            _ => run.iter().map(|number| describe(*number)).collect(),
+        });
+        return format!("[{}]", runs.collect::<Vec<_>>().join(", "));
+    };
+    let (mut known, mut strange) = (Vec::new(), Vec::new());
+    for number in present {
+        match find_name(names, i64::from(*number)) {
+            Some(name) => known.push(name),
+            None => strange.push(number.to_string()),
+        }
+    }
+    let known = format!("[{}]", known.join(", "));
+    match strange.is_empty() {
+        true => known,
+        false => format!(
+            "{known} i numery spoza {}: {}",
+            names.name,
+            strange.join(", ")
+        ),
+    }
+}
+
+fn describe_short_record(value: &Value, is_doubt_shared: bool) -> String {
+    let Value::Record {
+        name,
+        fields,
+        count,
+        ..
+    } = value
+    else {
+        return String::new();
+    };
+    let Some(fields) = fields else {
+        return format!("rekord {name}, pola nieznane");
+    };
+    if fields.is_empty() {
+        return format!("rekord {name}, {count} {}", count_fields(*count));
+    }
+    let shown = fields
+        .iter()
+        .map(|(name, value)| format!("{name}: {}", describe_value(value, is_doubt_shared)));
+    let mut text = format!("({})", shown.collect::<Vec<_>>().join("; "));
+    let left = count - fields.len();
+    if left > 0 {
+        let _ = write!(text, " i jeszcze {left} {}", count_fields(left));
+    }
+    text
+}
+
+fn describe_short_array(value: &Value, is_doubt_shared: bool) -> String {
+    let Value::Array {
+        elements,
+        from,
+        low,
+        count,
+        life,
+    } = value
+    else {
+        return String::new();
+    };
+    if *count == 0 {
+        return "nil (pusta)".to_owned();
+    }
+    let mut text = match elements.is_empty() {
+        true => format!("tablica, {count} {}", count_elements(*count)),
+        false => {
+            let shown = elements
+                .iter()
+                .map(|value| describe_value(value, is_doubt_shared));
+            format!("[{}]", shown.collect::<Vec<_>>().join(", "))
+        }
+    };
+    let shown = u32::try_from(elements.len()).unwrap_or(u32::MAX);
+    if shown > 0 && *from == 0 && shown < *count {
+        let _ = write!(text, " (pokazano {shown} z {count} elementów)");
+    }
+    if *low != 0 {
+        let high = i64::from(*low) + i64::from(*count) - 1;
+        let _ = write!(text, ", elementy {low}–{high}");
+    }
+    text + describe_life(*life, is_doubt_shared)
+}
+
+fn count_fields(count: usize) -> &'static str {
+    match (count, count % 10, count % 100) {
+        (1, ..) => "pole",
+        (_, 2..=4, 0..=11 | 15..) => "pola",
+        _ => "pól",
+    }
+}
+
+fn count_elements(count: u32) -> &'static str {
+    match (count, count % 10, count % 100) {
+        (1, ..) => "element",
+        (_, 2..=4, 0..=11 | 15..) => "elementy",
+        _ => "elementów",
     }
 }
 
@@ -347,13 +641,20 @@ fn describe_float(number: String) -> String {
 }
 
 fn describe_text(text: &Text) -> String {
-    let shown = u32::try_from(text.units.len()).unwrap_or(u32::MAX);
+    let shown = text.read;
     let end = text.from.saturating_add(shown);
-    let quoted = quote(&text.units, end < text.length);
+    let mut quoted = quote(&text.units, end < text.length);
+    if let Some(page) = text.code_page.filter(|_| text.units.contains(&UNREADABLE)) {
+        let _ = write!(quoted, " (strona kodowa {page}, znaki � nieodczytane)");
+    }
+    let (many, some) = match text.code_page {
+        Some(UTF_8) => ("bajtów", "bajty"),
+        _ => ("znaków", "znaki"),
+    };
     match (text.from, shown) {
         (0, shown) if shown == text.length => quoted,
-        (0, shown) => format!("{quoted} (pokazano {shown} z {} znaków)", text.length),
-        (from, _) => format!("{quoted} (znaki {}–{end} z {})", from + 1, text.length),
+        (0, shown) => format!("{quoted} (pokazano {shown} z {} {many})", text.length),
+        (from, _) => format!("{quoted} ({some} {}–{end} z {})", from + 1, text.length),
     }
 }
 
@@ -417,12 +718,19 @@ fn describe_reason(reason: Reason) -> String {
             )
         }
         Reason::NotText(at) => format!("pod adresem ${:08X} nie ma tekstu", at.0),
+        Reason::NotArray(at) => format!("pod adresem ${:08X} nie ma tablicy", at.0),
         Reason::Freed(at) => format!("pamięć ${:08X} już zwolniona", at.0),
         Reason::UnsupportedType(ty) => {
             format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
         }
         Reason::NoFrame => "nie wiadomo, gdzie na stosie są teraz zmienne tej procedury".to_owned(),
         Reason::InRegister => "zmienna w rejestrze, wyłącz optymalizację".to_owned(),
+        Reason::UnclearParameter => {
+            "nie wiadomo, czy w tym miejscu jest parametr, czy jego adres".to_owned()
+        }
+        Reason::UnknownLength => {
+            "informacje TD32 nie podają długości tablicy przekazanej jako array of".to_owned()
+        }
     }
 }
 

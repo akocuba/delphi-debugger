@@ -4,15 +4,17 @@
 //! the word after the mark points to a directory, whose 12-byte entries name
 //! the subsections. Every record is checked here, so lookups cannot fail.
 
+mod types;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::bytes::{Bytes, offset, to_size};
-use crate::names::is_temporary;
 use crate::pe::Headers;
 use crate::{
     ClassInfo, Damage, DebugInfoCounts, FieldInfo, Rva, Shape, Storage, SymbolsError, TypeId,
 };
+use types::{CLASS_RECORD, RECORD_RECORD};
 
 const MARK: &[u8] = b"FB09";
 /// Delphi leaves a short gap between the section start and the mark.
@@ -39,26 +41,13 @@ const IGNORED: [u16; 10] = [
     0x0001, 0x0004, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0230, 0x0000,
 ];
 
-const POINTER_RECORD: u16 = 0x0002;
-const CLASS_RECORD: u16 = 0x0004;
-const PROPERTY_RECORD: u16 = 0x0035;
-const TEXT_RECORD: u16 = 0x003a;
-/// Set in pointers the source does not show: objects and `var` parameters.
-const HIDDEN_POINTER: u16 = 0x0020;
-
-const FIELD_LIST: u16 = 0x0204;
-const BASE: u16 = 0x0400;
-const FIELD: u16 = 0x0406;
-const CLASS_FIELD: u16 = 0x0407;
-const METHOD: u16 = 0x0408;
-const CLASS_POINTER: u16 = 0x040a;
-/// Larger distances would be written in another way.
-const FIRST_LONG_NUMBER: u16 = 0x8000;
-
 #[derive(Debug, Default)]
 pub(crate) struct Tables {
     names: Vec<Range<usize>>,
     types: Vec<Shape>,
+    /// Where every type is described.
+    records: Vec<usize>,
+    /// Also records, which have fields too.
     classes: HashMap<TypeId, Class>,
     /// By name in lower case, because the compiler changes the case of units.
     class_names: HashMap<String, Vec<TypeId>>,
@@ -77,6 +66,7 @@ pub(crate) struct Tables {
 
 #[derive(Debug)]
 pub(crate) struct Class {
+    name: NameId,
     size: u16,
     /// Nothing when they are written in an unknown way.
     members: Option<Members>,
@@ -107,6 +97,7 @@ pub(crate) struct Procedure {
     pub frame_end: u32,
     pub module: u16,
     pub name: NameId,
+    pub ty: TypeId,
     pub variables: Vec<Variable>,
 }
 
@@ -142,6 +133,7 @@ pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, Symb
         file,
         headers,
         tables: Tables::default(),
+        records: Vec::new(),
     };
     // Other tables refer to names and types by number.
     for kind in [NAMES, TYPES, SYMBOLS, LINES] {
@@ -155,6 +147,7 @@ pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, Symb
         }
     }
     let mut tables = reader.tables;
+    tables.records = reader.records;
     tables.procedures.sort_by_key(|procedure| procedure.start);
     tables.lines.sort_by_key(|line| line.at);
     let mut globals = tables.globals.iter();
@@ -236,6 +229,8 @@ struct Reader<'a> {
     file: Bytes<'a>,
     headers: &'a Headers,
     tables: Tables,
+    /// Where every type is described.
+    records: Vec<usize>,
 }
 
 impl Reader<'_> {
@@ -280,140 +275,19 @@ impl Reader<'_> {
                 Ok(at)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for at in &records {
-            let shape = self.read_shape(*at, &records)?;
+        self.records = records;
+        let numbered = self.records.iter().copied().zip(FIRST_STORED_TYPE..);
+        let numbered: Vec<_> = numbered.collect();
+        for (at, number) in &numbered {
+            let shape = self.read_shape(*at, TypeId(*number))?;
             self.tables.types.push(shape);
         }
-        for (at, number) in records.iter().zip(FIRST_STORED_TYPE..) {
-            if self.file.u16(offset(*at, 1, 2)?)? == CLASS_RECORD {
-                self.read_class(*at, TypeId(number), &records)?;
+        for (at, number) in numbered {
+            if [CLASS_RECORD, RECORD_RECORD].contains(&self.file.u16(offset(at, 1, 2)?)?) {
+                self.read_class(at, TypeId(number))?;
             }
         }
         Ok(())
-    }
-
-    fn read_shape(&self, at: usize, records: &[usize]) -> Result<Shape, Damage> {
-        let kind = self.file.u16(offset(at, 1, 2)?)?;
-        if kind == TEXT_RECORD {
-            return Ok(Shape::Text);
-        }
-        if kind != POINTER_RECORD || self.file.u16(offset(at, 1, 4)?)? & HIDDEN_POINTER == 0 {
-            return Ok(Shape::Unsupported);
-        }
-        let target = TypeId(self.file.u32(offset(at, 1, 6)?)?);
-        Ok(match self.find_record(target, records, at)? {
-            Some(record) if self.file.u16(offset(record, 1, 2)?)? == CLASS_RECORD => {
-                Shape::Class(target)
-            }
-            _ => Shape::Reference(target),
-        })
-    }
-
-    /// Where a type is described. Nothing for the simple ones.
-    fn find_record(
-        &self,
-        ty: TypeId,
-        records: &[usize],
-        at: usize,
-    ) -> Result<Option<usize>, Damage> {
-        let Some(index) = ty.0.checked_sub(FIRST_STORED_TYPE) else {
-            return Ok(None);
-        };
-        let record = records.get(to_size(index, at)?).ok_or(Damage {
-            offset: at,
-            reason: "type number outside the table",
-        })?;
-        Ok(Some(*record))
-    }
-
-    /// A class whose fields cannot be read is not a reason to refuse the file.
-    fn read_class(&mut self, at: usize, ty: TypeId, records: &[usize]) -> Result<(), Damage> {
-        let count = self.file.u16(offset(at, 1, 4)?)?;
-        let list = TypeId(self.file.u32(offset(at, 1, 6)?)?);
-        let name = self.read_name_id(offset(at, 1, 24)?)?;
-        let size = self.file.u16(offset(at, 1, 28)?)?;
-        let members = match self.find_record(list, records, at)? {
-            Some(list) => self.read_members(list, count, records)?,
-            None => (count == 0).then(Members::default),
-        };
-        if members.is_none() {
-            self.tables.skipped_records = self.tables.skipped_records.saturating_add(1);
-        }
-        let class = Class { size, members };
-        let name = self.tables.name(name, self.file).to_lowercase();
-        self.tables.class_names.entry(name).or_default().push(ty);
-        self.tables.classes.insert(ty, class);
-        Ok(())
-    }
-
-    /// The base class and the fields. Nothing unless exactly `count` members of
-    /// known kinds fill the list.
-    fn read_members(
-        &self,
-        list: usize,
-        count: u16,
-        records: &[usize],
-    ) -> Result<Option<Members>, Damage> {
-        let end = offset(list, 1, offset(2, 1, usize::from(self.file.u16(list)?))?)?;
-        if self.file.u16(offset(list, 1, 2)?)? != FIELD_LIST {
-            return Ok(None);
-        }
-        let mut at = offset(list, 1, 4)?;
-        let mut parent = None;
-        let (mut fields, mut properties) = (Vec::new(), Vec::new());
-        let mut found = 0_u16;
-        while at < end {
-            // Filling between members says how long it is.
-            let first = self.file.u8(at)?;
-            if first >= 0xf0 {
-                at = offset(at, 1, usize::from(first & 0x0f).max(1))?;
-                continue;
-            }
-            let kind = self.file.u16(at)?;
-            let length = match kind {
-                BASE => 10,
-                FIELD => 18,
-                CLASS_FIELD => 16,
-                METHOD => 12,
-                CLASS_POINTER => 8,
-                _ => return Ok(None),
-            };
-            // The last filling may be missing.
-            if offset(at, 1, length)? > offset(end, 1, 2)? {
-                return Ok(None);
-            }
-            if kind == BASE {
-                let base = TypeId(self.file.u32(offset(at, 1, 2)?)?);
-                parent = self.find_record(base, records, at)?.map(|_| base);
-            }
-            if kind == FIELD {
-                let distance = self.file.u16(offset(at, 1, 16)?)?;
-                if distance >= FIRST_LONG_NUMBER {
-                    return Ok(None);
-                }
-                let ty = TypeId(self.file.u32(offset(at, 1, 2)?)?);
-                let name = self.read_name_id(offset(at, 1, 8)?)?;
-                let record = self.find_record(ty, records, at)?;
-                let kind = record.map(|record| self.file.u16(offset(record, 1, 2)?));
-                // Properties stand among fields, but have no place in the object.
-                if kind.transpose()? == Some(PROPERTY_RECORD) {
-                    properties.push(name);
-                } else {
-                    fields.push(Field {
-                        name,
-                        offset: distance,
-                        ty,
-                    });
-                }
-            }
-            found = found.saturating_add(1);
-            at = offset(at, 1, length)?;
-        }
-        Ok((found == count).then_some(Members {
-            parent,
-            fields,
-            properties,
-        }))
     }
 
     fn read_symbols(&mut self, entry: &Entry) -> Result<(), Damage> {
@@ -491,6 +365,8 @@ impl Reader<'_> {
             frame_end: self.file.u32(offset(data, 1, 20)?)?,
             module,
             name: self.read_name_id(offset(data, 1, 36)?)?,
+            // Number 0 for library code. A wrong number tells nothing later.
+            ty: TypeId(self.file.u32(offset(data, 1, 32)?)?),
             variables: Vec::new(),
         })
     }
@@ -643,23 +519,11 @@ impl Tables {
     }
 
     pub fn shape(&self, ty: TypeId) -> Shape {
-        let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
-        match ty.0 {
-            0x04 => Shape::Currency,
-            0x20 => integer(1, false),
-            0x30 => Shape::Boolean,
-            0x40 => Shape::Single,
-            0x41 => Shape::Double,
-            0x71 => Shape::Char,
-            0x72 => integer(2, true),
-            0x73 => integer(2, false),
-            0x74 => integer(4, true),
-            0x75 => integer(4, false),
-            0x76 => integer(8, true),
-            0x77 => integer(8, false),
-            stored => stored
-                .checked_sub(FIRST_STORED_TYPE)
-                .and_then(|index| self.types.get(usize::try_from(index).ok()?))
+        match ty.0.checked_sub(FIRST_STORED_TYPE) {
+            None => to_simple_shape(ty),
+            Some(index) => usize::try_from(index)
+                .ok()
+                .and_then(|index| self.types.get(index))
                 .copied()
                 .unwrap_or(Shape::Unsupported),
         }
@@ -715,13 +579,26 @@ impl Tables {
     }
 }
 
-/// Splits the names a user wrote from the ones the compiler added.
-pub(crate) fn hide_temporaries(names: Vec<(String, Variable)>) -> (Vec<(String, Variable)>, usize) {
-    let total = names.len();
-    let visible: Vec<_> = names
-        .into_iter()
-        .filter(|(name, _)| !is_temporary(name))
-        .collect();
-    let hidden = total.saturating_sub(visible.len());
-    (visible, hidden)
+fn to_simple_shape(ty: TypeId) -> Shape {
+    let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
+    match ty.0 {
+        0x04 => Shape::Currency,
+        0x10 => integer(1, true),
+        0x20 => integer(1, false),
+        0x30 => Shape::Boolean { bytes: 1 },
+        0x40 => Shape::Single,
+        0x41 => Shape::Double,
+        0x42 => Shape::Extended,
+        0x61 => Shape::AnsiChar,
+        0x71 => Shape::Char,
+        0x72 => integer(2, true),
+        0x73 => integer(2, false),
+        0x74 => integer(4, true),
+        0x75 => integer(4, false),
+        0x76 => integer(8, true),
+        0x77 => integer(8, false),
+        // `Pointer`, which says nothing about what it points at.
+        0x403 => Shape::Pointer,
+        _ => Shape::Unsupported,
+    }
 }

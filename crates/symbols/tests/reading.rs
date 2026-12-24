@@ -184,7 +184,7 @@ fn knows_the_size_and_the_sign_of_simple_types() {
     let integer = |bytes, is_signed| Shape::Integer { bytes, is_signed };
     for (ty, shape) in [
         (0x20, integer(1, false)),
-        (0x30, Shape::Boolean),
+        (0x30, Shape::Boolean { bytes: 1 }),
         (0x40, Shape::Single),
         (DOUBLE, Shape::Double),
         (0x71, Shape::Char),
@@ -193,7 +193,10 @@ fn knows_the_size_and_the_sign_of_simple_types() {
         (0x75, integer(4, false)),
         (0x76, integer(8, true)),
         (0x77, integer(8, false)),
-        (EXTENDED, Shape::Unsupported),
+        (0x10, integer(1, true)),
+        (0x61, Shape::AnsiChar),
+        (0x403, Shape::Pointer),
+        (EXTENDED, Shape::Extended),
         (0x5000, Shape::Unsupported),
     ] {
         assert_eq!(symbols.shape(TypeId(ty)), shape, "{ty:x}");
@@ -219,8 +222,8 @@ fn tells_references_from_pointers() {
             Shape::Text,
             Shape::Reference(TypeId(INTEGER)),
             Shape::Reference(TypeId(class)),
-            Shape::Unsupported,
-            Shape::Unsupported,
+            Shape::Pointer,
+            Shape::Pointer,
         ]
     );
 }
@@ -433,6 +436,9 @@ fn survives_every_single_byte_change() {
                         if let Shape::Class(class) = symbols.shape(variable.ty) {
                             drop(symbols.class(class));
                         }
+                        drop(symbols.class(variable.ty));
+                        drop(symbols.enumeration(variable.ty));
+                        let _ = symbols.size(variable.ty);
                     }
                 }
             }

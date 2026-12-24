@@ -1,7 +1,7 @@
 //! Reads values from memory put together by the tests.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, EXTENDED, INTEGER, MemoryPieces};
+use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{Address, Life, Memory, Place, Program, Reason, Unreadable, Value, read_message};
 
@@ -255,8 +255,9 @@ fn an_unclear_block_is_not_called_alive() {
 fn never_invents_a_value() {
     let missing = show_at(DOUBLE, |m| m.put_word(0x100, 0));
     assert_eq!(missing, Value::Unknown(Reason::Unreadable(Address(0x100))));
-    let unsupported = show_at(EXTENDED, |m| m.put(0x100, &[0; 10]));
-    let reason = Reason::UnsupportedType(TypeId(EXTENDED));
+    // A type number that nobody uses.
+    let unsupported = show_at(0x7f, |m| m.put(0x100, &[0; 10]));
+    let reason = Reason::UnsupportedType(TypeId(0x7f));
     assert_eq!(unsupported, Value::Unknown(reason));
 }
 

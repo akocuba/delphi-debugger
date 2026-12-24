@@ -19,6 +19,8 @@ fn text(units: &str) -> Text {
     Text {
         from: 0,
         length: u32::try_from(units.len()).unwrap_or(0),
+        read: u32::try_from(units.len()).unwrap_or(0),
+        code_page: None,
         units,
         life: Life::Allocated,
     }
@@ -277,7 +279,7 @@ fn says_how_to_read_further() {
     assert!(!long(4000, 5000).contains("Dalej"));
     assert_eq!(long(5000, 5000), "Note: tekst ma 5000 znaków.");
     let number = show(see("Count", Value::Integer(1)), 5);
-    assert!(number.starts_with("refused: Count nie jest tekstem ani obiektem"));
+    assert!(number.starts_with("refused: Count to jedna wartość"));
 }
 
 #[test]
@@ -304,7 +306,7 @@ fn explains_what_is_missing() {
     let stopped = |value| {
         let error = PathError::NoObject {
             before: "Item.FNext".to_owned(),
-            value,
+            value: Box::new(value),
             name: "FPrice".to_owned(),
         };
         describe_path_error(&error, 1)
@@ -315,7 +317,7 @@ fn explains_what_is_missing() {
     );
     assert_eq!(
         stopped(Value::Integer(1)),
-        "Item.FNext nie jest obiektem, nie ma pola FPrice."
+        "Item.FNext nie jest obiektem ani rekordem, nie ma pola FPrice."
     );
     let unknown = stopped(Value::Unknown(Reason::Freed(Address(0x5000))));
     assert_eq!(
@@ -335,7 +337,7 @@ fn doubts_are_said_next_to_the_value() {
     assert!(shown.starts_with("Both = 6\nTo zmienna modułu."), "{shown}");
     let nil = PathError::NoObject {
         before: "E".to_owned(),
-        value: Value::Nil,
+        value: Box::new(Value::Nil),
         name: "FMessage".to_owned(),
     };
     let twice = describe_detail(&detail(vec![seen(), Err(nil.clone())]), 1, 0);
@@ -344,4 +346,212 @@ fn doubts_are_said_next_to_the_value() {
     assert_eq!(twice, Ok(expected.to_owned()));
     let only = describe_detail(&detail(vec![Err(nil)]), 1, 0);
     assert_eq!(only, Err("E jest nil, nie ma pola FMessage.".to_owned()));
+}
+
+fn kinds() -> Enumeration {
+    let values = [("knNone", 0), ("knCash", 1), ("knCard", 2)];
+    Enumeration {
+        name: "TKind".to_owned(),
+        values: values
+            .map(|(name, number)| (name.to_owned(), number))
+            .into(),
+    }
+}
+
+fn array(elements: Vec<Value>, low: i32, count: u32) -> Value {
+    Value::Array {
+        elements,
+        from: 0,
+        low,
+        count,
+        life: Life::Allocated,
+    }
+}
+
+fn record(name: &str, fields: Vec<(&str, Value)>, count: usize) -> Value {
+    let fields = fields
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value));
+    Value::Record {
+        name: name.to_owned(),
+        fields: Some(fields.collect()),
+        count,
+    }
+}
+
+#[test]
+fn writes_ten_byte_numbers_and_says_when_digits_are_lost() {
+    let extended = |value, is_rounded| describe(&Value::Extended { value, is_rounded });
+    assert_eq!(extended(3.125, false), "3.125");
+    assert_eq!(extended(0.1, true), "0.1 (zaokrąglone do Double)");
+    assert_eq!(extended(f64::INFINITY, true), "liczba poza zakresem Double");
+    assert_eq!(
+        extended(f64::INFINITY, false),
+        describe(&Value::Double(f64::INFINITY))
+    );
+}
+
+#[test]
+fn writes_names_next_to_numbers() {
+    let named = |number| {
+        let of = Some(kinds());
+        describe(&Value::Enumeration { number, of })
+    };
+    assert_eq!(named(2), "knCard (2)");
+    assert_eq!(named(200), "200, poza zakresem TKind (0–2)");
+    let gap = Enumeration {
+        values: vec![("knNone".to_owned(), 0), ("knCard".to_owned(), 5)],
+        ..kinds()
+    };
+    let inside = Value::Enumeration {
+        number: 3,
+        of: Some(gap),
+    };
+    assert_eq!(describe(&inside), "3, TKind nie ma takiej wartości");
+    let nameless = Value::Enumeration {
+        number: 3,
+        of: None,
+    };
+    assert_eq!(describe(&nameless), "3 (nazwy wartości nieznane)");
+}
+
+#[test]
+fn writes_sets_as_the_source_does() {
+    let set = |present: &[u32], of| {
+        let present = present.to_vec();
+        describe(&Value::Set { present, of })
+    };
+    let named = |present: &[u32]| set(present, Elements::Named(kinds()));
+    assert_eq!(named(&[]), "[]");
+    assert_eq!(named(&[1, 2]), "[knCash, knCard]");
+    assert_eq!(named(&[1, 6]), "[knCash] i numery spoza TKind: 6");
+    let numbers = |present: &[u32]| set(present, Elements::Numbers);
+    assert_eq!(numbers(&[1, 2, 5, 7, 8, 9]), "[1, 2, 5, 7..9]");
+    let letters = set(&[9, 97, 98, 99, 200], Elements::Characters);
+    assert_eq!(letters, "[#9, 'a'..'c', #200]");
+}
+
+#[test]
+fn writes_short_arrays_and_records_in_one_row() {
+    let numbers = |many: i128| (1..=many).map(Value::Integer).collect::<Vec<_>>();
+    assert_eq!(describe(&array(numbers(3), 0, 3)), "[1, 2, 3]");
+    assert_eq!(
+        describe(&array(numbers(3), 2, 3)),
+        "[1, 2, 3], elementy 2–4"
+    );
+    let cut = describe(&array(numbers(2), 0, 40));
+    assert_eq!(cut, "[1, 2] (pokazano 2 z 40 elementów)");
+    assert_eq!(describe(&array(vec![], 0, 0)), "nil (pusta)");
+    assert_eq!(describe(&array(vec![], 0, 3)), "tablica, 3 elementy");
+    let price = |many| record("TPrice", vec![("Id", Value::Integer(7))], many);
+    assert_eq!(describe(&price(1)), "(Id: 7)");
+    assert_eq!(describe(&price(6)), "(Id: 7) i jeszcze 5 pól");
+    let unknown = Value::Record {
+        name: "TPrice".to_owned(),
+        fields: None,
+        count: 0,
+    };
+    assert_eq!(describe(&unknown), "rekord TPrice, pola nieznane");
+}
+
+#[test]
+fn writes_named_arrays_and_records_in_rows() {
+    let price = record(
+        "TPrice",
+        vec![("Id", Value::Integer(7)), ("Next", Value::Nil)],
+        2,
+    );
+    assert_eq!(
+        show(see("Price", price.clone()), 0),
+        "Price = rekord TPrice, 2 pola\n  Id = 7\n  Next = nil"
+    );
+    assert_eq!(
+        show(see("Price", price.clone()), 5),
+        "Price: rekord ma 2 pola."
+    );
+    assert_eq!(
+        show(see("Prices", array(vec![price.clone(), price], 3, 200)), 0),
+        "Prices = tablica, 200 elementów\n  [3] (Id: 7; Next: nil)\n  [4] (Id: 7; Next: nil)\n\
+         Pokazano elementy [3]–[4] z 200. Dalej: variables(name: \"Prices\", from: 2)"
+    );
+    let numbers = array(vec![Value::Integer(8)], 0, 200);
+    let last = show(see("Numbers", numbers.clone()), 199);
+    assert!(
+        last.ends_with("Pokazano elementy [199]–[199] z 200."),
+        "{last}"
+    );
+    assert_eq!(
+        show(see("Numbers", numbers), 200),
+        "Numbers: tablica ma 200 elementów."
+    );
+}
+
+#[test]
+fn a_doubt_reaches_into_arrays() {
+    let object = object(0x5000, Life::Unconfirmed);
+    let items = array(vec![object.clone(), object], 0, 2);
+    let shown = show(see("Items", items), 0);
+    assert!(shown.ends_with(SHARED_DOUBT.trim_end()), "{shown}");
+    assert!(!shown.contains(UNCONFIRMED), "{shown}");
+    let freed = Seen {
+        reached: Life::Freed,
+        ..see("Item.FItems[2]", Value::Integer(1))
+    };
+    assert_eq!(
+        show(freed, 0),
+        "Item.FItems[2] = 1\nUwaga, Item.FItems: pamięć tej tablicy jest już zwolniona, wartość \
+         może być stara."
+    );
+}
+
+#[test]
+fn explains_which_elements_exist() {
+    let before = || "Items".to_owned();
+    let missing = PathError::NoElement {
+        before: before(),
+        index: "5".to_owned(),
+        low: 2,
+        count: 3,
+    };
+    assert_eq!(
+        describe_path_error(&missing, 1),
+        "Items nie ma elementu [5]. Ma elementy 2–4."
+    );
+    let stopped = |value| {
+        let error = PathError::NoArray {
+            before: before(),
+            value: Box::new(value),
+        };
+        describe_path_error(&error, 1)
+    };
+    assert_eq!(
+        stopped(array(vec![], 0, 0)),
+        "Items jest nil, nie ma elementów."
+    );
+    assert_eq!(
+        stopped(Value::Integer(1)),
+        "Items nie jest tablicą, nie ma elementów."
+    );
+    assert!(stopped(Value::Unknown(Reason::InRegister)).starts_with("Nie można odczytać elementu"));
+}
+
+#[test]
+fn a_text_of_bytes_names_what_it_could_not_read() {
+    let strange = Text {
+        code_page: Some(852),
+        ..text("Za\u{fffd}")
+    };
+    let shown = describe(&Value::Text(strange));
+    assert_eq!(
+        shown,
+        "'Za\u{fffd}' (strona kodowa 852, znaki \u{fffd} nieodczytane)"
+    );
+    let cut = Text {
+        code_page: Some(65001),
+        read: 4,
+        length: 10,
+        ..text("Zaż")
+    };
+    let shown = describe(&Value::Text(cut));
+    assert!(shown.ends_with("(pokazano 4 z 10 bajtów)"), "{shown}");
 }

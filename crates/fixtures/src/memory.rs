@@ -73,6 +73,22 @@ impl MemoryPieces {
         }
     }
 
+    /// The first element of an `array of` starts at `at`.
+    pub fn put_array(&mut self, at: u32, references: i32, count: u32, elements: &[u8]) {
+        self.put(at - 8, &references.to_le_bytes());
+        self.put_word(at - 4, count);
+        self.put(at, elements);
+    }
+
+    /// The characters of an `AnsiString` start at `at`.
+    pub fn put_ansi_text(&mut self, at: u32, encoding: u16, text: &[u8]) {
+        self.put(at - 12, &encoding.to_le_bytes());
+        self.put(at - 10, &[1, 0, 1, 0, 0, 0]);
+        self.put(at - 4, &text.len().to_le_bytes()[..4]);
+        self.put(at, text);
+        self.put(at + u32::try_from(text.len()).unwrap_or(0), &[0]);
+    }
+
     /// An exception object of a class right below `Exception`.
     pub fn put_exception(&mut self, at: u32, class: &str, message: &str) {
         let (own, base) = (at + 0x1000, at + 0x2000);

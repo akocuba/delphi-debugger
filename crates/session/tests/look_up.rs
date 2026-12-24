@@ -154,11 +154,8 @@ fn shows_every_variable_with_the_name() {
         values("Twice.Price")[..],
         [
             Err(PathError::NoObject { .. }),
-            Err(PathError::NoObject {
-                value: Value::Nil,
-                ..
-            })
-        ]
+            Err(PathError::NoObject { ref value, .. })
+        ] if **value == Value::Nil
     ));
 }
 
@@ -180,10 +177,21 @@ fn shows_fields_of_an_object_only() {
 fn refuses_what_is_not_a_path() {
     let session = stand_in_method(|_| ());
     let refuse = |path: &str| session.look_up(1, path, 0).unwrap_err();
-    for path in ["", ".", "Self.", "Self..Price", &["Self"; 21].join(".")] {
+    for path in [
+        "",
+        ".",
+        "Self.",
+        "Self..Price",
+        &["Self"; 21].join("."),
+        "[0]",
+        "Self[",
+        "Self[]",
+        "Self[1,]",
+        "Self[1]x",
+        "Self]",
+    ] {
         assert_eq!(refuse(path), NotFound::NoPath, "{path}");
     }
-    assert_eq!(refuse("Items[0]"), NotFound::Element);
     let missing = refuse("Nothing");
     let NotFound::Variable {
         name,

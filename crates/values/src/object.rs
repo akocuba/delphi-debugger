@@ -4,11 +4,11 @@
 //! the fields are. The two are joined by unit, name and size, because names
 //! repeat: a wrong class would give wrong values that look right.
 
-use symbols::{ClassInfo, FieldInfo, FoundClasses, Shape, TypeId};
+use symbols::{ClassInfo, FieldInfo, FoundClasses, Shape, Symbols, TypeId};
 
 use crate::{
-    Address, CLASS_PARENT, CLASS_SIZE, Life, MOST_ANCESTORS, Memory, Place, Program, Reason, Value,
-    read_address, read_array, read_name_of_class, read_short_text,
+    Address, CLASS_PARENT, CLASS_SIZE, Life, MOST_ANCESTORS, Memory, Part, Place, Program, Reason,
+    Value, read_address, read_array, read_name_of_class, read_short_text,
 };
 
 /// From the class pointer to the description a program keeps for itself.
@@ -19,6 +19,16 @@ const UNIT_NAME: u32 = 10;
 /// Delphi adds a hidden field at the end of every object, for `TMonitor`.
 const HIDDEN_FIELD: u32 = 4;
 const MOST_REFERENCES: usize = 4;
+/// Deeper only in a damaged file.
+const MOST_NESTED: usize = 16;
+
+/// One step of a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step<'a> {
+    Field(&'a str),
+    /// What stands between the brackets: a number or a name of an enumeration.
+    Element(&'a str),
+}
 
 /// Some fields of one object.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,18 +69,31 @@ pub struct Found {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathError {
-    /// What stands before the name is no object with fields.
+    /// What stands before the name is no object and no record.
     NoObject {
         before: String,
-        value: Value,
+        value: Box<Value>,
         name: String,
     },
     NoField(Box<MissingField>),
+    /// What stands before the bracket is no array.
+    NoArray {
+        before: String,
+        value: Box<Value>,
+    },
+    /// The array has no element with this number.
+    NoElement {
+        before: String,
+        index: String,
+        low: i64,
+        count: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MissingField {
     pub before: String,
+    /// Of the object, or the name of the record.
     pub class: String,
     pub name: String,
     pub is_property: bool,
@@ -93,35 +116,40 @@ struct RuntimeClass {
 }
 
 impl Program<'_> {
-    /// Goes from a variable through fields of objects.
-    pub fn walk(&self, start: Place, name: &str, fields: &[&str]) -> Result<Found, PathError> {
+    /// Goes from a variable through fields and elements.
+    pub fn walk(&self, start: Place, name: &str, steps: &[Step]) -> Result<Found, PathError> {
         let mut found = Found {
             place: start,
             path: name.to_owned(),
             reached: Life::Allocated,
             also_in: None,
         };
-        for field in fields {
-            found = self.enter(&found, field)?;
+        for step in steps {
+            found = match step {
+                Step::Field(name) => self.enter(&found, name)?,
+                Step::Element(index) => self.pick(&found, index)?,
+            };
         }
         Ok(found)
     }
 
     fn enter(&self, before: &Found, name: &str) -> Result<Found, PathError> {
+        let place = self.follow(before.place);
+        let declared = place.map(|place| self.symbols.shape(place.ty));
+        if let (Ok(place), Ok(Shape::Record { .. })) = (place, declared) {
+            return self.enter_record(before, place, name);
+        }
         let value = self.show(before.place);
-        let declared = self
-            .follow(before.place)
-            .map(|place| self.symbols.shape(place.ty));
         let (Value::Object { class, at, life }, Ok(Shape::Class(declared))) = (&value, declared)
         else {
             return Err(PathError::NoObject {
                 before: before.path.clone(),
-                value,
+                value: Box::new(value),
                 name: name.to_owned(),
             });
         };
         let levels = self.find_levels(*at, declared);
-        let is_wanted = |field: &&FieldInfo| field.name.to_lowercase() == name.to_lowercase();
+        let is_wanted = |field: &&FieldInfo| is_same(&field.name, name);
         let mut matching: Vec<_> = levels
             .iter()
             .enumerate()
@@ -135,20 +163,13 @@ impl Program<'_> {
         let visible = levels.iter().position(is_declared).unwrap_or(0);
         matching.sort_by_key(|(index, ..)| *index < visible);
         let Some((_, _, field)) = matching.first() else {
-            let known = || levels.iter().filter_map(|level| level.known.as_ref());
-            let mut all = known().flat_map(|(_, info)| &info.fields);
-            let mut properties = known().flat_map(|(_, info)| &info.properties);
-            let behind = format!("f{}", name.to_lowercase());
-            let similar = all.find(|field| field.name.to_lowercase() == behind);
+            let known: Vec<_> = levels
+                .iter()
+                .filter_map(|level| Some(&level.known.as_ref()?.1))
+                .collect();
             let unknown = levels.iter().filter(|level| level.known.is_none());
-            return Err(PathError::NoField(Box::new(MissingField {
-                before: before.path.clone(),
-                class: class.clone(),
-                name: name.to_owned(),
-                is_property: properties.any(|own| own.to_lowercase() == name.to_lowercase()),
-                similar: similar.map(|field| field.name.clone()),
-                unknown: unknown.map(|level| level.name.clone()).collect(),
-            })));
+            let unknown = unknown.map(|level| level.name.clone()).collect();
+            return Err(miss_field(before, class.clone(), name, &known, unknown));
         };
         Ok(Found {
             place: Place {
@@ -159,6 +180,95 @@ impl Program<'_> {
             reached: before.reached.max(*life),
             also_in: matching.get(1).map(|(_, level, _)| level.name.clone()),
         })
+    }
+
+    fn enter_record(&self, before: &Found, place: Place, name: &str) -> Result<Found, PathError> {
+        let record = self.symbols.type_name(place.ty).unwrap_or_default();
+        let Some(info) = self.symbols.class(place.ty) else {
+            let unknown = vec![record.clone()];
+            return Err(miss_field(before, record, name, &[], unknown));
+        };
+        let Some(field) = info.fields.iter().find(|field| is_same(&field.name, name)) else {
+            return Err(miss_field(before, record, name, &[&info], Vec::new()));
+        };
+        Ok(Found {
+            place: Place {
+                at: Address(place.at.0.wrapping_add(field.offset)),
+                ty: field.ty,
+            },
+            path: format!("{}.{}", before.path, field.name),
+            reached: before.reached,
+            also_in: None,
+        })
+    }
+
+    fn pick(&self, before: &Found, index: &str) -> Result<Found, PathError> {
+        let place = self.follow(before.place);
+        let row = place.and_then(|place| self.find_row(place));
+        let (Ok(place), Ok(Some(row))) = (place, row) else {
+            return Err(PathError::NoArray {
+                before: before.path.clone(),
+                value: Box::new(self.show(before.place)),
+            });
+        };
+        let number = match index.parse().ok() {
+            Some(number) => Some(number),
+            None => self.find_index(place, index),
+        };
+        match number.and_then(|number| row.find(number)) {
+            Some(Ok(place)) => Ok(Found {
+                place,
+                path: format!("{}[{index}]", before.path),
+                reached: before.reached.max(row.life),
+                also_in: None,
+            }),
+            Some(Err(reason)) => Err(PathError::NoArray {
+                before: format!("{}[{index}]", before.path),
+                value: Box::new(Value::Unknown(reason)),
+            }),
+            None => Err(PathError::NoElement {
+                before: before.path.clone(),
+                index: index.to_owned(),
+                low: row.low.into(),
+                count: row.count,
+            }),
+        }
+    }
+
+    /// The number behind a name such as `knCard`.
+    fn find_index(&self, array: Place, name: &str) -> Option<i64> {
+        let Shape::Array { index, .. } = self.symbols.shape(array.ty) else {
+            return None;
+        };
+        let Shape::Enumeration { ty, .. } = self.symbols.shape(index) else {
+            return None;
+        };
+        let names = self.symbols.enumeration(ty)?.values;
+        let found = names.into_iter().find(|(own, _)| is_same(own, name));
+        found.map(|(_, number)| number)
+    }
+
+    pub(crate) fn show_record(&self, place: Place, part: Part) -> Value {
+        let info = self.symbols.class(place.ty);
+        let count = info.as_ref().map_or(0, |info| info.fields.len());
+        let skipped = usize::try_from(part.from).unwrap_or(usize::MAX);
+        let most = usize::try_from(part.elements).unwrap_or(usize::MAX);
+        let fields = info.map(|info| {
+            let shown = info.fields.into_iter().skip(skipped).take(most);
+            let shown = shown.map(|field| {
+                let place = Place {
+                    at: Address(place.at.0.wrapping_add(field.offset)),
+                    ty: field.ty,
+                };
+                (field.name, self.show_part(place, Part::NESTED))
+            });
+            shown.collect()
+        });
+        Value::Record {
+            name: self.symbols.type_name(place.ty).unwrap_or_default(),
+            fields,
+            count,
+        }
     }
 
     /// At most `most` fields of the object the place refers to, own ones first.
@@ -241,7 +351,7 @@ impl Program<'_> {
                 fields.len() == other.1.fields.len()
                     && fields.iter().zip(&other.1.fields).all(|(a, b)| {
                         (&a.name, a.offset) == (&b.name, b.offset)
-                            && (a.ty == b.ty || is_same_kind(self, a.ty, b.ty))
+                            && is_same_kind(self.symbols, a.ty, b.ty, 0)
                     })
             })
         };
@@ -270,12 +380,95 @@ impl Program<'_> {
     }
 }
 
-fn is_same_kind(program: &Program, a: TypeId, b: TypeId) -> bool {
-    match (program.symbols.shape(a), program.symbols.shape(b)) {
+/// Whether a value of both types is shown in the same way. Every unit may have
+/// its own copy of a type.
+fn is_same_kind(symbols: &Symbols, left: TypeId, right: TypeId, depth: usize) -> bool {
+    if left == right {
+        return true;
+    }
+    let is_same = |a, b| depth < MOST_NESTED && is_same_kind(symbols, a, b, depth + 1);
+    match (symbols.shape(left), symbols.shape(right)) {
         (Shape::Class(_), Shape::Class(_)) => true,
         (Shape::Unsupported | Shape::Reference(_), _) => false,
+        (
+            Shape::Enumeration { ty: a, bytes },
+            Shape::Enumeration {
+                ty: b,
+                bytes: other,
+            },
+        ) => bytes == other && symbols.enumeration(a) == symbols.enumeration(b),
+        (Shape::Record { bytes }, Shape::Record { bytes: other }) => {
+            let (Some(a), Some(b)) = (symbols.class(left), symbols.class(right)) else {
+                return false;
+            };
+            bytes == other
+                && a.fields.len() == b.fields.len()
+                && a.fields
+                    .iter()
+                    .zip(&b.fields)
+                    .all(|(a, b)| (&a.name, a.offset) == (&b.name, b.offset) && is_same(a.ty, b.ty))
+        }
+        (Shape::DynamicArray { element: a }, Shape::DynamicArray { element: b }) => is_same(a, b),
+        (
+            Shape::Array {
+                element: a,
+                index: c,
+                low,
+                count,
+                stride,
+            },
+            Shape::Array {
+                element: b,
+                index: d,
+                low: other_low,
+                count: other_count,
+                stride: other_stride,
+            },
+        ) => {
+            (low, count, stride) == (other_low, other_count, other_stride)
+                && is_same(a, b)
+                && (c == d || symbols.shape(c) == symbols.shape(d) || is_same(c, d))
+        }
+        (
+            Shape::Set {
+                element: a,
+                first_byte,
+                bytes,
+            },
+            Shape::Set {
+                element: b,
+                first_byte: other_first,
+                bytes: other,
+            },
+        ) => (first_byte, bytes) == (other_first, other) && is_same(a, b),
         (a, b) => a == b,
     }
+}
+
+fn miss_field(
+    before: &Found,
+    class: String,
+    name: &str,
+    known: &[&ClassInfo],
+    unknown: Vec<String>,
+) -> PathError {
+    let mut fields = known.iter().flat_map(|info| &info.fields);
+    let mut properties = known.iter().flat_map(|info| &info.properties);
+    let behind = format!("F{name}");
+    let similar = fields.find(|field| is_same(&field.name, &behind));
+    PathError::NoField(Box::new(MissingField {
+        before: before.path.clone(),
+        class,
+        name: name.to_owned(),
+        is_property: properties.any(|own| is_same(own, name)),
+        similar: similar.map(|field| field.name.clone()),
+        unknown,
+    }))
+}
+
+/// Pascal does not tell capital letters from small ones.
+fn is_same(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
 }
 
 /// Classes in memory, from the one of the object to `TObject`.

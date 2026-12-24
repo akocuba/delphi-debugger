@@ -4,7 +4,8 @@
 use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Found, Life, Memory, PathError, Place, Program, Reason, Text, Unreadable, Value,
+    Address, Found, Life, Memory, Part, PathError, Place, Program, Reason, Step, Text, Unreadable,
+    Value,
 };
 
 struct Pieces(MemoryPieces);
@@ -93,7 +94,7 @@ impl Shop {
     }
 
     fn walk(&self, ty: u32, path: &str) -> Result<(Found, Value), PathError> {
-        let fields: Vec<_> = path.split('.').collect();
+        let fields: Vec<_> = path.split('.').map(Step::Field).collect();
         self.ask(|program| {
             let found = program.walk(place(ty), "Item", &fields)?;
             let value = program.show(found.place);
@@ -162,7 +163,7 @@ fn says_why_a_path_ends() {
     assert_eq!((other.is_property, other.similar), (false, None));
 
     let stopped = |path| match shop.walk(shop.item, path) {
-        Err(PathError::NoObject { before, value, .. }) => (before, value),
+        Err(PathError::NoObject { before, value, .. }) => (before, *value),
         other => panic!("{other:?}"),
     };
     let nil = stopped("FNext.FPrice");
@@ -315,12 +316,19 @@ fn follows_var_parameters() {
 }
 
 fn show_text(shop: &Shop, from: u32, most: u32) -> Value {
-    shop.ask(|program| program.show_part(place(shop.text), from, most))
+    let part = Part {
+        from,
+        characters: most,
+        ..Part::BRIEF
+    };
+    shop.ask(|program| program.show_part(place(shop.text), part))
 }
 
 fn text(units: &str, from: u32, length: u32, life: Life) -> Value {
     Value::Text(Text {
         units: units.encode_utf16().collect(),
+        code_page: None,
+        read: u32::try_from(units.chars().count()).unwrap(),
         from,
         length,
         life,

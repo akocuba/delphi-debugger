@@ -12,18 +12,19 @@ use std::time::{Duration, Instant};
 
 pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, Stepped, ThreadId};
 pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
-pub use look_up::{Detail, LONG_TEXT, MOST_FIELDS, NotFound, Seen};
+pub use look_up::{Detail, LONG_TEXT, MOST_ELEMENTS, MOST_FIELDS, NotFound, Seen};
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
-pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
+pub use symbols::{CodePlace, Enumeration, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{
-    Address, Field, Fields, Life, Memory, MissingField, PathError, Reason, Text, Unreadable, Value,
+    Address, Elements, Field, Fields, Life, Memory, MissingField, PathError, Reason, Text,
+    Unreadable, Value,
 };
 
 use exceptions::Exceptions;
 use stack::{OwnFilter, Walker};
 use step::ActiveStep;
-use symbols::{Rva, Scope, Storage, VariableInfo};
+use symbols::{Passing, Rva, Scope, Storage, VariableInfo};
 use values::{Place, Program};
 
 /// How long a closed program may take to disappear.
@@ -830,10 +831,15 @@ impl<D: Debuggee> Session<D> {
             (Storage::Frame(_), None) => return Err(Reason::NoFrame),
             (Storage::Register, _) => return Err(Reason::InRegister),
         };
-        Ok(Place {
+        let place = Place {
             at: Address(at),
             ty: variable.ty,
-        })
+        };
+        match variable.passing {
+            Passing::Direct => Ok(place),
+            Passing::ByAddress => self.program().follow_address(place),
+            Passing::Unclear => Err(Reason::UnclearParameter),
+        }
     }
 
     fn program(&self) -> Program<'_> {

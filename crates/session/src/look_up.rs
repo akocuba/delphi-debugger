@@ -1,13 +1,15 @@
 //! Finding a value by the name the source uses for it.
 
 use symbols::{CodePlace, VariableInfo};
-use values::{Fields, Life, PathError, Value};
+use values::{Fields, Life, Part, PathError, Step, Value};
 
 use crate::{Debuggee, OwnCall, Refused, Session};
 
 pub const MOST_FIELDS: usize = 100;
 /// Characters of a text that somebody asked for by name.
 pub const LONG_TEXT: u32 = 2000;
+/// The same for elements of an array and fields of a record.
+pub const MOST_ELEMENTS: u32 = 100;
 /// A longer path is a mistake, not a question.
 const MOST_NAMES: usize = 20;
 const SELF: &str = "Self";
@@ -41,10 +43,8 @@ pub struct Seen {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotFound {
     Refused(Refused),
-    /// No dots and names, or too many of them.
+    /// Not a path, or one with too many steps.
     NoPath,
-    /// Elements of arrays and lists are not supported yet.
-    Element,
     Variable {
         name: String,
         /// What `Self` says about the name, if there is one.
@@ -59,21 +59,17 @@ impl From<Refused> for NotFound {
 }
 
 impl<D: Debuggee> Session<D> {
-    /// Finds `Item.FPrice` as the source would: first a local variable, then a
-    /// field of `Self`, then a variable of the unit. Skips `from` characters of a
-    /// text or fields of an object.
+    /// Finds `Item.FPrice` or `Items[2]` as the source would: first a local
+    /// variable, then a field of `Self`, then a variable of the unit. Skips `from`
+    /// characters, elements or fields of a long value.
     pub fn look_up(&self, frame: usize, path: &str, from: u32) -> Result<Detail, NotFound> {
         let call = self.find_call(frame)?;
-        if path.contains('[') {
-            return Err(NotFound::Element);
-        }
-        let names: Vec<_> = path.split('.').map(str::trim).collect();
-        if names.len() > MOST_NAMES || names.contains(&"") {
+        let steps = split_path(path).ok_or(NotFound::NoPath)?;
+        let [Step::Field(name), rest @ ..] = &steps[..] else {
             return Err(NotFound::NoPath);
-        }
-        let (name, fields) = names.split_first().ok_or(NotFound::NoPath)?;
+        };
         let is_wanted = |variable: &&VariableInfo| is_same(&variable.name, name);
-        let see = |variable| self.see(&call, variable, fields, from);
+        let see = |variable| self.see(&call, variable, rest, from);
         let mut found: Vec<_> = call
             .scope
             .locals
@@ -85,8 +81,8 @@ impl<D: Debuggee> Session<D> {
         if found.is_empty()
             && let Some(own) = call.scope.locals.iter().find(|v| is_same(&v.name, SELF))
         {
-            match self.see(&call, own, &names[..1], 0) {
-                Ok(_) => found.push(self.see(&call, own, &names, from)),
+            match self.see(&call, own, &steps[..1], 0) {
+                Ok(_) => found.push(self.see(&call, own, &steps, from)),
                 Err(error) => in_self = Some(error),
             }
         }
@@ -96,6 +92,7 @@ impl<D: Debuggee> Session<D> {
             is_self_unknown = in_self.as_ref().is_some_and(|error| match error {
                 PathError::NoObject { .. } => true,
                 PathError::NoField(missing) => !missing.unknown.is_empty(),
+                PathError::NoArray { .. } | PathError::NoElement { .. } => false,
             });
         }
         if found.is_empty() {
@@ -116,10 +113,10 @@ impl<D: Debuggee> Session<D> {
         &self,
         call: &OwnCall,
         variable: &VariableInfo,
-        fields: &[&str],
+        steps: &[Step],
         from: u32,
     ) -> Result<Seen, PathError> {
-        let start = match (self.find_place(variable, call.frame), fields.first()) {
+        let start = match (self.find_place(variable, call.frame), steps.first()) {
             (Ok(place), _) => place,
             (Err(reason), None) => {
                 return Ok(Seen {
@@ -130,19 +127,31 @@ impl<D: Debuggee> Session<D> {
                     also_in: None,
                 });
             }
-            (Err(reason), Some(field)) => {
+            (Err(reason), Some(Step::Field(field))) => {
                 return Err(PathError::NoObject {
                     before: variable.name.clone(),
-                    value: Value::Unknown(reason),
+                    value: Box::new(Value::Unknown(reason)),
                     name: (*field).to_owned(),
+                });
+            }
+            (Err(reason), Some(Step::Element(_))) => {
+                return Err(PathError::NoArray {
+                    before: variable.name.clone(),
+                    value: Box::new(Value::Unknown(reason)),
                 });
             }
         };
         let program = self.program();
-        let found = program.walk(start, &variable.name, fields)?;
+        let found = program.walk(start, &variable.name, steps)?;
         let skipped = usize::try_from(from).unwrap_or(usize::MAX);
+        let part = Part {
+            from,
+            characters: LONG_TEXT,
+            elements: MOST_ELEMENTS,
+            long_elements: MOST_ELEMENTS,
+        };
         Ok(Seen {
-            value: program.show_part(found.place, from, LONG_TEXT),
+            value: program.show_part(found.place, part),
             fields: program.list_fields(found.place, skipped, MOST_FIELDS),
             path: found.path,
             reached: found.reached,
@@ -151,7 +160,47 @@ impl<D: Debuggee> Session<D> {
     }
 }
 
+/// `Item.FNext` or `Table[1, 2]`, which means the same as `Table[1][2]`.
+fn split_path(path: &str) -> Option<Vec<Step<'_>>> {
+    let mut steps = Vec::new();
+    for part in path.split('.') {
+        let (name, mut rest) = match part.find('[') {
+            Some(bracket) => part.split_at(bracket),
+            None => (part, ""),
+        };
+        if name.contains(']') {
+            return None;
+        }
+        steps.push(Step::Field(name.trim()));
+        while !rest.trim().is_empty() {
+            let (inside, after) = rest.trim().strip_prefix('[')?.split_once(']')?;
+            steps.extend(inside.split(',').map(|index| Step::Element(index.trim())));
+            rest = after;
+        }
+    }
+    let is_empty = |step: &Step| matches!(step, Step::Field("") | Step::Element(""));
+    (steps.len() <= MOST_NAMES && !steps.iter().any(is_empty)).then_some(steps)
+}
+
 /// Pascal does not tell capital letters from small ones.
 fn is_same(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Step, split_path};
+
+    #[test]
+    fn indexes_may_share_brackets() {
+        let expected = [
+            Step::Field("Table"),
+            Step::Element("knCard"),
+            Step::Element("-2"),
+            Step::Field("FName"),
+        ];
+        for path in ["Table[knCard][-2].FName", "Table [ knCard , -2 ] . FName"] {
+            assert_eq!(split_path(path).as_deref(), Some(&expected[..]), "{path}");
+        }
+    }
 }
