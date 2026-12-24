@@ -83,8 +83,13 @@ impl DebugInfo {
     /// A procedure of a type made by [`Self::routine`]. The code follows the
     /// instructions that build the frame.
     pub fn procedure_with_code(&mut self, procedure: &Procedure, ty: u32, code: &[u8]) {
-        self.frames.push((procedure.distance, code.to_vec()));
+        self.put_code(procedure, code);
         self.add_procedure(procedure, ty);
+    }
+
+    /// For a procedure that is already there.
+    pub fn put_code(&mut self, procedure: &Procedure, code: &[u8]) {
+        self.frames.push((procedure.distance, code.to_vec()));
     }
 
     /// A procedure inside the one whose record stands at `outer`.

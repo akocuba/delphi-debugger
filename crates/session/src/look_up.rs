@@ -118,11 +118,12 @@ impl<D: Debuggee> Session<D> {
             let is_in_self = meaning.as_ref().is_some_and(|own| *own != InClass::Nothing);
             let outer = self.search_outer(call.scope.outer, name);
             let globals = find(&call.scope.globals);
-            let has_other = is_in_self || outer.is_some() || !globals.is_empty();
             let elsewhere = self.symbols.find_inner_constants(call.at, name);
             let (lost, used): (Vec<_>, Vec<_>) =
-                elsewhere.into_iter().partition(|own| own.users.is_empty());
+                elsewhere.into_iter().partition(|own| own.may_be_seen);
             let lost: Vec<_> = lost.into_iter().map(|own| own.variable).collect();
+            let has_other =
+                is_in_self || outer.is_some() || !globals.is_empty() || !lost.is_empty();
             let mut in_self = None;
 
             found = find(&call.scope.constants);

@@ -409,6 +409,48 @@ fn a_constant_belongs_to_the_procedure_with_its_address() {
     }
 }
 
+/// Code counts the elements 1 to 3 from 0, so it has the address of what lies before
+/// the array. The same address may mean just that.
+#[test]
+fn an_address_that_means_two_things_proves_nothing() {
+    let numbers = |info: &mut DebugInfo| {
+        let index = info.range("", INTEGER, 1, 3, 4);
+        info.array(INTEGER, index, 12, 3)
+    };
+    for (before, distance, used, is_sure) in [
+        ("@Shop@Total", 0x3c, 0x3c, false),
+        ("Fee", 0x3c, 0x3c, false),
+        ("Fee", 0x3c, 0x40, true),
+        ("Fee", 0x38, 0x3c, true),
+    ] {
+        let mut info = DebugInfo::new("Shop.pas");
+        let ty = numbers(&mut info);
+        let sell = Procedure {
+            name: "@Shop@Sell",
+            section: 1,
+            distance: START - 0x1000,
+            length: 0x20,
+            frame_start: 6,
+            frame_end: 0x18,
+            locals: &[],
+            registers: &[],
+        };
+        let code = [&[0xa1][..], &DebugInfo::address_of_data(used)].concat();
+        info.procedure_with_code(&sell, 0, &code);
+        info.global("Rates", 2, 0x40, ty);
+        info.global(before, 2, distance, INTEGER);
+        let symbols = read(info);
+        let constants = symbols.scope_at(Rva(FRAME_READY)).unwrap().constants;
+        let names: Vec<_> = constants.iter().map(|own| &*own.name).collect();
+        let expected: &[&str] = if is_sure { &["Rates"] } else { &[] };
+        assert_eq!(names, expected, "{before} {used:x}");
+        let elsewhere = symbols.find_inner_constants(Rva(START), "Rates");
+        let seen: Vec<_> = elsewhere.iter().map(|own| own.may_be_seen).collect();
+        let expected: &[bool] = if is_sure { &[] } else { &[true] };
+        assert_eq!(seen, expected);
+    }
+}
+
 #[test]
 fn a_class_says_what_a_name_means_in_its_methods() {
     let mut info = DebugInfo::new("Shop.pas");

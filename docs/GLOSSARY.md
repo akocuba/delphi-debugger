@@ -117,7 +117,7 @@ Procedura, wewnątrz której zapisano bieżącą. Jej zmienne i `Self` są w bie
 _Unikaj_: wołający, rodzic
 
 **Stała z procedury** (`constants`):
-Stała z typem zapisana wewnątrz procedury. Należy do tej, której kod zawiera jej adres.
+Stała z typem zapisana wewnątrz procedury. Należy do tej, której kod zawiera jej adres, jeśli ten adres nie może oznaczać sąsiedniej danej.
 _Unikaj_: zmienna modułu
 
 **Podpowiedź daty** (`guess`):

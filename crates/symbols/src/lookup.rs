@@ -1,7 +1,7 @@
 //! Questions about lines, addresses and variables.
 
 use std::borrow::Borrow;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::bytes::Bytes;
 use crate::names::{is_temporary, make_readable};
@@ -11,6 +11,7 @@ use crate::{ClassInfo, Enumeration, Member, Passing, Rva, Shape, Storage, Symbol
 /// More only in a damaged file.
 const MOST_ANCESTORS: usize = 64;
 const MOST_DIMENSIONS: usize = 16;
+const MOST_NESTED: usize = 16;
 /// `push ebp; mov ebp, esp`
 const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
 /// How much code at the start of a procedure may deal with its parameters.
@@ -101,9 +102,17 @@ pub enum InClass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InnerConstant {
     pub variable: VariableInfo,
-    /// Procedures with its address in their code. Without any it may belong to
-    /// each procedure of the unit.
+    /// Procedures with its address in their code.
     pub users: Vec<String>,
+    /// The procedure that was asked about may see it: nobody is known to use it, or
+    /// a user stands inside the same outermost procedure.
+    pub may_be_seen: bool,
+}
+
+/// Addresses that mean a variable, and those of its neighbors, which prove nothing.
+struct Proof {
+    own: Range<u32>,
+    rivals: Vec<Range<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,7 +232,9 @@ impl Symbols {
             self.find_passing(procedure, index)
         });
         let constants = constants.into_iter();
-        let used: Vec<_> = constants.filter(|own| self.uses(procedure, own)).collect();
+        let used: Vec<_> = constants
+            .filter(|own| self.uses(procedure, &self.find_proof(own)))
+            .collect();
         let (globals, hidden_globals) =
             self.describe(&globals, short_global_name, |_| Passing::Direct);
         Some(Scope {
@@ -248,18 +259,26 @@ impl Symbols {
             variable.module == own.module
                 && !self.belongs_to_unit(variable)
                 && short_name(&name).to_lowercase() == wanted
-                && !self.uses(own, variable)
+                && !self.uses(own, &self.find_proof(variable))
         };
         let found = self.tables.globals.iter().filter(is_wanted);
+        let outermost = self.find_outermost(own);
         let describe = |variable: &Variable| {
+            let proof = self.find_proof(variable);
             let mut described = self
                 .describe(&[variable], short_name, |_| Passing::Direct)
                 .0;
             let procedures = self.tables.procedures.iter();
-            let users = procedures.filter(|p| p.module == own.module && self.uses(p, variable));
+            let users = procedures.filter(|p| p.module == own.module && self.uses(p, &proof));
+            let users: Vec<_> = users.collect();
+            let is_near = |user: &&Procedure| {
+                let other = self.find_outermost(user);
+                other.is_none() || outermost.is_none() || other == outermost
+            };
             Some(InnerConstant {
                 variable: described.pop()?,
-                users: users.map(|user| self.name_procedure(user)).collect(),
+                may_be_seen: users.is_empty() || users.iter().any(is_near),
+                users: users.iter().map(|user| self.name_procedure(user)).collect(),
             })
         };
         found.filter_map(describe).collect()
@@ -273,25 +292,53 @@ impl Symbols {
         name.starts_with(mark)
     }
 
-    /// Whether the address of the variable stands in the code of the procedure.
-    fn uses(&self, procedure: &Procedure, variable: &Variable) -> bool {
+    /// What an address in the code has to be to prove that the code uses the variable.
+    fn find_proof(&self, variable: &Variable) -> Proof {
+        let own = self.find_addresses(variable);
+        let others = self.tables.globals.iter();
+        let others = others.filter(|other| other.storage != variable.storage);
+        let others = others.map(|other| self.find_addresses(other));
+        let rivals = others.filter(|other| other.start < own.end && own.start < other.end);
+        Proof {
+            rivals: rivals.collect(),
+            own,
+        }
+    }
+
+    /// The addresses in code that may mean the variable. Code counts elements from
+    /// the number 0, also when the first one is number 1, so for such an array they
+    /// begin in what lies before it.
+    fn find_addresses(&self, variable: &Variable) -> Range<u32> {
         let Storage::Global(at) = variable.storage else {
-            return false;
+            return 0..0;
         };
-        // Code counts elements from the number 0, also when the first one is
-        // number 1.
-        let before = self.measure_missing_elements(variable.ty);
-        let first = self.headers.image_base.wrapping_add(at.0);
-        let first = first.wrapping_sub(before);
+        let start = self.headers.image_base.saturating_add(at.0);
         let size = self.size(variable.ty).unwrap_or(1).max(1);
-        let size = size.saturating_add(before);
+        let before = self.measure_missing_elements(variable.ty);
+        start.saturating_sub(before)..start.saturating_add(size)
+    }
+
+    fn uses(&self, procedure: &Procedure, proof: &Proof) -> bool {
         let code = self.code_from(procedure.start);
         let length = usize::try_from(procedure.length).unwrap_or(code.len());
         let code = code.get(..length).unwrap_or(code);
         code.windows(4).any(|word| {
             let word = word.try_into().map(u32::from_le_bytes).unwrap_or_default();
-            word.checked_sub(first).is_some_and(|inside| inside < size)
+            proof.own.contains(&word) && !proof.rivals.iter().any(|other| other.contains(&word))
         })
+    }
+
+    /// The procedure around all the others that this one stands inside. Nothing when
+    /// the file is damaged.
+    fn find_outermost(&self, procedure: &Procedure) -> Option<Rva> {
+        let mut procedure = procedure;
+        for _ in 0..MOST_NESTED {
+            match procedure.outer {
+                Some(outer) => procedure = self.procedure_at(outer)?,
+                None => return Some(procedure.start),
+            }
+        }
+        None
     }
 
     /// How far before an array its element number 0 would be.

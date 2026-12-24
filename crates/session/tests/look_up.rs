@@ -480,3 +480,69 @@ fn long_values_are_shown_in_parts() {
     };
     assert_eq!((text.units.len(), text.length), (200, 2001));
 }
+
+/// `Sell` is stopped in the unit whose variable `Rate` is 23. A constant `Rate`, which
+/// is 8, is used by `Other` alone. One may stand inside the other.
+fn stand_near_constant(names: [&str; 2], outer: Option<bool>) -> Session<Script> {
+    let sell = Procedure {
+        name: "@Shop@Sell",
+        section: 1,
+        distance: 0x10,
+        length: 0x30,
+        frame_start: 9,
+        frame_end: 0x2a,
+        locals: &[],
+        registers: &[],
+    };
+    let other = Procedure {
+        name: "@Shop@Other",
+        distance: 0x40,
+        length: 0x20,
+        ..sell
+    };
+    let code = [&[0xa1][..], &DebugInfo::address_of_data(16)].concat();
+    let mut info = DebugInfo::new("Shop.pas");
+    if outer == Some(false) {
+        let around = info.procedure(&sell);
+        info.nested_procedure(&other, around);
+    } else {
+        let around = info.procedure(&other);
+        match outer {
+            Some(_) => info.nested_procedure(&sell, around),
+            None => info.procedure(&sell),
+        };
+    }
+    info.put_code(&other, &code);
+    info.global(names[0], 2, 16, INTEGER);
+    info.global(names[1], 2, 20, INTEGER);
+    for (distance, line) in [(0x10, 20), (0x19, 21), (0x3a, 23)] {
+        info.line(1, distance, line);
+    }
+    let mut memory = MemoryPieces::default();
+    memory.put(BASE + 0x1000, &[0; 0x100]);
+    memory.put(FRAME, &[0; 0x20]);
+    memory.put_word(BASE + 0x2010, 8);
+    memory.put_word(BASE + 0x2014, 23);
+    stop_in_line_21(info.build_exe(), memory)
+}
+
+#[test]
+fn a_constant_of_a_near_procedure_may_be_what_the_name_means() {
+    for sell_is_inside in [true, false] {
+        let session = stand_near_constant(["Rate", "@Shop@Rate"], Some(sell_is_inside));
+        let detail = session.look_up(1, "Rate", 0).unwrap();
+        assert_eq!(number(&detail), ("Rate", 23));
+        assert_eq!(detail.doubts, [NameDoubt::MaybeConstant]);
+        // Without the variable of the unit the constant itself is shown.
+        let session = stand_near_constant(["Rate", "@Shop@Total"], Some(sell_is_inside));
+        let detail = session.look_up(1, "Rate", 0).unwrap();
+        assert_eq!(number(&detail), ("Rate", 8));
+        assert_eq!(detail.doubts, [NameDoubt::MaybeConstant]);
+    }
+    let session = stand_near_constant(["Rate", "@Shop@Rate"], None);
+    let detail = session.look_up(1, "Rate", 0).unwrap();
+    assert_eq!(
+        (number(&detail), &detail.doubts[..]),
+        (("Rate", 23), &[][..])
+    );
+}
