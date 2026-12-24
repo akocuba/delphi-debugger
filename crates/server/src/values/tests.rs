@@ -530,7 +530,7 @@ fn explains_which_elements_exist() {
     );
     assert_eq!(
         stopped(Value::Integer(1)),
-        "Items nie jest tablicą, nie ma elementów."
+        "Items nie jest tablicą ani listą, nie ma elementów."
     );
     assert!(stopped(Value::Unknown(Reason::InRegister)).starts_with("Nie można odczytać elementu"));
 }
@@ -554,4 +554,91 @@ fn a_text_of_bytes_names_what_it_could_not_read() {
     };
     let shown = describe(&Value::Text(cut));
     assert!(shown.ends_with("(pokazano 4 z 10 bajtów)"), "{shown}");
+}
+
+fn objects(elements: Vec<Value>, count: u32, life: Life, strange: Option<&str>) -> Value {
+    Value::List {
+        class: "TObjectList<Shop.TItem>".to_owned(),
+        at: Address(0x400),
+        elements,
+        count,
+        life,
+        strange: strange.map(str::to_owned),
+    }
+}
+
+#[test]
+fn writes_a_list_as_its_elements() {
+    let two = vec![object(0x100, Life::Allocated), object(0x200, Life::Freed)];
+    let shown = show(see("Items", objects(two, 2, Life::Allocated, None)), 0);
+    let rows: Vec<_> = shown.lines().collect();
+    assert_eq!(
+        rows,
+        [
+            "Items = lista TObjectList<TItem>, elementów 2",
+            "  [0] obiekt TItem ($00000100)",
+            "  [1] obiekt TItem ($00000200), pamięć już zwolniona, wartości mogą być stare",
+        ]
+    );
+    let one = vec![object(0x100, Life::Allocated)];
+    let shown = show(see("Items", objects(one, 150, Life::Allocated, None)), 0);
+    assert!(
+        shown.ends_with("Dalej: variables(name: \"Items\", from: 1)"),
+        "{shown}"
+    );
+    let shown = show(see("Items", objects(vec![], 2, Life::Allocated, None)), 5);
+    assert!(shown.ends_with("Items: lista ma 2 elementy."), "{shown}");
+}
+
+#[test]
+fn says_what_a_list_cannot_show() {
+    let brief = |life, strange| describe(&objects(vec![], 3, life, strange));
+    let head = "lista TObjectList<TItem>, elementów 3";
+    assert_eq!(brief(Life::Allocated, None), head);
+    assert_eq!(
+        brief(Life::Freed, None),
+        format!("{head}, pamięć już zwolniona, wartości mogą być stare")
+    );
+    assert_eq!(
+        brief(Life::Allocated, Some("Integer")),
+        format!("{head}, elementy typu Integer jeszcze nieobsługiwane")
+    );
+    assert_eq!(
+        brief(Life::Allocated, Some("")),
+        format!("{head}, elementy nieznanego typu")
+    );
+    let strange = objects(vec![], 3, Life::Allocated, Some("Integer"));
+    let shown = show(see("Items", strange), 0);
+    assert!(!shown.contains("Dalej"), "{shown}");
+}
+
+#[test]
+fn writes_dates_next_to_numbers() {
+    // Only the type of a field proves that a number is a date.
+    let double = describe(&Value::Double(45_000.5));
+    assert_eq!(double, "45000.5 (jako data: 2023-03-15 12:00:00)");
+    assert_eq!(describe(&Value::Double(13.77)), "13.77");
+    let declared = |as_type| {
+        describe(&Value::Declared {
+            number: 45_000.5,
+            as_type,
+        })
+    };
+    assert_eq!(declared(session::Declared::Number), "45000.5");
+    assert_eq!(declared(session::Declared::DateTime), "2023-03-15 12:00:00");
+}
+
+#[test]
+fn short_names_of_classes_keep_what_tells_them_apart() {
+    for (class, short) in [
+        ("TItem", "TItem"),
+        ("TList<System.Classes.TComponent>", "TList<TComponent>"),
+        (
+            "TDictionary<System.string,Shop.TPair<System.Integer,Shop.TItem>>",
+            "TDictionary<string,TPair<Integer,TItem>>",
+        ),
+        ("TList<Shop.TItem>.TEnumerator", "TList<TItem>.TEnumerator"),
+    ] {
+        assert_eq!(shorten_class(class), short);
+    }
 }

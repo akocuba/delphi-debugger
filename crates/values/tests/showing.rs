@@ -23,10 +23,7 @@ impl Memory for Pieces {
 fn show_at(ty: u32, fill: impl FnOnce(&mut MemoryPieces)) -> Value {
     let mut memory = MemoryPieces::default();
     fill(&mut memory);
-    let place = Place {
-        at: Address(0x100),
-        ty: TypeId(ty),
-    };
+    let place = Place::new(Address(0x100), TypeId(ty));
     let program = Program {
         memory: &Pieces(memory),
         symbols: &read_symbols().0,

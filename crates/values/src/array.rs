@@ -25,32 +25,51 @@ pub(crate) struct Row {
     pub low: i32,
     pub count: u32,
     pub life: Life,
+    /// The type of the elements does not say what they are.
+    pub holds_anything: bool,
+}
+
+/// A dynamic array whose header makes sense.
+pub(crate) struct Measured {
+    pub count: u32,
+    pub life: Life,
+    /// The size of its block, if that is known.
+    pub room: Option<u32>,
 }
 
 impl Row {
-    pub fn find(&self, index: i64) -> Option<Result<Place, Reason>> {
+    fn find(&self, index: i64) -> Option<Result<Place, Reason>> {
         let skipped = index.checked_sub(self.low.into())?;
         let skipped = u32::try_from(skipped).ok()?;
         (skipped < self.count).then(|| {
             let distance = self.stride.and_then(|stride| stride.checked_mul(skipped));
             let at = distance.and_then(|distance| self.first.0.checked_add(distance));
-            Ok(Place {
-                at: Address(at.ok_or(Reason::UnsupportedType(self.element))?),
-                ty: self.element,
-            })
+            let at = at.ok_or(Reason::UnsupportedType(self.element))?;
+            Ok(Place::new(Address(at), self.element))
         })
     }
 }
 
 impl Program<'_> {
     pub(crate) fn show_row(&self, row: &Row, part: Part) -> Value {
-        let is_long = matches!(
-            self.symbols.shape(row.element),
-            Shape::Class(_)
-                | Shape::Record { .. }
-                | Shape::Array { .. }
-                | Shape::DynamicArray { .. }
-        );
+        Value::Array {
+            elements: self.show_elements(row, part),
+            from: part.from,
+            low: row.low,
+            count: row.count,
+            life: row.life,
+        }
+    }
+
+    pub(crate) fn show_elements(&self, row: &Row, part: Part) -> Vec<Value> {
+        let is_long = row.holds_anything
+            || matches!(
+                self.symbols.shape(row.element),
+                Shape::Class(_)
+                    | Shape::Record { .. }
+                    | Shape::Array { .. }
+                    | Shape::DynamicArray { .. }
+            );
         let most = match (row.stride, is_long) {
             (None, _) => 0,
             (_, true) => part.long_elements,
@@ -60,22 +79,25 @@ impl Program<'_> {
         let shown = from..row.count.min(from.saturating_add(most));
         let elements = shown.map(|skipped| {
             let index = i64::from(row.low).saturating_add(skipped.into());
-            match row.find(index) {
+            match self.find_element(row, index) {
                 Some(Ok(place)) => self.show_part(place, Part::NESTED),
                 _ => Value::Unknown(Reason::UnsupportedType(row.element)),
             }
         });
-        Value::Array {
-            elements: elements.collect(),
-            from: part.from,
-            low: row.low,
-            count: row.count,
-            life: row.life,
-        }
+        elements.collect()
     }
 
-    /// The elements of an array, in place or behind a reference. Nothing without
-    /// any.
+    /// Nothing when the row has no element with this number.
+    pub(crate) fn find_element(&self, row: &Row, index: i64) -> Option<Result<Place, Reason>> {
+        let found = row.find(index)?;
+        Some(found.map(|place| match row.holds_anything {
+            true => self.recognize(place),
+            false => place,
+        }))
+    }
+
+    /// The elements of an array or a list, in place or behind a reference. Nothing
+    /// without an array.
     pub(crate) fn find_row(&self, place: Place) -> Result<Option<Row>, Reason> {
         match self.symbols.shape(place.ty) {
             Shape::Array {
@@ -91,6 +113,7 @@ impl Program<'_> {
                 low,
                 count,
                 life: Life::Allocated,
+                holds_anything: false,
             })),
             Shape::DynamicArray { element } => {
                 let at = read_address(self.memory, place.at)?;
@@ -99,11 +122,43 @@ impl Program<'_> {
                     _ => self.examine_row(at, element).map(Some),
                 }
             }
+            Shape::Class(declared) => {
+                let object = self.find_object(read_address(self.memory, place.at)?)?;
+                let list = object.and_then(|object| self.find_list(&object, declared));
+                let list = list.ok_or(Reason::UnsupportedType(place.ty))??;
+                match list.strange {
+                    None => Ok(Some(list.row)),
+                    Some(_) => Err(Reason::UnsupportedType(place.ty)),
+                }
+            }
             _ => Err(Reason::UnsupportedType(place.ty)),
         }
     }
 
     fn examine_row(&self, at: Address, element: TypeId) -> Result<Row, Reason> {
+        let size = self.symbols.size(element).filter(|size| *size > 0);
+        let array = self.measure(at, size.unwrap_or(1))?;
+        let is_enumeration = matches!(self.symbols.shape(element), Shape::Enumeration { .. });
+        // Only a block without room for larger elements proves how large they are.
+        let could_be_larger = is_enumeration
+            && array.count > 1
+            && size.is_some_and(|size| size < LARGEST_ENUMERATION)
+            && array.room.is_none_or(|room| {
+                array.count.saturating_mul(LARGEST_ENUMERATION) + ARRAY_HEADER <= room
+            });
+        Ok(Row {
+            first: at,
+            element,
+            stride: size.filter(|_| !could_be_larger),
+            low: 0,
+            count: array.count,
+            life: array.life,
+            holds_anything: false,
+        })
+    }
+
+    /// Checks what stands before the first element of a dynamic array.
+    pub(crate) fn measure(&self, at: Address, size: u32) -> Result<Measured, Reason> {
         let Some(start) = at.0.checked_sub(ARRAY_HEADER).map(Address) else {
             return Err(Reason::NotArray(at));
         };
@@ -115,9 +170,8 @@ impl Program<'_> {
         let [a, b, c, d, e, f, g, h] = read_array(self.memory, start)?;
         let references = i32::from_le_bytes([a, b, c, d]);
         let count = u32::from_le_bytes([e, f, g, h]);
-        let size = self.symbols.size(element).filter(|size| *size > 0);
         let end = count
-            .checked_mul(size.unwrap_or(1))
+            .checked_mul(size)
             .and_then(|bytes| at.0.checked_add(bytes));
         // An array that belongs to the program file has -1 references.
         let is_plausible = (-1..TOO_MANY_REFERENCES).contains(&references);
@@ -131,19 +185,10 @@ impl Program<'_> {
         if !fits {
             return Err(wrong);
         }
-        let is_enumeration = matches!(self.symbols.shape(element), Shape::Enumeration { .. });
-        // Only a block without room for larger elements proves how large they are.
-        let could_be_larger = is_enumeration
-            && count > 1
-            && size.is_some_and(|size| size < LARGEST_ENUMERATION)
-            && (block.life != Life::Allocated
-                || count.saturating_mul(LARGEST_ENUMERATION) + ARRAY_HEADER <= block.room);
-        Ok(Row {
-            first: at,
-            element,
-            stride: size.filter(|_| !could_be_larger),
-            low: 0,
+        Ok(Measured {
             count,
+            room: (block.life == Life::Allocated).then_some(block.room),
+            // Without references Delphi gives the memory back.
             life: match references {
                 0 => Life::Freed,
                 _ => block.life,

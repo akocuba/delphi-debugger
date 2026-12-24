@@ -538,6 +538,9 @@ impl Tables {
             offset: u32::from(field.offset),
             ty: field.ty,
         });
+        // A property that reads a part of a record adds a copy of that part. Its
+        // name is a zero and whatever was in the memory of the compiler.
+        let fields = fields.filter(|field| !field.name.starts_with('\0'));
         let properties = members.properties.iter();
         Some(ClassInfo {
             parent: members.parent,

@@ -17,8 +17,8 @@ pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
 pub use symbols::{CodePlace, Enumeration, ExeIdentity, LineError, Symbols, TypeId};
 pub use values::{
-    Address, Elements, Field, Fields, Life, Memory, MissingField, PathError, Reason, Text,
-    Unreadable, Value,
+    Address, Declared, Elements, Field, Fields, Life, Memory, MissingField, PathError, Reason,
+    Text, Unreadable, Value,
 };
 
 use exceptions::Exceptions;
@@ -831,10 +831,7 @@ impl<D: Debuggee> Session<D> {
             (Storage::Frame(_), None) => return Err(Reason::NoFrame),
             (Storage::Register, _) => return Err(Reason::InRegister),
         };
-        let place = Place {
-            at: Address(at),
-            ty: variable.ty,
-        };
+        let place = Place::new(Address(at), variable.ty);
         match variable.passing {
             Passing::Direct => Ok(place),
             Passing::ByAddress => self.program().follow_address(place),

@@ -3,6 +3,8 @@
 //! Every value fits in one row. Whatever is left out is counted, and the answer
 //! says how to ask for it.
 
+mod dates;
+
 use std::fmt::Write;
 
 use session::{
@@ -95,6 +97,10 @@ fn is_doubt_shared<'a>(values: impl Iterator<Item = &'a Value>) -> bool {
                 continue;
             }
             Value::Object { life, .. } => (*life, true),
+            Value::List { elements, life, .. } => {
+                left.extend(elements);
+                (*life, true)
+            }
             Value::Text(text) if text.length > 0 => (text.life, false),
             _ => continue,
         };
@@ -145,7 +151,9 @@ fn describe_seen(seen: &Seen, frame: usize, from: u32) -> Result<String, String>
             format!("{path}: tekst ma {} znaków.", text.length)
         }
         (value @ Value::Record { .. }, _) => describe_record(path, value, frame, from),
-        (value @ Value::Array { .. }, _) => describe_array(path, value, frame, from),
+        (value @ (Value::Array { .. } | Value::List { .. }), _) => {
+            describe_array(path, value, frame, from)
+        }
         (value @ Value::Text(text), _) => {
             let mut row = format!("{path} = {}", describe_value(value, false));
             let next = from.saturating_add(LONG_TEXT);
@@ -226,37 +234,53 @@ fn describe_record(path: &str, value: &Value, frame: usize, from: u32) -> String
     text
 }
 
-/// Numbers in one row, anything longer in rows of its own.
+/// Elements of an array or a list. Numbers in one row, anything longer in rows of
+/// its own.
 fn describe_array(path: &str, value: &Value, frame: usize, from: u32) -> String {
-    let Value::Array {
-        elements,
-        low,
-        count,
-        life,
-        ..
-    } = value
-    else {
-        return String::new();
+    let (elements, low, count, life, is_list) = match value {
+        Value::Array {
+            elements,
+            low,
+            count,
+            life,
+            ..
+        } => (elements, *low, count, life, false),
+        Value::List {
+            elements,
+            count,
+            life,
+            ..
+        } => (elements, 0, count, life, true),
+        _ => return String::new(),
     };
     if from > 0 && from >= *count {
-        return format!("{path}: tablica ma {count} {}.", count_elements(*count));
+        let kind = if is_list { "lista" } else { "tablica" };
+        return format!("{path}: {kind} ma {count} {}.", count_elements(*count));
     }
     let is_long = |value: &Value| {
         matches!(
             value,
-            Value::Object { .. } | Value::Record { .. } | Value::Array { .. } | Value::Text(_)
+            Value::Object { .. }
+                | Value::List { .. }
+                | Value::Record { .. }
+                | Value::Array { .. }
+                | Value::Text(_)
         )
     };
-    let first = i64::from(*low) + i64::from(from);
+    let head = match is_list {
+        true => describe_list(value, false),
+        false => format!(
+            "tablica, {count} {}{}",
+            count_elements(*count),
+            describe_life(*life, false)
+        ),
+    };
+    let first = i64::from(low) + i64::from(from);
     let shown = u32::try_from(elements.len()).unwrap_or(u32::MAX);
     let is_shared = is_doubt_shared(elements.iter());
-    let mut text = match elements.iter().any(is_long) {
+    let mut text = match is_list || elements.iter().any(is_long) {
         true => {
-            let mut text = format!(
-                "{path} = tablica, {count} {}{}",
-                count_elements(*count),
-                describe_life(*life, false)
-            );
+            let mut text = format!("{path} = {head}");
             for (index, value) in (first..).zip(elements) {
                 let _ = write!(text, "\n  [{index}] {}", describe_value(value, is_shared));
             }
@@ -403,7 +427,13 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
                 "Nie można odczytać elementu: {before} = {}.",
                 describe_value(value, false)
             ),
-            _ => format!("{before} nie jest tablicą, nie ma elementów."),
+            value @ Value::List { .. } => {
+                format!(
+                    "Nie można odczytać elementu: {before} = {}.",
+                    describe_value(value, false)
+                )
+            }
+            _ => format!("{before} nie jest tablicą ani listą, nie ma elementów."),
         },
         PathError::NoElement {
             before,
@@ -444,7 +474,15 @@ fn describe_value(value: &Value, is_doubt_shared: bool) -> String {
         Value::Currency(number) => describe_currency(*number),
         // All digits, because a rounding error may be what the user looks for.
         Value::Single(number) => describe_float(format!("{number:?}")),
-        Value::Double(number) => describe_float(format!("{number:?}")),
+        Value::Double(number) => {
+            let mut text = describe_float(format!("{number:?}"));
+            if let Some(date) = dates::guess(*number) {
+                let _ = write!(text, " (jako data: {date})");
+            }
+            text
+        }
+        Value::Declared { number, as_type } => dates::describe_declared(*number, *as_type)
+            .unwrap_or_else(|| describe_float(format!("{number:?}"))),
         Value::Extended {
             value,
             is_rounded: true,
@@ -474,14 +512,52 @@ fn describe_value(value: &Value, is_doubt_shared: bool) -> String {
         ),
         Value::Object { class, at, life } => {
             format!(
-                "obiekt {class} (${:08X}){}",
+                "obiekt {} (${:08X}){}",
+                shorten_class(class),
                 at.0,
                 describe_life(*life, is_doubt_shared)
             )
         }
+        Value::List { .. } => describe_list(value, is_doubt_shared),
         Value::Nil => "nil".to_owned(),
         Value::Unknown(reason) => format!("nieznana: {}", describe_reason(*reason)),
     }
+}
+
+fn describe_list(value: &Value, is_doubt_shared: bool) -> String {
+    let Value::List {
+        class,
+        count,
+        life,
+        strange,
+        ..
+    } = value
+    else {
+        return String::new();
+    };
+    let mut text = format!("lista {}, elementów {count}", shorten_class(class));
+    match strange.as_deref() {
+        None => {}
+        Some("") => text.push_str(", elementy nieznanego typu"),
+        Some(strange) => {
+            let _ = write!(text, ", elementy typu {strange} jeszcze nieobsługiwane");
+        }
+    }
+    text + describe_life(*life, is_doubt_shared)
+}
+
+/// `TList<TItem>` for `TList<Unit1.TItem>`.
+fn shorten_class(class: &str) -> String {
+    let parts = class.split_inclusive(['<', ',', '>']);
+    parts
+        .map(
+            |part| match part.trim_end_matches(['<', ',', '>']).rfind('.') {
+                // A class inside another one keeps its point.
+                None | Some(0) => part,
+                Some(point) => &part[point + 1..],
+            },
+        )
+        .collect()
 }
 
 fn describe_life(life: Life, is_doubt_shared: bool) -> &'static str {
@@ -720,6 +796,8 @@ fn describe_reason(reason: Reason) -> String {
         Reason::NotText(at) => format!("pod adresem ${:08X} nie ma tekstu", at.0),
         Reason::NotArray(at) => format!("pod adresem ${:08X} nie ma tablicy", at.0),
         Reason::Freed(at) => format!("pamięć ${:08X} już zwolniona", at.0),
+        Reason::FreedElements => "tablica elementów jest już zwolniona".to_owned(),
+        Reason::ImpossibleCount => "lista ma niemożliwą liczbę elementów".to_owned(),
         Reason::UnsupportedType(ty) => {
             format!("ten typ nie jest jeszcze obsługiwany, numer ${:X}", ty.0)
         }

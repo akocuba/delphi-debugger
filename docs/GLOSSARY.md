@@ -100,6 +100,14 @@ _Unikaj_: niepewne, uszkodzone
 Nazwa zmiennej, a po niej pola i indeksy prowadzące do **Miejsca**, np. `Item.FNext.FPrice` albo `Items[2].FName`. Nie jest wyrażeniem Pascala i niczego w **Programie** nie uruchamia.
 _Unikaj_: wyrażenie
 
+**Lista** (`List`):
+Obiekt klasy `TList`, `TList<T>` lub jej potomka, pokazywany przez swoje elementy.
+_Unikaj_: kolekcja, tablica
+
+**Podpowiedź daty** (`guess`):
+Data dopisana do liczby, której typ nie mówi, czy jest datą. Liczba zostaje widoczna.
+_Unikaj_: data jako pewnik
+
 **Zmienna tymczasowa** (`temporary`):
 Zmienna dodana przez kompilator, z nazwą od `$`, np. `$1`. Nie ma jej w źródle.
 _Unikaj_: zmienna ukryta

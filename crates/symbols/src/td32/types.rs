@@ -46,6 +46,8 @@ impl Reader<'_> {
             TEXT_RECORD => Shape::Text,
             ANSI_TEXT_RECORD => Shape::AnsiText,
             POINTER_RECORD => return self.read_pointer(at),
+            // Only behind a pointer or as the element of a list.
+            CLASS_RECORD => Shape::Class(ty),
             RECORD_RECORD => Shape::Record {
                 bytes: self.file.u16(offset(at, 1, 28)?)?,
             },
@@ -233,8 +235,13 @@ impl Reader<'_> {
             members,
         };
         if self.file.u16(offset(at, 1, 2)?)? == CLASS_RECORD {
-            let name = self.tables.name(name, self.file).to_lowercase();
-            self.tables.class_names.entry(name).or_default().push(ty);
+            let name = self.tables.name(name, self.file);
+            let generic = strip_arguments(&name);
+            let own = unmangle(&name).unwrap_or(name);
+            for name in generic.into_iter().chain([own]) {
+                let known = self.tables.class_names.entry(name.to_lowercase());
+                known.or_default().push(ty);
+            }
         }
         self.tables.classes.insert(ty, class);
         Ok(())
@@ -439,4 +446,73 @@ fn read_number(file: Bytes, at: usize) -> Result<Option<(i64, usize)>, Damage> {
 fn to_power_of_two(bytes: u16) -> Option<u8> {
     let bytes = u8::try_from(bytes).ok()?;
     [1, 2, 4, 8].contains(&bytes).then_some(bytes)
+}
+
+/// `TList<>` for `%TList__1$i%`.
+fn strip_arguments(name: &str) -> Option<String> {
+    let (before, generic) = name.split_once('%')?;
+    let (inside, after) = generic.rsplit_once('%')?;
+    let (own, _) = inside.split_once('$')?.0.rsplit_once("__")?;
+    Some(format!("{before}{own}<>{after}"))
+}
+
+/// `TList<Unit1@TItem>` for `%TList__1$p11Unit1@TItem%`, as the running program
+/// calls it. Nothing for a name without type arguments or with one that is not a
+/// name itself.
+fn unmangle(name: &str) -> Option<String> {
+    let (before, generic) = name.split_once('%')?;
+    let (inside, after) = generic.rsplit_once('%')?;
+    let (own, mut arguments) = inside.split_once('$')?;
+    let (own, _) = own.rsplit_once("__")?;
+    let mut names = Vec::new();
+    while !arguments.is_empty() {
+        arguments = arguments.trim_start_matches(['$', 'p']);
+        let digits = arguments.find(|letter: char| !letter.is_ascii_digit())?;
+        let (length, rest) = arguments.split_at(digits);
+        let argument = rest.get(..length.parse().ok()?)?;
+        names.push(match argument.contains('%') {
+            true => unmangle(argument)?,
+            false => argument.to_owned(),
+        });
+        arguments = rest.get(argument.len()..)?;
+    }
+    Some(format!("{before}{own}<{}>{after}", names.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{strip_arguments, unmangle};
+
+    #[test]
+    fn names_of_generic_classes_are_written_as_in_the_program() {
+        for (mangled, name) in [
+            (
+                "@Lists@%TList__1$p10Unit1@TOne%",
+                "@Lists@TList<Unit1@TOne>",
+            ),
+            ("%TPair__2$p10Unit1@TOne$3Two%", "TPair<Unit1@TOne,Two>"),
+            (
+                "@Lists@%TList__1$p31@Lists@%TList__1$p10Unit1@TOne%%",
+                "@Lists@TList<@Lists@TList<Unit1@TOne>>",
+            ),
+            (
+                "@Lists@%TList__1$p10Unit1@TOne%@TEnumerator",
+                "@Lists@TList<Unit1@TOne>@TEnumerator",
+            ),
+        ] {
+            assert_eq!(unmangle(mangled).as_deref(), Some(name), "{mangled}");
+        }
+        for other in [
+            "@Unit1@TOne",
+            "%",
+            "%%",
+            "%T__1$i%",
+            "%T__1$p99Short%",
+            "%T$p1A%",
+        ] {
+            assert_eq!(unmangle(other), None, "{other}");
+        }
+        let generic = strip_arguments("@Lists@%TList__1$i%");
+        assert_eq!(generic.as_deref(), Some("@Lists@TList<>"));
+    }
 }

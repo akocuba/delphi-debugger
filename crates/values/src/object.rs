@@ -6,16 +6,14 @@
 
 use symbols::{ClassInfo, FieldInfo, FoundClasses, Shape, Symbols, TypeId};
 
+use crate::declared::{Declared, read_description, read_doubles, read_unit};
 use crate::{
     Address, CLASS_PARENT, CLASS_SIZE, Life, MOST_ANCESTORS, Memory, Part, Place, Program, Reason,
-    Value, read_address, read_array, read_name_of_class, read_short_text,
+    Value, read_address, read_before, read_name_of_class,
 };
 
 /// From the class pointer to the description a program keeps for itself.
 const CLASS_DESCRIPTION: u32 = 72;
-/// Behind the name of a class: its table, its parent and the number of
-/// properties. The name of the unit follows.
-const UNIT_NAME: u32 = 10;
 /// Delphi adds a hidden field at the end of every object, for `TMonitor`.
 const HIDDEN_FIELD: u32 = 4;
 const MOST_REFERENCES: usize = 4;
@@ -103,13 +101,40 @@ pub struct MissingField {
     pub unknown: Vec<String>,
 }
 
+/// An object with a class that makes sense.
+pub(crate) struct Object {
+    pub class: String,
+    pub at: Address,
+    pub life: Life,
+}
+
 /// One class of an object.
-struct Level {
-    name: String,
-    known: Option<(TypeId, ClassInfo)>,
+pub(crate) struct Level {
+    pub name: String,
+    pub unit: String,
+    /// Where the class is in memory.
+    class: Address,
+    pub size: u32,
+    pub known: Option<(TypeId, ClassInfo)>,
+}
+
+/// What the program says about the fields of one class, read when needed.
+struct Doubles {
+    class: Address,
+    known: Option<Vec<(u32, String, Declared)>>,
+}
+
+impl Doubles {
+    fn of(level: &Level) -> Self {
+        Self {
+            class: level.class,
+            known: None,
+        }
+    }
 }
 
 struct RuntimeClass {
+    at: Address,
     name: String,
     unit: String,
     size: u32,
@@ -139,16 +164,20 @@ impl Program<'_> {
         if let (Ok(place), Ok(Shape::Record { .. })) = (place, declared) {
             return self.enter_record(before, place, name);
         }
-        let value = self.show(before.place);
-        let (Value::Object { class, at, life }, Ok(Shape::Class(declared))) = (&value, declared)
-        else {
+        let object = match (place, declared) {
+            (Ok(place), Ok(Shape::Class(declared))) => {
+                self.refer(place).map(|object| (object, declared))
+            }
+            _ => None,
+        };
+        let Some((object, declared)) = object else {
             return Err(PathError::NoObject {
                 before: before.path.clone(),
-                value: Box::new(value),
+                value: Box::new(self.show(before.place)),
                 name: name.to_owned(),
             });
         };
-        let levels = self.find_levels(*at, declared);
+        let levels = self.find_levels(object.at, declared);
         let is_wanted = |field: &&FieldInfo| is_same(&field.name, name);
         let mut matching: Vec<_> = levels
             .iter()
@@ -162,22 +191,19 @@ impl Program<'_> {
         let is_declared = |level: &Level| level.known.as_ref().is_some_and(|k| k.0 == declared);
         let visible = levels.iter().position(is_declared).unwrap_or(0);
         matching.sort_by_key(|(index, ..)| *index < visible);
-        let Some((_, _, field)) = matching.first() else {
+        let Some((_, level, field)) = matching.first() else {
             let known: Vec<_> = levels
                 .iter()
                 .filter_map(|level| Some(&level.known.as_ref()?.1))
                 .collect();
             let unknown = levels.iter().filter(|level| level.known.is_none());
             let unknown = unknown.map(|level| level.name.clone()).collect();
-            return Err(miss_field(before, class.clone(), name, &known, unknown));
+            return Err(miss_field(before, object.class, name, &known, unknown));
         };
         Ok(Found {
-            place: Place {
-                at: Address(at.0.wrapping_add(field.offset)),
-                ty: field.ty,
-            },
+            place: self.place_field(object.at, field, &mut Doubles::of(level)),
             path: format!("{}.{}", before.path, field.name),
-            reached: before.reached.max(*life),
+            reached: before.reached.max(object.life),
             also_in: matching.get(1).map(|(_, level, _)| level.name.clone()),
         })
     }
@@ -192,10 +218,7 @@ impl Program<'_> {
             return Err(miss_field(before, record, name, &[&info], Vec::new()));
         };
         Ok(Found {
-            place: Place {
-                at: Address(place.at.0.wrapping_add(field.offset)),
-                ty: field.ty,
-            },
+            place: Place::new(Address(place.at.0.wrapping_add(field.offset)), field.ty),
             path: format!("{}.{}", before.path, field.name),
             reached: before.reached,
             also_in: None,
@@ -215,7 +238,7 @@ impl Program<'_> {
             Some(number) => Some(number),
             None => self.find_index(place, index),
         };
-        match number.and_then(|number| row.find(number)) {
+        match number.and_then(|number| self.find_element(&row, number)) {
             Some(Ok(place)) => Ok(Found {
                 place,
                 path: format!("{}[{index}]", before.path),
@@ -256,10 +279,8 @@ impl Program<'_> {
         let fields = info.map(|info| {
             let shown = info.fields.into_iter().skip(skipped).take(most);
             let shown = shown.map(|field| {
-                let place = Place {
-                    at: Address(place.at.0.wrapping_add(field.offset)),
-                    ty: field.ty,
-                };
+                let at = Address(place.at.0.wrapping_add(field.offset));
+                let place = Place::new(at, field.ty);
                 (field.name, self.show_part(place, Part::NESTED))
             });
             shown.collect()
@@ -278,23 +299,28 @@ impl Program<'_> {
         let Shape::Class(declared) = self.symbols.shape(place.ty) else {
             return None;
         };
-        let Value::Object { at, .. } = self.show(place) else {
+        let object = self.refer(place)?;
+        if self.find_list(&object, declared).is_some() {
             return None;
-        };
-        let levels = self.find_levels(at, declared);
+        }
+        let levels = self.find_levels(object.at, declared);
         let all = levels.iter().flat_map(|level| {
             let own = level.known.iter().flat_map(|(_, info)| &info.fields);
-            own.map(|field| (&level.name, field))
+            own.map(move |field| (level, field))
         });
-        let shown = all.skip(from).take(most).map(|(class, field)| Field {
-            class: class.clone(),
-            name: field.name.clone(),
-            value: self.show(Place {
-                at: Address(at.0.wrapping_add(field.offset)),
-                ty: field.ty,
-            }),
-        });
-        let shown = shown.collect();
+        let mut doubles: Option<Doubles> = None;
+        let mut shown = Vec::new();
+        for (level, field) in all.skip(from).take(most) {
+            let doubles = match &mut doubles {
+                Some(doubles) if doubles.class == level.class => doubles,
+                other => other.insert(Doubles::of(level)),
+            };
+            shown.push(Field {
+                class: level.name.clone(),
+                name: field.name.clone(),
+                value: self.show(self.place_field(object.at, field, doubles)),
+            });
+        }
         let count = |level: Level| (level.name, level.known.map(|(_, info)| info.fields.len()));
         Some(Fields {
             shown,
@@ -303,22 +329,40 @@ impl Program<'_> {
         })
     }
 
+    fn refer(&self, place: Place) -> Option<Object> {
+        let at = read_address(self.memory, place.at).ok()?;
+        self.find_object(at).ok()?
+    }
+
+    /// Only a `Double` may be something else than the debug information says.
+    fn place_field(&self, object: Address, field: &FieldInfo, doubles: &mut Doubles) -> Place {
+        let mut place = Place::new(Address(object.0.wrapping_add(field.offset)), field.ty);
+        if self.symbols.shape(field.ty) == Shape::Double {
+            let class = doubles.class;
+            let known = doubles
+                .known
+                .get_or_insert_with(|| read_doubles(self.memory, class));
+            let own = known
+                .iter()
+                .find(|(offset, name, _)| (*offset, name) == (field.offset, &field.name));
+            place.declared = own.map(|(.., declared)| *declared);
+        }
+        place
+    }
+
     /// The variable itself instead of a parameter that refers to it.
     pub(crate) fn follow(&self, mut place: Place) -> Result<Place, Reason> {
         for _ in 0..MOST_REFERENCES {
             let Shape::Reference(ty) = self.symbols.shape(place.ty) else {
                 return Ok(place);
             };
-            place = Place {
-                at: read_address(self.memory, place.at)?,
-                ty,
-            };
+            place = Place::new(read_address(self.memory, place.at)?, ty);
         }
         Err(Reason::UnsupportedType(place.ty))
     }
 
     /// The class of an object and its ancestors, except those without a name.
-    fn find_levels(&self, object: Address, declared: TypeId) -> Vec<Level> {
+    pub(crate) fn find_levels(&self, object: Address, declared: TypeId) -> Vec<Level> {
         let mut levels = Vec::new();
         let mut parent = None;
         for class in read_ancestry(self.memory, object) {
@@ -329,6 +373,9 @@ impl Program<'_> {
             parent = known.as_ref().and_then(|(_, info)| info.parent);
             levels.push(Level {
                 name: class.name,
+                unit: class.unit,
+                class: class.at,
+                size: class.size,
                 known,
             });
         }
@@ -364,7 +411,7 @@ impl Program<'_> {
     /// The description of a class, if it is as large as the class in memory.
     fn accept(&self, ty: TypeId, class: &RuntimeClass) -> Option<(TypeId, ClassInfo)> {
         let info = self.symbols.class(ty)?;
-        (info.size.checked_add(HIDDEN_FIELD) == Some(class.size)).then_some((ty, info))
+        has_size(&info, class.size).then_some((ty, info))
     }
 
     fn descends(&self, ty: TypeId, ancestor: TypeId) -> bool {
@@ -380,6 +427,11 @@ impl Program<'_> {
     }
 }
 
+/// `size` is the one in memory.
+pub(crate) fn has_size(info: &ClassInfo, size: u32) -> bool {
+    info.size.checked_add(HIDDEN_FIELD) == Some(size)
+}
+
 /// Whether a value of both types is shown in the same way. Every unit may have
 /// its own copy of a type.
 fn is_same_kind(symbols: &Symbols, left: TypeId, right: TypeId, depth: usize) -> bool {
@@ -389,6 +441,8 @@ fn is_same_kind(symbols: &Symbols, left: TypeId, right: TypeId, depth: usize) ->
     let is_same = |a, b| depth < MOST_NESTED && is_same_kind(symbols, a, b, depth + 1);
     match (symbols.shape(left), symbols.shape(right)) {
         (Shape::Class(_), Shape::Class(_)) => true,
+        // Both are shown as a type that cannot be read.
+        (Shape::Unsupported, Shape::Unsupported) => true,
         (Shape::Unsupported | Shape::Reference(_), _) => false,
         (
             Shape::Enumeration { ty: a, bytes },
@@ -473,12 +527,16 @@ fn is_same(left: &str, right: &str) -> bool {
 
 /// Classes in memory, from the one of the object to `TObject`.
 fn read_ancestry(memory: &dyn Memory, object: Address) -> Vec<RuntimeClass> {
-    let mut classes = Vec::new();
+    let mut classes: Vec<RuntimeClass> = Vec::new();
     let mut next = read_address(memory, object).ok();
     while let Some(class) = next.filter(|class| class.0 != 0) {
         let Some(found) = read_class(memory, class) else {
             break;
         };
+        // A class has everything that its parent has.
+        if classes.last().is_some_and(|child| found.size > child.size) {
+            break;
+        }
         classes.push(found);
         if classes.len() == MOST_ANCESTORS {
             break;
@@ -493,18 +551,13 @@ fn read_ancestry(memory: &dyn Memory, object: Address) -> Vec<RuntimeClass> {
 fn read_class(memory: &dyn Memory, class: Address) -> Option<RuntimeClass> {
     let unit = || {
         let description = read_before(memory, class, CLASS_DESCRIPTION)?;
-        let [_, length] = read_array(memory, description).ok()?;
-        let name_end = description.0.checked_add(2 + u32::from(length))?;
-        read_short_text(memory, Address(name_end.checked_add(UNIT_NAME)?))
+        read_unit(memory, &read_description(memory, description)?)
     };
     Some(RuntimeClass {
+        at: class,
         name: read_name_of_class(memory, class)?,
         // Not every class has a description.
         unit: unit().unwrap_or_default(),
         size: read_before(memory, class, CLASS_SIZE)?.0,
     })
-}
-
-fn read_before(memory: &dyn Memory, class: Address, distance: u32) -> Option<Address> {
-    read_address(memory, Address(class.0.checked_sub(distance)?)).ok()
 }

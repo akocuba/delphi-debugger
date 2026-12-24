@@ -4,18 +4,25 @@
 
 use std::collections::HashMap;
 
-use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
+use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Life, Memory, PathError, Place, Program, Reason, Step, Text, Unreadable, Value,
+    Address, Declared, Life, Memory, Part, PathError, Place, Program, Reason, Step, Text,
+    Unreadable, Value,
 };
 
 const CLASS: u32 = 0x1400;
 const PARENT: u32 = 0x1800;
+/// A generic list and one that may hold anything.
+const LISTS: [u32; 2] = [0x2c00, 0x3000];
+const ARRAY_TYPE: u32 = 0x3400;
+const FIELD_TYPES: u32 = 0x3800;
+const BLOCK_OF_OBJECT: u32 = 36;
 /// Variables of the program: objects, texts, arrays of numbers, arrays of
-/// names from an enumeration, as many of each.
+/// names from an enumeration, lists, as many of each.
 const VARIABLES: u32 = 0x100;
 const COUNT: u32 = 6;
+const KINDS: u32 = 5;
 const TEXT_HEADER: u32 = 12;
 const ARRAY_HEADER: u32 = 8;
 /// The second is as large as the ones made for Windows.
@@ -49,7 +56,19 @@ impl Dice {
 /// What the program itself knows about its living blocks.
 #[derive(Clone)]
 enum Block {
-    Object { price: i64, name: u32, next: u32 },
+    Object {
+        price: i64,
+        name: u32,
+        next: u32,
+        sold: f64,
+    },
+    /// The block of its array, if it has one, and the elements in use.
+    List {
+        array: u32,
+        items: Vec<u32>,
+    },
+    /// The array of a list, with room for so many.
+    Room(u32),
     Text(Vec<u16>),
     Numbers(Vec<i32>),
     Names(Vec<u8>),
@@ -60,7 +79,8 @@ impl Block {
     fn size(&self, name_size: u32) -> u32 {
         let count = |length: usize| u32::try_from(length).unwrap();
         match self {
-            Self::Object { .. } => 32,
+            Self::Object { .. } | Self::List { .. } => BLOCK_OF_OBJECT,
+            Self::Room(room) => ARRAY_HEADER + 4 * room,
             Self::Text(units) => TEXT_HEADER + 2 * count(units.len()) + 2,
             Self::Numbers(numbers) => ARRAY_HEADER + 4 * count(numbers.len()),
             Self::Names(names) => ARRAY_HEADER + name_size * count(names.len()),
@@ -81,12 +101,20 @@ impl World {
         let mut heap = DelphiHeap::default();
         heap.memory.put_class(PARENT, "Shop", "TItem", 28, 0);
         heap.memory
-            .put_class(CLASS, "Shop", "TDiscount", 32, PARENT);
+            .put_class(CLASS, "Shop", "TDiscount", 36, PARENT);
+        let unit = "System.Generics.Collections";
+        heap.memory
+            .put_class(LISTS[0], unit, "TList<Shop.TDiscount>", 32, 0);
+        heap.memory
+            .put_class(LISTS[1], "System.Classes", "TList", 20, 0);
+        heap.memory.put_array_type(ARRAY_TYPE, CLASS + 0x140);
+        let types = [("FSold", 24, "TDateTime")];
+        heap.memory.put_field_types(CLASS, FIELD_TYPES, &types);
         Self {
             dice: Dice((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             heap,
             blocks: HashMap::new(),
-            variables: vec![0; 4 * COUNT as usize],
+            variables: vec![0; (KINDS * COUNT) as usize],
             name_size: NAME_SIZES[usize::from(seed % 8 > 3)],
         }
     }
@@ -98,27 +126,73 @@ impl World {
     }
 
     fn play(&mut self) {
-        match self.dice.roll(9) {
+        match self.dice.roll(12) {
             0 | 1 => self.create_object(),
             2 | 3 => self.create_text(),
             4 => self.create_numbers(),
             5 => self.create_names(),
+            6 => self.create_list(),
+            7 => self.shorten_list(),
             _ if !self.blocks.is_empty() => self.free_one(),
             _ => {}
         }
     }
 
     fn create_object(&mut self) {
-        let at = self.heap.allocate(32);
+        let at = self.heap.allocate(BLOCK_OF_OBJECT);
         let price = i64::from(self.dice.roll(1_000_000)) - 500_000;
         let (name, next) = (self.pick(true), self.pick(false));
+        let sold = 40_000.0 + f64::from(self.dice.roll(100_000)) / 8.0;
         let memory = &mut self.heap.memory;
         memory.put_word(at, CLASS);
         memory.put_word(at + 4, name);
         memory.put(at + 8, &price.to_le_bytes());
         memory.put_word(at + 16, next);
-        self.blocks.insert(at, Block::Object { price, name, next });
+        memory.put(at + 24, &sold.to_le_bytes());
+        let object = Block::Object {
+            price,
+            name,
+            next,
+            sold,
+        };
+        self.blocks.insert(at, object);
         self.remember(0, at);
+    }
+
+    /// Behind its last element a list keeps whatever was there before.
+    fn create_list(&mut self) {
+        let class = LISTS[self.dice.roll(2) as usize];
+        let room = self.dice.roll(14);
+        let words: Vec<_> = (0..room).map(|_| self.pick(false)).collect();
+        let count = self.dice.roll(room + 1) as usize;
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let array = match room {
+            0 => 0,
+            _ => self.heap.allocate(ARRAY_HEADER + 4 * room),
+        };
+        if array != 0 {
+            let memory = &mut self.heap.memory;
+            memory.put_array(array + ARRAY_HEADER, 1, room, &bytes);
+            self.blocks.insert(array, Block::Room(room));
+        }
+        let at = self.heap.allocate(BLOCK_OF_OBJECT);
+        let first = if array == 0 { 0 } else { array + ARRAY_HEADER };
+        let used = u32::try_from(count).unwrap();
+        for (distance, word) in [(0, class), (4, first), (8, used), (12, ARRAY_TYPE)] {
+            self.heap.memory.put_word(at + distance, word);
+        }
+        let items = words[..count].to_vec();
+        self.blocks.insert(at, Block::List { array, items });
+        self.remember(4 * COUNT, at);
+    }
+
+    fn shorten_list(&mut self) {
+        let at = self.variables[(4 * COUNT + self.dice.roll(COUNT)) as usize];
+        if let Some(Block::List { items, .. }) = self.blocks.get_mut(&at) {
+            items.pop();
+            let count = u32::try_from(items.len()).unwrap();
+            self.heap.memory.put_word(at + 8, count);
+        }
     }
 
     fn create_text(&mut self) {
@@ -174,13 +248,22 @@ impl World {
 
     /// Variables keep the address, as in every program that forgets one.
     fn free_one(&mut self) {
-        let mut all: Vec<_> = self.blocks.keys().copied().collect();
+        // The array of a list goes together with the list.
+        let is_own = |block: &Block| !matches!(block, Block::Room(_));
+        let own = self.blocks.iter().filter(|(_, block)| is_own(block));
+        let mut all: Vec<_> = own.map(|(at, _)| *at).collect();
         all.sort_unstable();
         let at = all[self.dice.roll(u32::try_from(all.len()).unwrap()) as usize];
         // Delphi counts references down before it frees a text or an array.
         let place = match self.blocks.remove(&at) {
             Some(Block::Text(_)) => Some(at + 4),
             Some(Block::Numbers(_) | Block::Names(_)) => Some(at),
+            Some(Block::List { array, .. }) if array != 0 => {
+                self.blocks.remove(&array);
+                self.heap.memory.put_word(array, 0);
+                self.heap.free(array);
+                None
+            }
             _ => None,
         };
         if let Some(place) = place {
@@ -193,9 +276,11 @@ impl World {
 
     /// Writes nonsense into one word that describes a class or a block.
     fn damage(&mut self) {
-        let class = [CLASS, PARENT][self.dice.roll(2) as usize];
-        let place = match self.dice.roll(4) {
-            0 => class - [88, 72, 56, 52, 48][self.dice.roll(5) as usize],
+        let class = [CLASS, PARENT, LISTS[0], LISTS[1]][self.dice.roll(4) as usize];
+        let place = match self.dice.roll(6) {
+            0 => class - [88, 72, 68, 56, 52, 48][self.dice.roll(6) as usize],
+            4 => FIELD_TYPES + 4 * self.dice.roll(12),
+            5 => ARRAY_TYPE + 4 * self.dice.roll(17),
             1 => self.variables[self.dice.roll(COUNT) as usize].wrapping_sub(4),
             2 => self.variables[(2 * COUNT + self.dice.roll(2 * COUNT)) as usize]
                 .wrapping_sub(ARRAY_HEADER + 4),
@@ -233,51 +318,136 @@ struct Tally {
 struct Judge<'a> {
     world: &'a World,
     program: Program<'a>,
-    types: [u32; 4],
+    types: [u32; KINDS as usize],
     is_damaged: bool,
+    has_units: bool,
     tally: Tally,
 }
 
 impl Judge<'_> {
     fn place(&self, index: u32) -> Place {
-        Place {
-            at: Address(VARIABLES + 4 * index),
-            ty: TypeId(self.types[(index / COUNT) as usize]),
-        }
+        Place::new(
+            Address(VARIABLES + 4 * index),
+            TypeId(self.types[(index / COUNT) as usize]),
+        )
     }
 
     fn check_all(&mut self) {
-        for index in 0..4 * COUNT {
+        for index in 0..KINDS * COUNT {
             let at = self.world.variables[index as usize];
-            let value = self.program.show(self.place(index));
+            let part = Part {
+                long_elements: 100,
+                ..Part::BRIEF
+            };
+            let value = self.program.show_part(self.place(index), part);
             match index / COUNT {
                 0 => {
                     self.check_object(&value, at);
+                    self.check_date(index, at);
                     for path in [&["FPrice"][..], &["FNext", "FPrice"], &["FName"]] {
                         self.check_path(index, path, at);
                     }
                 }
                 1 => self.check_text(&value, at, Life::Allocated),
+                4 => {
+                    self.check_object(&value, at);
+                    self.check_last_price(index, at);
+                }
                 _ => self.check_array(index, &value, at),
             }
         }
     }
 
     fn check_object(&mut self, value: &Value, at: u32) {
-        let is_alive = matches!(self.world.blocks.get(&at), Some(Block::Object { .. }));
+        let block = self.world.blocks.get(&at);
+        let is_alive = matches!(block, Some(Block::Object { .. } | Block::List { .. }));
         match value {
             Value::Nil => assert_eq!(at, 0),
+            Value::List {
+                elements,
+                count,
+                life,
+                strange,
+                ..
+            } => {
+                let items = match block {
+                    Some(Block::List { items, .. }) => Some(items),
+                    _ => None,
+                };
+                let is_right = items.is_some_and(|items| items.len() == *count as usize);
+                self.count(is_right, *life);
+                assert!(strange.is_none() || self.is_damaged);
+                for (element, item) in elements.iter().zip(items.into_iter().flatten()) {
+                    self.check_object(element, *item);
+                }
+            }
+            // An element that is no object any more.
+            Value::Pointer(shown) => {
+                assert_eq!(shown.0, at);
+                self.count_unknown(is_alive);
+            }
             Value::Object {
                 class,
                 at: shown,
                 life,
             } => {
                 assert_eq!(shown.0, at);
-                assert!(class == "TDiscount" || self.is_damaged, "{class}");
+                if !self.is_damaged {
+                    let is_list = matches!(block, Some(Block::List { .. }));
+                    // Without the names of units a list is only an object there.
+                    assert!(!(is_list && self.has_units), "a list is an object");
+                    let is_right = class.starts_with("TList") == is_list;
+                    assert!(is_right || block.is_none(), "{class}");
+                }
                 self.count(is_alive, *life);
             }
             Value::Unknown(_) => self.count_unknown(is_alive),
             other => panic!("{other:?}"),
+        }
+    }
+
+    fn check_date(&mut self, index: u32, from: u32) {
+        let truth = match self.world.blocks.get(&from) {
+            Some(Block::Object { sold, .. }) => Some(*sold),
+            _ => None,
+        };
+        let steps = [Step::Field("FSold")];
+        match self.program.walk(self.place(index), "Item", &steps) {
+            Ok(found) => match self.program.show(found.place) {
+                Value::Declared { number, as_type } => {
+                    assert!(as_type == Declared::DateTime || self.is_damaged);
+                    self.count(truth == Some(number), found.reached);
+                }
+                Value::Double(number) if self.is_damaged => {
+                    self.count(truth == Some(number), found.reached);
+                }
+                Value::Unknown(_) => self.count_unknown(truth.is_some()),
+                other => panic!("{other:?}"),
+            },
+            Err(_) => self.count_unknown(truth.is_some()),
+        }
+    }
+
+    fn check_last_price(&mut self, index: u32, from: u32) {
+        let blocks = &self.world.blocks;
+        let items = match blocks.get(&from) {
+            Some(Block::List { items, .. }) => &items[..],
+            _ => &[],
+        };
+        let price = match items.last().and_then(|item| blocks.get(item)) {
+            Some(Block::Object { price, .. }) => Some(Value::Currency(*price)),
+            _ => None,
+        };
+        let last = items.len().max(1) - 1;
+        let last = last.to_string();
+        let steps = [Step::Element(&last), Step::Field("FPrice")];
+        match self.program.walk(self.place(index), "List", &steps) {
+            Ok(found) => {
+                let value = self.program.show(found.place);
+                self.count(price == Some(value), found.reached);
+            }
+            // Without the names of units a list is only an object.
+            Err(_) => self.count_unknown(price.is_some() && self.has_units),
         }
     }
 
@@ -305,7 +475,10 @@ impl Judge<'_> {
         let truth = self.world.blocks.get(&at.wrapping_sub(ARRAY_HEADER));
         // An array does not say what it holds. A forgotten address of an array
         // that now leads to one of another type looks like any other.
-        let is_array = matches!(truth, Some(Block::Numbers(_) | Block::Names(_)));
+        let is_array = matches!(
+            truth,
+            Some(Block::Numbers(_) | Block::Names(_) | Block::Room(_))
+        );
         let truth = truth.filter(|block| {
             matches!(block, Block::Numbers(_)) && index / COUNT == 2
                 || matches!(block, Block::Names(_)) && index / COUNT == 3
@@ -406,25 +579,44 @@ impl Judge<'_> {
     }
 }
 
-fn read_symbols(prefix: &str) -> (Symbols, [u32; 4]) {
+fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize]) {
     let mut info = DebugInfo::new("Shop.pas");
     let text = info.text();
-    let name = |class: &str| format!("{prefix}{class}");
+    let name = |unit: &str, class: &str| match is_whole {
+        true => format!("@{unit}@{class}"),
+        false => class.to_owned(),
+    };
     let fields = [
         ("FName", 4, text),
         ("FPrice", 8, CURRENCY),
         ("FNext", 16, 0),
     ];
-    let item = info.class_with(&name("TItem"), None, 24, &fields);
-    let fields = [("FPercent", 24, INTEGER)];
-    let class = info.class_with(&name("TDiscount"), Some(item), 28, &fields);
+    let item = info.class_with(&name("Shop", "TItem"), None, 24, &fields);
+    let fields = [("FSold", 24, DOUBLE)];
+    let class = info.class_with(&name("Shop", "TDiscount"), Some(item), 32, &fields);
     let numbers = info.dynamic_array(INTEGER);
     let kinds = [("knNone", 0), ("knCash", 1), ("knCard", 2)];
     let kind = info.enumeration("TKind", 0x10, &kinds);
     let names = info.dynamic_array(kind);
+    info.class_with(&name("System", "TObject"), None, 4, &[]);
+    let pointer = info.visible_pointer(INTEGER);
+    let parts = ["FItems", "FCount", "FTypeInfo"].into_iter().zip([0, 4, 8]);
+    let parts: Vec<_> = parts
+        .zip([pointer, INTEGER, pointer])
+        .map(|((name, offset), ty)| (name, offset, ty))
+        .collect();
+    let helper = info.record_with("TListHelper", 24, &parts);
+    let generic = name(
+        "System@Generics@Collections",
+        "%TList__1$p14Shop@TDiscount%",
+    );
+    let list = info.class_with(&generic, None, 28, &[("FListHelper", 4, helper)]);
+    let items = info.dynamic_array(pointer);
+    let fields = [("FList", 4, items), ("FCount", 8, INTEGER)];
+    info.class_with(&name("System@Classes", "TList"), None, 16, &fields);
     info.line(1, 0, 1);
     let exe = info.build_exe();
-    let types = [class, text, numbers, names];
+    let types = [class, text, numbers, names, list];
     (Symbols::read(exe).unwrap(), types)
 }
 
@@ -435,7 +627,7 @@ fn read_number(name: &str, usual: u64) -> u64 {
 #[test]
 fn a_value_is_right_or_marked_or_unknown() {
     let seed = read_number("SEED", 0);
-    let known = [read_symbols("@Shop@"), read_symbols("")];
+    let known = [read_symbols(true), read_symbols(false)];
     let mut whole = Tally::default();
     for round in seed..seed + read_number("ROUNDS", 400) {
         let mut world = World::new(round);
@@ -459,6 +651,7 @@ fn a_value_is_right_or_marked_or_unknown() {
                 },
                 types: *types,
                 is_damaged,
+                has_units: round % 4 >= 2,
                 tally: Tally::default(),
             };
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

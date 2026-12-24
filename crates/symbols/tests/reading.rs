@@ -229,6 +229,31 @@ fn tells_references_from_pointers() {
 }
 
 #[test]
+fn copies_of_a_part_are_no_fields() {
+    let mut info = describe_basket();
+    let fields = [("FItems", 4, INTEGER), ("\0it", 8, INTEGER)];
+    let list = info.class_with("TList", None, 12, &fields);
+    let symbols = Symbols::read(build(&info)).unwrap();
+    let fields = symbols.class(TypeId(list - 1)).unwrap().fields;
+    assert_eq!(fields.len(), 1);
+}
+
+#[test]
+fn finds_generic_classes_by_the_name_in_the_program() {
+    let mut info = describe_basket();
+    let goods = info.class("@Lists@%TList__1$p10Shop@TItem%");
+    let numbers = info.class("@Lists@%TList__1$i%");
+    let symbols = Symbols::read(build(&info)).unwrap();
+    let find = |name| match symbols.find_classes("Lists", name) {
+        FoundClasses::InUnit(found) => found.to_vec(),
+        FoundClasses::ByName(found) => panic!("{found:?}"),
+    };
+    assert_eq!(find("TList<Shop.TItem>"), [TypeId(goods - 1)]);
+    // Any elements.
+    assert_eq!(find("TList<>"), [TypeId(goods - 1), TypeId(numbers - 1)]);
+}
+
+#[test]
 fn finds_classes_by_unit_and_name() {
     let mut info = describe_basket();
     let first = info.class("TItem");

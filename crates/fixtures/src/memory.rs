@@ -50,16 +50,46 @@ impl MemoryPieces {
         self.put_word(at - 48, if parent == 0 { 0 } else { at - 0x100 });
         self.put_word(at - 0x100, parent);
         self.put_word(at - 72, if unit.is_empty() { 0 } else { at + 0x140 });
-        let short = |text: &str| {
-            let mut bytes = text.len().to_le_bytes()[..1].to_vec();
-            bytes.extend(text.as_bytes());
-            bytes
-        };
         let mut description = vec![7];
         description.extend(short(name));
         description.extend([0; 10]);
         description.extend(short(unit));
         self.put(at + 0x140, &description);
+    }
+
+    /// The types of its fields that a program keeps for a class: name, offset and
+    /// the name of a type of floating numbers. Takes 0x200 bytes from `at` on.
+    pub fn put_field_types(&mut self, class: u32, at: u32, fields: &[(&str, u32, &str)]) {
+        self.put_word(class - 68, at);
+        // One entry of the older part, which has other numbers.
+        let mut table = vec![1, 0, 9, 9, 9, 9, 0xee, 0xee, 0xee, 0xee, 1, 0];
+        table.extend(short("Edit1"));
+        table.extend(&fields.len().to_le_bytes()[..2]);
+        let types = (at + 0x100..).step_by(0x20);
+        for ((name, offset, ty), place) in fields.iter().zip(types) {
+            self.put_word(place, place + 4);
+            self.put(place + 4, &[4]);
+            self.put(place + 5, &short(ty));
+            table.push(2);
+            table.extend(place.to_le_bytes());
+            table.extend(offset.to_le_bytes());
+            table.extend(short(name));
+            // An attribute of three bytes.
+            table.extend([5, 0, 0xee, 0xee, 0xee]);
+        }
+        self.put(at, &table);
+    }
+
+    /// What a program says about `array of`. `element` is the description of the
+    /// type of its elements. A class has one 0x140 bytes behind it.
+    pub fn put_array_type(&mut self, at: u32, element: u32) {
+        let mut description = vec![17];
+        description.extend(short("TArray"));
+        for word in [4, 0, 0, at + 0x40] {
+            description.extend(u32::to_le_bytes(word));
+        }
+        self.put(at, &description);
+        self.put_word(at + 0x40, element);
     }
 
     /// The characters of a `string` start at `at`.
@@ -114,4 +144,11 @@ impl MemoryPieces {
             .map(|found| found.map(|(_, byte)| *byte))
             .collect()
     }
+}
+
+/// A text as the program file keeps it, its length first.
+fn short(text: &str) -> Vec<u8> {
+    let mut bytes = text.len().to_le_bytes()[..1].to_vec();
+    bytes.extend(text.as_bytes());
+    bytes
 }

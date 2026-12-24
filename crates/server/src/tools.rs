@@ -152,12 +152,12 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "variables",
-        description: "Pokazuje zmienne lokalne procedury i zmienne jej modułu, a z name jedną wartość dokładniej: pola obiektu lub rekordu, elementy tablicy albo dłuższy tekst. Zmienna przed pierwszym przypisaniem ma przypadkową wartość z pamięci, więc sprawdź w źródle, czy linia z przypisaniem już się wykonała.",
+        description: "Pokazuje zmienne lokalne procedury i zmienne jej modułu, a z name jedną wartość dokładniej: pola obiektu lub rekordu, elementy tablicy lub listy albo dłuższy tekst. Zmienna przed pierwszym przypisaniem ma przypadkową wartość z pamięci, więc sprawdź w źródle, czy linia z przypisaniem już się wykonała.",
         arguments: &[
             (
                 "name",
                 "string",
-                "Zmienna albo ścieżka przez pola i elementy tablic, np. Item, Item.FPrice, Items[2].FName, Table[1, knCard]. Samo FPrice znaczy w metodzie Self.FPrice. Indeks to liczba albo nazwa z wyliczenia, nie zmienna. Tylko pola, bez właściwości, wywołań i działań. Bez name: do 100 zmiennych, najpierw lokalne.",
+                "Zmienna albo ścieżka przez pola i elementy tablic lub list, np. Item, Item.FPrice, Self.FItems[2].FName, Table[1, knCard]. Samo FPrice znaczy w metodzie Self.FPrice. Indeks to liczba albo nazwa z wyliczenia, nie zmienna. Tylko pola, bez właściwości, wywołań i działań. Bez name: do 100 zmiennych, najpierw lokalne.",
                 false,
             ),
             (
@@ -169,7 +169,7 @@ const TOOLS: [Tool; 12] = [
             (
                 "from",
                 "integer",
-                "Ile znaków tekstu, pól obiektu lub rekordu albo elementów tablicy z name pominąć, gdy odpowiedź mówi, że jest ich więcej.",
+                "Ile znaków tekstu, pól obiektu lub rekordu albo elementów tablicy lub listy z name pominąć, gdy odpowiedź mówi, że jest ich więcej.",
                 false,
             ),
         ],

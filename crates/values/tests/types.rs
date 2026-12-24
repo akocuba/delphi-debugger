@@ -50,10 +50,7 @@ impl Shown {
             symbols: &self.symbols,
             base: Address(0),
         };
-        let place = Place {
-            at: Address(AT),
-            ty: TypeId(self.ty),
-        };
+        let place = Place::new(Address(AT), TypeId(self.ty));
         question(&program, place)
     }
 

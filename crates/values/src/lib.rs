@@ -4,7 +4,9 @@
 //! reason, never a zero or `nil`.
 
 mod array;
+mod declared;
 mod heap;
+mod list;
 mod number;
 mod object;
 mod text;
@@ -13,9 +15,12 @@ use std::ops::Range;
 
 use symbols::{Enumeration, Shape, Symbols, TypeId};
 
+pub use declared::Declared;
 pub use heap::Life;
 pub use object::{Field, Fields, Found, MissingField, PathError, Step};
 pub use text::Text;
+
+use object::Object;
 
 /// Address in the memory of the debugged program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,6 +51,18 @@ pub struct Program<'a> {
 pub struct Place {
     pub at: Address,
     pub ty: TypeId,
+    /// What the program says about a `Double`. Nothing for most places.
+    pub declared: Option<Declared>,
+}
+
+impl Place {
+    pub const fn new(at: Address, ty: TypeId) -> Self {
+        Self {
+            at,
+            ty,
+            declared: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +71,12 @@ pub enum Value {
     /// Ten-thousandths.
     Currency(i64),
     Single(f32),
+    /// The debug information does not tell a number from a date.
     Double(f64),
+    Declared {
+        number: f64,
+        as_type: Declared,
+    },
     Extended {
         value: f64,
         /// More digits are in memory.
@@ -101,6 +123,17 @@ pub enum Value {
         class: String,
         at: Address,
         life: Life,
+    },
+    /// An object with elements.
+    List {
+        class: String,
+        at: Address,
+        elements: Vec<Value>,
+        count: u32,
+        /// The worst of the list and its array.
+        life: Life,
+        /// The type of elements that cannot be shown yet. Empty when unknown.
+        strange: Option<String>,
     },
     Nil,
     Unknown(Reason),
@@ -153,6 +186,10 @@ pub enum Reason {
     NotArray(Address),
     /// The memory is given back and something else is written there.
     Freed(Address),
+    /// A list whose array is given back.
+    FreedElements,
+    /// A list that says it has more elements than its array.
+    ImpossibleCount,
     UnsupportedType(TypeId),
     /// The procedure has no frame at this point.
     NoFrame,
@@ -201,7 +238,7 @@ impl Program<'_> {
     pub fn follow_address(&self, place: Place) -> Result<Place, Reason> {
         Ok(Place {
             at: read_address(self.memory, place.at)?,
-            ty: place.ty,
+            ..place
         })
     }
 
@@ -213,7 +250,13 @@ impl Program<'_> {
             }
             Shape::Currency => Value::Currency(i64::from_le_bytes(read_array(memory, at)?)),
             Shape::Single => Value::Single(f32::from_le_bytes(read_array(memory, at)?)),
-            Shape::Double => Value::Double(f64::from_le_bytes(read_array(memory, at)?)),
+            Shape::Double => {
+                let number = f64::from_le_bytes(read_array(memory, at)?);
+                match place.declared {
+                    Some(as_type) => Value::Declared { number, as_type },
+                    None => Value::Double(number),
+                }
+            }
             Shape::Extended => {
                 let (value, is_rounded) = number::round_extended(read_array(memory, at)?);
                 Value::Extended { value, is_rounded }
@@ -254,7 +297,9 @@ impl Program<'_> {
                 at => Value::Pointer(at),
             },
             Shape::OpenArray => return Err(Reason::UnknownLength),
-            Shape::Class(_) => self.show_object(read_address(memory, at)?),
+            Shape::Class(declared) => {
+                self.show_object(read_address(memory, at)?, declared, part)?
+            }
             Shape::Reference(_) | Shape::Unsupported => {
                 return Err(Reason::UnsupportedType(place.ty));
             }
@@ -302,17 +347,42 @@ impl Program<'_> {
         })
     }
 
-    fn show_object(&self, at: Address) -> Value {
+    fn show_object(&self, at: Address, declared: TypeId, part: Part) -> Result<Value, Reason> {
+        let Some(object) = self.find_object(at)? else {
+            return Ok(Value::Nil);
+        };
+        Ok(match self.find_list(&object, declared) {
+            Some(list) => {
+                let list = list?;
+                Value::List {
+                    class: object.class,
+                    at,
+                    elements: self.show_elements(&list.row, part),
+                    count: list.row.count,
+                    life: list.row.life,
+                    strange: list.strange,
+                }
+            }
+            None => Value::Object {
+                class: object.class,
+                at,
+                life: object.life,
+            },
+        })
+    }
+
+    /// Nothing for `nil`.
+    fn find_object(&self, at: Address) -> Result<Option<Object>, Reason> {
         if at.0 == 0 {
-            return Value::Nil;
+            return Ok(None);
         }
         match read_class_name(self.memory, at) {
-            Some(class) => Value::Object {
+            Some(class) => Ok(Some(Object {
                 class,
                 at,
                 life: self.examine_object(at),
-            },
-            None => Value::Unknown(match heap::examine(self.memory, &self.image(), at).life {
+            })),
+            None => Err(match heap::examine(self.memory, &self.image(), at).life {
                 Life::Freed => Reason::Freed(at),
                 _ => Reason::NotAnObject(at),
             }),
@@ -412,6 +482,11 @@ fn read_integer(
 fn to_units(bytes: &[u8]) -> Vec<u16> {
     let units = bytes.as_chunks::<2>().0.iter();
     units.map(|unit| u16::from_le_bytes(*unit)).collect()
+}
+
+/// A number in front of a class.
+fn read_before(memory: &dyn Memory, class: Address, distance: u32) -> Option<Address> {
+    read_address(memory, Address(class.0.checked_sub(distance)?)).ok()
 }
 
 fn read_address(memory: &dyn Memory, at: Address) -> Result<Address, Unreadable> {

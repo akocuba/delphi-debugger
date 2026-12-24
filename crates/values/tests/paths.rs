@@ -108,10 +108,7 @@ impl Shop {
 }
 
 fn place(ty: u32) -> Place {
-    Place {
-        at: Address(ITEM),
-        ty: TypeId(ty),
-    }
+    Place::new(Address(ITEM), TypeId(ty))
 }
 
 #[test]
@@ -415,4 +412,16 @@ fn a_text_lives_as_long_as_its_block() {
     let reused = show(&heap, &|m| m.put_word(blocks[0], 0));
     let freed = Reason::Freed(Address(blocks[0] + 12));
     assert_eq!(reused, Value::Unknown(freed));
+}
+
+#[test]
+fn a_parent_is_never_larger_than_its_child() {
+    let mut shop = Shop::open("@Shop@");
+    shop.put(0x200);
+    shop.memory.put_word(ITEM, 0x200);
+    shop.memory.put_word(0x200, GOODS);
+    // Damage: the parent of a smaller class is a larger one with more fields.
+    shop.memory.put_word(GOODS - 0x100, DISCOUNT);
+    assert!(shop.walk(shop.item, "FPrice").is_ok());
+    assert!(shop.walk(shop.item, "FPercent").is_err());
 }
