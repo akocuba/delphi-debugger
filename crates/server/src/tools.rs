@@ -157,7 +157,7 @@ const TOOLS: [Tool; 12] = [
             (
                 "name",
                 "string",
-                "Zmienna albo ścieżka przez pola i elementy tablic lub list, np. Item, Item.FPrice, Self.FItems[2].FName, Table[1, knCard]. Samo FPrice znaczy w metodzie Self.FPrice. Indeks to liczba albo nazwa z wyliczenia, nie zmienna. Tylko pola, bez właściwości, wywołań i działań. Bez name: do 100 zmiennych, najpierw lokalne.",
+                "Zmienna albo ścieżka przez pola i elementy tablic lub list, np. Item, Item.FPrice, Self.FItems[2].FName, Table[1, knCard]. Samo FPrice znaczy w metodzie Self.FPrice. Wewnątrz with podaj pełną ścieżkę, np. Item.FPrice. Indeks to liczba albo nazwa z wyliczenia, nie zmienna. Tylko pola, bez właściwości, wywołań i działań. Bez name: do 100 zmiennych, najpierw lokalne.",
                 false,
             ),
             (

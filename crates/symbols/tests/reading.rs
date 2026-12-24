@@ -3,8 +3,8 @@
 
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, EXTENDED, INTEGER, Procedure, build_empty_exe};
 use symbols::{
-    FoundClasses, Inspection, LineError, Rva, Shape, StopPlace, Storage, Symbols, SymbolsError,
-    TypeId,
+    FoundClasses, Inspection, LineError, Member, Rva, Shape, StopPlace, Storage, Symbols,
+    SymbolsError, TypeId,
 };
 
 const CODE: u16 = 1;
@@ -158,16 +158,18 @@ fn lists_variables_and_hides_the_ones_from_the_compiler() {
     assert_eq!(scope.globals[0].name, "Total");
     assert_eq!(scope.globals[0].storage, Storage::Global(Rva(0x2008)));
     let shapes: Vec<_> = scope.locals.iter().map(|v| symbols.shape(v.ty)).collect();
-    let [Shape::Class(class), count, price] = shapes[..] else {
+    let [Shape::Class(ty), count, price] = shapes[..] else {
         panic!("{shapes:?}");
     };
     assert_eq!(count, INTEGER_SHAPE);
     assert_eq!(price, Shape::Currency);
-    let class = symbols.class(class).unwrap();
+    let class = symbols.class(ty).unwrap();
     assert_eq!(class.size, 20);
     let fields: Vec<_> = class.fields.iter().map(|f| (&*f.name, f.offset)).collect();
     assert_eq!(fields, [("FTotal", 8), ("FNext", 16)]);
-    assert_eq!(class.properties, ["Total"]);
+    let member = |name| symbols.find_member(ty, name);
+    assert_eq!(member("total"), Some(Member::Property));
+    assert_eq!(member("FTotal"), None);
     let base = symbols.class(class.parent.unwrap()).unwrap();
     assert_eq!((base.parent, base.size), (None, 8));
     assert_eq!(symbols.shape(base.fields[0].ty), INTEGER_SHAPE);
@@ -318,12 +320,12 @@ fn drops_the_mark_of_unit_variables() {
         let globals = scope.globals.into_iter().map(|variable| variable.name);
         globals.collect::<Vec<_>>()
     };
-    assert_eq!(
-        names(&["_Counter", "__Own", "Fixed"]),
-        ["Counter", "_Own", "Fixed"]
-    );
+    assert_eq!(names(&["_Counter", "__Own", "Fixed"]), ["Counter", "_Own"]);
     // With names of units the underscore comes from the source.
-    assert_eq!(names(&["@Basket@Counter", "_Own"]), ["Counter", "_Own"]);
+    assert_eq!(
+        names(&["@Basket@Counter", "@Basket@_Own"]),
+        ["Counter", "_Own"]
+    );
 }
 
 #[test]

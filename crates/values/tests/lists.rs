@@ -4,8 +4,8 @@
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Declared, Life, Memory, Part, PathError, Place, Program, Reason, Step, Unreadable,
-    Value,
+    Address, Declared, Doubt, Life, Memory, Miss, Part, PathError, Place, Program, Reason, Step,
+    Unreadable, Value,
 };
 
 struct Pieces<'a>(&'a MemoryPieces);
@@ -28,6 +28,7 @@ const ITEM: u32 = 0x1400;
 const GENERIC: u32 = 0x1800;
 const OWNER: u32 = 0x1c00;
 const PLAIN: u32 = 0x2000;
+const OBJECTS: u32 = 0x3000;
 const ARRAY_TYPE: u32 = 0x2400;
 const FIELD_TYPES: u32 = 0x2800;
 const CAPACITY: u32 = 4;
@@ -75,6 +76,7 @@ impl Shop {
         memory.put_class(GENERIC, UNIT, "TList<Shop.TItem>", 32, 0);
         memory.put_class(OWNER, "Shop", "TItems", 36, GENERIC);
         memory.put_class(PLAIN, "System.Classes", "TList", 20, 0);
+        memory.put_class(OBJECTS, "System.Contnrs", "TObjectList", 24, PLAIN);
         memory.put_array_type(ARRAY_TYPE, ITEM + 0x140);
         for price in [85_000, 120_000] {
             let at = shop.heap.allocate(16);
@@ -142,7 +144,7 @@ impl Shop {
         }
     }
 
-    fn walk(&self, steps: &[Step]) -> Result<(Value, Life), PathError> {
+    fn walk(&self, steps: &[Step]) -> Result<(Value, Life), Miss> {
         self.ask(|program, place| {
             let found = program.walk(place, "Items", steps)?;
             Ok((program.show(found.place), found.reached))
@@ -152,14 +154,17 @@ impl Shop {
 
 #[test]
 fn shows_objects_of_every_kind_of_list() {
-    for class in [GENERIC, OWNER, PLAIN] {
+    for class in [GENERIC, OWNER, PLAIN, OBJECTS] {
         let shop = Shop::open(class);
         assert_eq!(shop.show(), (shop.items.clone(), 2, Life::Allocated));
         let price = shop.walk(&[Step::Element("1"), Step::Field("fprice")]);
         assert_eq!(price, Ok((Value::Currency(120_000), Life::Allocated)));
         // What lies behind the last element is old.
         let behind = shop.walk(&[Step::Element("2")]);
-        assert!(matches!(behind, Err(PathError::NoElement { count: 2, .. })));
+        assert!(matches!(
+            behind.map_err(|miss| miss.why),
+            Err(PathError::NoElement { count: 2, .. })
+        ));
         // In a list of variables only the count is shown.
         let brief = shop.ask(|program, place| program.show(place));
         assert!(matches!(brief, Value::List { elements, .. } if elements.is_empty()));
@@ -168,6 +173,83 @@ fn shows_objects_of_every_kind_of_list() {
     }
     let own = Shop::open(OWNER).walk(&[Step::Field("FNote")]);
     assert_eq!(own, Ok((Value::Integer(7), Life::Allocated)));
+}
+
+/// A record may begin with the address of a class, and then it looks like an
+/// object. Nothing in memory tells them apart.
+#[test]
+fn a_list_of_anything_only_guesses_its_objects() {
+    for (class, is_expected) in [(PLAIN, true), (OBJECTS, false), (GENERIC, false)] {
+        let shop = Shop::open(class);
+        let guessed = shop.ask(|program, place| match program.show(place) {
+            Value::List { is_guessed, .. } => is_guessed,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(guessed, is_expected, "{class:x}");
+        let path = [Step::Element("0"), Step::Field("FPrice")];
+        let found = shop.ask(|program, place| program.walk(place, "Items", &path));
+        let guess = Doubt::Guessed {
+            path: "Items[0]".to_owned(),
+        };
+        let expected = if is_expected { vec![guess] } else { Vec::new() };
+        assert_eq!(found.unwrap().doubts, expected, "{class:x}");
+    }
+    // Neither a number nor a freed object without its class is an object.
+    let mut shop = Shop::open(PLAIN);
+    shop.heap.memory.put_word(shop.array, 7);
+    shop.heap.free(shop.items[1]);
+    shop.heap.memory.put_word(shop.items[1], 0);
+    let part = Part {
+        long_elements: 100,
+        ..Part::BRIEF
+    };
+    let Value::List { elements, .. } = shop.ask(|program, place| program.show_part(place, part))
+    else {
+        panic!();
+    };
+    let pointers = [7, shop.items[1]].map(|at| Value::Pointer(Address(at)));
+    assert_eq!(elements, pointers);
+}
+
+/// Another thread may stop inside a method of the list. The steps are the ones of
+/// the code in Delphi, in its order.
+#[test]
+fn a_list_in_the_middle_of_a_change_shows_what_memory_has() {
+    for class in [GENERIC, PLAIN] {
+        let open = || {
+            let shop = Shop::open(class);
+            let items = [shop.items[0], shop.items[1]];
+            (shop, items)
+        };
+        // Add writes the element first, then counts it.
+        let (mut shop, [a, b]) = open();
+        shop.heap.memory.put_word(shop.array + 8, a);
+        assert_eq!(shop.show().0, [a, b]);
+        shop.set_count(3);
+        assert_eq!(shop.show().0, [a, b, a]);
+        // Insert moves the others first, so one is there twice for a moment.
+        let (mut shop, [a, b]) = open();
+        shop.heap.memory.put_word(shop.array + 8, b);
+        shop.heap.memory.put_word(shop.array + 4, a);
+        assert_eq!(shop.show().0, [a, a]);
+        // Delete counts down first and moves the others then.
+        let (mut shop, [a, _]) = open();
+        shop.set_count(1);
+        assert_eq!(shop.show().0, [a]);
+        // A longer array is somewhere else, and the list still has the old address.
+        let (mut shop, [a, b]) = open();
+        let old = shop.array;
+        shop.heap.free(old - 8);
+        assert_eq!(shop.refuse(), Reason::FreedElements);
+        let elements: Vec<_> = [a, b, 0, 0, 0, 0, 0, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let new = shop.heap.allocate(8 + 32) + 8;
+        shop.heap.memory.put_array(new, 1, 8, &elements);
+        shop.heap.memory.put_word(shop.list + 4, new);
+        assert_eq!(shop.show(), (vec![a, b], 2, Life::Allocated));
+    }
 }
 
 #[test]
@@ -202,7 +284,7 @@ fn every_part_of_a_list_has_its_own_life() {
     let mut shop = Shop::open(GENERIC);
     shop.heap.free(shop.array - 8);
     assert_eq!(shop.refuse(), Reason::FreedElements);
-    let element = shop.walk(&[Step::Element("0")]).unwrap_err();
+    let element = shop.walk(&[Step::Element("0")]).unwrap_err().why;
     let PathError::NoArray { value, .. } = element else {
         panic!("{element:?}");
     };
@@ -219,6 +301,8 @@ fn every_part_of_a_list_has_its_own_life() {
     assert_eq!(shop.show().2, Life::Freed);
     let element = shop.walk(&[Step::Element("0")]).unwrap();
     assert_eq!(element.1, Life::Freed);
+    let behind = shop.walk(&[Step::Element("2")]).unwrap_err();
+    assert_eq!(behind.reached, Life::Freed);
 }
 
 #[test]

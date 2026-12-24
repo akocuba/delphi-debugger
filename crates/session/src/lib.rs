@@ -12,13 +12,17 @@ use std::time::{Duration, Instant};
 
 pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, Stepped, ThreadId};
 pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
-pub use look_up::{Detail, LONG_TEXT, MOST_ELEMENTS, MOST_FIELDS, NotFound, Seen};
+pub use look_up::{
+    Detail, Holder, LONG_TEXT, MOST_ELEMENTS, MOST_FIELDS, NameDoubt, NotFound, Outer, Seen,
+};
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
-pub use symbols::{CodePlace, Enumeration, ExeIdentity, LineError, Symbols, TypeId};
+pub use symbols::{
+    CodePlace, Enumeration, ExeIdentity, InClass, LineError, Member, Symbols, TypeId,
+};
 pub use values::{
-    Address, Declared, Elements, Field, Fields, Life, Memory, MissingField, PathError, Reason,
-    SameName, Text, Unreadable, Value,
+    Address, Declared, Doubt, Elements, Field, Fields, Life, Memory, Miss, MissingField, PathError,
+    Reason, Text, Unreadable, Value,
 };
 
 use exceptions::Exceptions;
@@ -114,6 +118,8 @@ pub struct Variables {
     /// Whether the call was found for certain, see [`Call::is_certain`].
     pub is_certain: bool,
     pub locals: Vec<Named>,
+    /// Typed constants from inside procedures that the code of this one uses.
+    pub constants: Vec<Named>,
     pub globals: Vec<Named>,
     pub hidden_temporaries: usize,
 }
@@ -131,6 +137,7 @@ struct OwnCall {
     place: CodePlace,
     is_certain: bool,
     frame: Option<Address>,
+    at: Rva,
     scope: Scope,
 }
 
@@ -540,6 +547,7 @@ impl<D: Debuggee> Session<D> {
         };
         Ok(Variables {
             locals: read(&own.scope.locals),
+            constants: read(&own.scope.constants),
             globals: read(&own.scope.globals),
             hidden_temporaries: own.scope.hidden_temporaries,
             place: own.place,
@@ -563,6 +571,7 @@ impl<D: Debuggee> Session<D> {
             place: (*place).clone(),
             is_certain: call.is_certain,
             frame: call.frame,
+            at: call.at,
             scope: self.symbols.scope_at(call.at).ok_or(Refused::NoSource)?,
         })
     }

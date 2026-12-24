@@ -1,10 +1,10 @@
 //! Goes through objects and reads texts from memory put together by the tests.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
-use symbols::{Symbols, TypeId};
+use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, METHOD, MemoryPieces};
+use symbols::{Member, Symbols, TypeId};
 use values::{
-    Address, Found, Life, Memory, Part, PathError, Place, Program, Reason, SameName, Step, Text,
+    Address, Doubt, Found, Life, Memory, Miss, Part, PathError, Place, Program, Reason, Step, Text,
     Unreadable, Value,
 };
 
@@ -27,6 +27,9 @@ const ITEM: u32 = 0x100;
 const ROOT: u32 = 0x1400;
 const GOODS: u32 = 0x1c00;
 const DISCOUNT: u32 = 0x1800;
+/// Kinds of members that are no types.
+const PROPERTY: u32 = METHOD - 1;
+const NOTHING: u32 = METHOD - 2;
 
 /// `TRoot`, then `TItem = class(TRoot)`, then `TDiscount = class(TItem)`.
 struct Shop {
@@ -94,7 +97,7 @@ impl Shop {
         })
     }
 
-    fn walk(&self, ty: u32, path: &str) -> Result<(Found, Value), PathError> {
+    fn walk(&self, ty: u32, path: &str) -> Result<(Found, Value), Miss> {
         let fields: Vec<_> = path.split('.').map(Step::Field).collect();
         self.ask(|program| {
             let found = program.walk(place(ty), "Item", &fields)?;
@@ -128,7 +131,7 @@ fn walks_through_fields_of_the_actual_class() {
         assert_eq!(shop.value("FNext.FNext"), Value::Nil);
         let (found, _) = shop.walk(shop.item, "fnext.fprice").unwrap();
         assert_eq!(found.path, "Item.FNext.FPrice");
-        assert_eq!((found.reached, found.also_in), (Life::Unconfirmed, vec![]));
+        assert_eq!((found.reached, found.doubts), (Life::Unconfirmed, vec![]));
     }
 }
 
@@ -140,12 +143,12 @@ fn takes_the_field_that_the_declared_class_sees() {
     for (ty, value, other) in [(shop.item, 1, "TDiscount"), (shop.discount, 2, "TItem")] {
         let (found, shown) = shop.walk(ty, "FTag").unwrap();
         assert_eq!(shown, Value::Integer(value));
-        assert_eq!(found.also_in, [same_name("Item.FTag", other, true)]);
+        assert_eq!(found.doubts, [same_name("Item.FTag", other, true)]);
     }
 }
 
-fn same_name(path: &str, class: &str, is_certain: bool) -> SameName {
-    SameName {
+fn same_name(path: &str, class: &str, is_certain: bool) -> Doubt {
+    Doubt::SameField {
         path: path.to_owned(),
         class: class.to_owned(),
         is_certain,
@@ -160,14 +163,14 @@ fn a_class_without_known_fields_may_have_the_field() {
     shop.memory.put_word(0x5010, 0x5000);
     // Then nobody knows the fields of `TDiscount`.
     shop.memory.put_word(DISCOUNT - 52, 40);
-    let also_in = |ty, path| shop.walk(ty, path).unwrap().0.also_in;
+    let list_doubts = |ty, path| shop.walk(ty, path).unwrap().0.doubts;
     let doubt = |path| same_name(path, "TDiscount", false);
-    assert_eq!(also_in(shop.discount, "FTag"), [doubt("Item.FTag")]);
+    assert_eq!(list_doubts(shop.discount, "FTag"), [doubt("Item.FTag")]);
     // The variable is a `TItem`, which has the field.
-    assert_eq!(also_in(shop.item, "FTag"), []);
+    assert_eq!(list_doubts(shop.item, "FTag"), []);
     // The type of `FNext` tells nothing about its class. A doubt stays on the way.
     let both = [doubt("Item.FNext"), doubt("Item.FNext.FTag")];
-    let found = also_in(shop.discount, "FNext.FTag");
+    let found = list_doubts(shop.discount, "FNext.FTag");
     assert_eq!(found[..1], both[..1]);
 }
 
@@ -177,15 +180,15 @@ fn a_field_below_the_declared_class_may_be_hidden_too() {
     let mut shop = Shop::open("@Shop@");
     shop.put(0x5000);
     shop.memory.put_word(ITEM, 0x5000);
-    let also_in = |shop: &Shop| shop.walk(shop.item, "FPercent").unwrap().0.also_in;
-    assert_eq!(also_in(&shop), []);
+    let list_doubts = |shop: &Shop| shop.walk(shop.item, "FPercent").unwrap().0.doubts;
+    assert_eq!(list_doubts(&shop), []);
     // Its own class has no debug information.
     const PLUGIN: u32 = 0x2400;
     shop.memory
         .put_class(PLUGIN, "Plugin", "TSale", 40, DISCOUNT);
     shop.memory.put_word(0x5000, PLUGIN);
     let expected = [same_name("Item.FPercent", "TSale", false)];
-    assert_eq!(also_in(&shop), expected);
+    assert_eq!(list_doubts(&shop), expected);
 }
 
 /// Without the unit a class of a library may share the name and the size.
@@ -260,18 +263,18 @@ fn says_why_a_path_ends() {
     let mut shop = Shop::open("@Shop@");
     shop.put(0x5000);
     shop.memory.put_word(ITEM, 0x5000);
-    let missing = |path| match shop.walk(shop.item, path) {
+    let missing = |path| match shop.walk(shop.item, path).map_err(|miss| miss.why) {
         Err(PathError::NoField(missing)) => *missing,
         other => panic!("{other:?}"),
     };
     let price = missing("price");
-    assert!(price.is_property);
+    assert_eq!(price.member, Some(Member::Property));
     assert_eq!(price.similar.as_deref(), Some("FPrice"));
     assert_eq!((&*price.class, price.unknown.len()), ("TDiscount", 0));
     let other = missing("Nothing");
-    assert_eq!((other.is_property, other.similar), (false, None));
+    assert_eq!((other.member, other.similar), (None, None));
 
-    let stopped = |path| match shop.walk(shop.item, path) {
+    let stopped = |path| match shop.walk(shop.item, path).map_err(|miss| miss.why) {
         Err(PathError::NoObject { before, value, .. }) => (before, *value),
         other => panic!("{other:?}"),
     };
@@ -285,7 +288,7 @@ fn says_why_a_path_ends() {
 /// A wrong class would give wrong values that look right.
 #[test]
 fn fields_of_another_class_are_not_taken() {
-    let unknown = |shop: &Shop| match shop.walk(shop.item, "FPercent") {
+    let unknown = |shop: &Shop| match shop.walk(shop.item, "FPercent").map_err(|miss| miss.why) {
         Err(PathError::NoField(missing)) => missing.unknown,
         other => panic!("{other:?}"),
     };
@@ -395,6 +398,81 @@ fn a_value_is_as_doubtful_as_the_way_to_it() {
     assert_eq!(reached("FNext.FPrice"), Life::Freed);
     // The last object is alive, but only a freed one leads to it.
     assert_eq!(reached("FNext.FNext.FPrice"), Life::Freed);
+    // Why there is no value is read from the same memory.
+    let missed = |path| shop.walk(shop.item, path).unwrap_err().reached;
+    assert_eq!(missed("Nothing"), Life::Allocated);
+    assert_eq!(missed("FNext.Nothing"), Life::Freed);
+    assert_eq!(missed("FNext.FNext.FNext.FPrice"), Life::Freed);
+    let path = [Step::Field("FNext"), Step::Element("0")];
+    let element = shop.ask(|program| program.walk(place(shop.item), "Item", &path));
+    assert_eq!(element.unwrap_err().reached, Life::Freed);
+}
+
+/// Every class has its own meaning of `Tag`: a field, a property or a method.
+#[test]
+fn a_property_or_a_method_hides_a_field_of_an_ancestor() {
+    const FIELD: u32 = INTEGER;
+    let ask = |kinds: [u32; 3], declared: usize| {
+        let mut info = DebugInfo::new("Shop.pas");
+        let property = info.property(INTEGER);
+        let mut classes: Vec<u32> = Vec::new();
+        for (kind, (name, size)) in kinds.into_iter().zip([("TA", 8), ("TB", 12), ("TC", 16)]) {
+            let ty = if kind == PROPERTY { property } else { kind };
+            let fields = [("Tag", size - 4, ty)];
+            let fields = if kind == NOTHING { &[][..] } else { &fields };
+            let parent = classes.last().copied();
+            classes.push(info.class_with(&format!("@Shop@{name}"), parent, size, fields));
+        }
+        info.line(1, 0, 1);
+        let symbols = Symbols::read(info.build_exe()).unwrap();
+        let mut memory = MemoryPieces::default();
+        memory.put_class(ROOT, "Shop", "TA", 12, 0);
+        memory.put_class(GOODS, "Shop", "TB", 16, ROOT);
+        memory.put_class(DISCOUNT, "Shop", "TC", 20, GOODS);
+        for (at, word) in [(ITEM, 0x5000), (0x5000, DISCOUNT), (0x5004, 1)] {
+            memory.put_word(at, word);
+        }
+        memory.put_word(0x5008, 2);
+        memory.put_word(0x500c, 3);
+        let program = Program {
+            memory: &Pieces(memory),
+            symbols: &symbols,
+            base: Address(0),
+            frame: None,
+        };
+        let found = program.walk(place(classes[declared]), "Item", &[Step::Field("tag")]);
+        let found = found.map_err(|miss| miss.why)?;
+        let hidden = found.doubts.into_iter().filter_map(|doubt| match doubt {
+            Doubt::Hidden { class, member, .. } => Some((class, member)),
+            _ => None,
+        });
+        Ok::<_, PathError>((program.show(found.place), hidden.collect::<Vec<_>>()))
+    };
+    let hidden =
+        |value, class: &str, member| Ok((Value::Integer(value), vec![(class.to_owned(), member)]));
+    let plain = |value| Ok((Value::Integer(value), Vec::new()));
+    let (property, method) = (Member::Property, Member::Method);
+    assert_eq!(
+        ask([FIELD, PROPERTY, NOTHING], 2),
+        hidden(1, "TB", property)
+    );
+    assert_eq!(ask([FIELD, NOTHING, METHOD], 2), hidden(1, "TC", method));
+    // The closest one decides.
+    assert_eq!(ask([FIELD, METHOD, PROPERTY], 2), hidden(1, "TC", property));
+    assert_eq!(ask([FIELD, METHOD, PROPERTY], 1), hidden(1, "TB", method));
+    // The declared class does not see what its descendants add.
+    assert_eq!(ask([FIELD, PROPERTY, NOTHING], 0), plain(1));
+    assert_eq!(ask([PROPERTY, FIELD, NOTHING], 1), plain(2));
+    // It sees the property, only the value has the field.
+    assert_eq!(
+        ask([PROPERTY, FIELD, NOTHING], 0),
+        hidden(2, "TA", property)
+    );
+    let missing = ask([METHOD, NOTHING, NOTHING], 2);
+    let Err(PathError::NoField(missing)) = missing else {
+        panic!("{missing:?}");
+    };
+    assert_eq!(missing.member, Some(method));
 }
 
 #[test]

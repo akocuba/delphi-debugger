@@ -5,7 +5,7 @@
 
 use symbols::{ClassInfo, FieldInfo, FoundClasses, Shape, TypeId};
 
-use crate::array::Row;
+use crate::array::{Holds, Row};
 use crate::declared::{CLASS, read_element, read_unit};
 use crate::object::{Level, Object, has_size};
 use crate::{Address, Life, Place, Program, Reason, read_address, read_class_name};
@@ -16,6 +16,9 @@ const GENERIC_NAME: &str = "TList<";
 const ANY_GENERIC_NAME: &str = "TList<>";
 const PLAIN_UNIT: &str = "System.Classes";
 const PLAIN_NAME: &str = "TList";
+/// A plain list that takes only objects.
+const OBJECTS_UNIT: &str = "System.Contnrs";
+const OBJECTS_NAME: &str = "TObjectList";
 const POINTER: TypeId = TypeId(0x403);
 const POINTER_SIZE: u32 = 4;
 
@@ -31,6 +34,7 @@ struct Parts {
     count: Address,
     /// A description of the array. A plain list has none.
     description: Option<Address>,
+    holds: Holds,
 }
 
 impl Program<'_> {
@@ -68,10 +72,16 @@ impl Program<'_> {
             ))
         };
         if is_plain(&list) {
+            let is_of_objects =
+                |level: &Level| level.unit == OBJECTS_UNIT && level.name == OBJECTS_NAME;
             return Some(Parts {
                 items: find(&fields, object, "FList")?.at,
                 count: find(&fields, object, "FCount")?.at,
                 description: None,
+                holds: match levels.iter().any(is_of_objects) {
+                    true => Holds::Objects,
+                    false => Holds::Anything,
+                },
             });
         }
         let helper = find(&fields, object, "FListHelper")?;
@@ -80,6 +90,7 @@ impl Program<'_> {
             items: find(&inner, helper.at, "FItems")?.at,
             count: find(&inner, helper.at, "FCount")?.at,
             description: Some(find(&inner, helper.at, "FTypeInfo")?.at),
+            holds: Holds::Declared,
         })
     }
 
@@ -143,7 +154,7 @@ impl Program<'_> {
                 low: 0,
                 count,
                 life: object.life.max(life),
-                holds_anything: parts.description.is_none(),
+                holds: parts.holds,
             },
             strange,
         })

@@ -12,6 +12,8 @@ mod memory;
 mod sample;
 mod types;
 
+pub use types::METHOD;
+
 pub use build::{sample_client, sample_exe};
 pub use heap::DelphiHeap;
 pub use memory::MemoryPieces;
@@ -34,6 +36,11 @@ pub struct DebugInfo {
     /// follows the frame.
     frames: Vec<(u32, Vec<u8>)>,
 }
+
+/// Before the first symbol.
+const SIGNATURE: u32 = 4;
+/// Where a program from [`DebugInfo::build_exe`] expects to be loaded.
+const IMAGE_BASE: u32 = 0x40_0000;
 
 pub struct Procedure<'a> {
     pub name: &'a str,
@@ -63,11 +70,14 @@ impl DebugInfo {
         info
     }
 
-    pub fn procedure(&mut self, procedure: &Procedure) {
+    /// Returns the place of its record for [`Self::nested_procedure`].
+    pub fn procedure(&mut self, procedure: &Procedure) -> u32 {
+        let place = u32::try_from(self.symbols.len()).unwrap_or(u32::MAX);
         if procedure.section == 1 && procedure.frame_start > 0 {
             self.frames.push((procedure.distance, Vec::new()));
         }
         self.procedure_without_frame(procedure);
+        place + SIGNATURE
     }
 
     /// A procedure of a type made by [`Self::routine`]. The code follows the
@@ -77,13 +87,12 @@ impl DebugInfo {
         self.add_procedure(procedure, ty);
     }
 
-    /// A procedure inside another one.
-    pub fn nested_procedure(&mut self, procedure: &Procedure) {
-        self.procedure(procedure);
-        // Before the end of the procedure.
-        self.symbols.truncate(self.symbols.len() - 4);
-        self.symbol(0x230, &8_u32.to_le_bytes());
-        self.symbol(0x006, &[]);
+    /// A procedure inside the one whose record stands at `outer`.
+    pub fn nested_procedure(&mut self, procedure: &Procedure, outer: u32) -> u32 {
+        let place = self.procedure(procedure) - SIGNATURE;
+        let link = usize::try_from(place).unwrap_or(usize::MAX) + 4;
+        self.symbols[link..link + 4].copy_from_slice(&outer.to_le_bytes());
+        place + SIGNATURE
     }
 
     /// Optimized code keeps the numbers of the frame in the debug information
@@ -129,6 +138,11 @@ impl DebugInfo {
         }
         exe.extend(self.build());
         exe
+    }
+
+    /// The address that code uses for a place in the data section.
+    pub fn address_of_data(distance: u32) -> [u8; 4] {
+        (IMAGE_BASE + 0x2000 + distance).to_le_bytes()
     }
 
     pub fn global(&mut self, name: &str, section: u16, distance: u32, ty: u32) {
@@ -270,6 +284,7 @@ pub fn build_empty_exe() -> Vec<u8> {
     put32(&mut exe, 0x48, 1_600_000_000);
     put16(&mut exe, 0x54, 0xe0);
     put16(&mut exe, 0x58, 0x10b);
+    put32(&mut exe, 0x40 + 52, IMAGE_BASE);
     put32(&mut exe, 0x40 + 80, 0x3000);
     for (at, name, rva, start) in [
         (0x138, b".text", 0x1000, 0x200),

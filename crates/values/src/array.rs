@@ -25,8 +25,17 @@ pub(crate) struct Row {
     pub low: i32,
     pub count: u32,
     pub life: Life,
-    /// The type of the elements does not say what they are.
-    pub holds_anything: bool,
+    pub holds: Holds,
+}
+
+/// What the elements are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holds {
+    /// What their type says.
+    Declared,
+    /// Objects, though the type does not say so.
+    Objects,
+    Anything,
 }
 
 /// A dynamic array whose header makes sense.
@@ -62,7 +71,7 @@ impl Program<'_> {
     }
 
     pub(crate) fn show_elements(&self, row: &Row, part: Part) -> Vec<Value> {
-        let is_long = row.holds_anything
+        let is_long = row.holds != Holds::Declared
             || matches!(
                 self.symbols.shape(row.element),
                 Shape::Class(_)
@@ -90,9 +99,9 @@ impl Program<'_> {
     /// Nothing when the row has no element with this number.
     pub(crate) fn find_element(&self, row: &Row, index: i64) -> Option<Result<Place, Reason>> {
         let found = row.find(index)?;
-        Some(found.map(|place| match row.holds_anything {
-            true => self.recognize(place),
-            false => place,
+        Some(found.map(|place| match row.holds {
+            Holds::Objects | Holds::Anything => self.recognize(place),
+            Holds::Declared => place,
         }))
     }
 
@@ -113,7 +122,7 @@ impl Program<'_> {
                 low,
                 count,
                 life: Life::Allocated,
-                holds_anything: false,
+                holds: Holds::Declared,
             })),
             Shape::DynamicArray { element } => {
                 let at = read_address(self.memory, place.at)?;
@@ -157,7 +166,7 @@ impl Program<'_> {
             low: 0,
             count: array.count,
             life: array.life,
-            holds_anything: false,
+            holds: Holds::Declared,
         })
     }
 

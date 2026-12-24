@@ -2,6 +2,9 @@
 
 use crate::{DebugInfo, count, record, words};
 
+/// Stands for the type of a member that is a method.
+pub const METHOD: u32 = u32::MAX;
+
 impl DebugInfo {
     /// Adds a class without fields and returns the type of a variable that
     /// refers to it.
@@ -47,6 +50,11 @@ impl DebugInfo {
             members.extend([3, 0, 0, 0, 0xf2, 0xf1]);
         }
         for (name, offset, ty) in fields {
+            if *ty == METHOD {
+                members.extend([0x08, 0x04, 1, 0, 0, 0, 0, 0]);
+                members.extend(self.name(name).to_le_bytes());
+                continue;
+            }
             let ty = if *ty == 0 { pointer } else { *ty };
             members.extend(0x406_u16.to_le_bytes());
             members.extend(ty.to_le_bytes());

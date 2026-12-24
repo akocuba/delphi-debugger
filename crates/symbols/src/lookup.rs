@@ -1,12 +1,16 @@
 //! Questions about lines, addresses and variables.
 
+use std::borrow::Borrow;
 use std::ops::RangeInclusive;
 
 use crate::bytes::Bytes;
 use crate::names::{is_temporary, make_readable};
 use crate::td32::{Line, Procedure, Variable};
-use crate::{ClassInfo, Enumeration, Passing, Rva, Shape, Storage, Symbols, TypeId};
+use crate::{ClassInfo, Enumeration, Member, Passing, Rva, Shape, Storage, Symbols, TypeId};
 
+/// More only in a damaged file.
+const MOST_ANCESTORS: usize = 64;
+const MOST_DIMENSIONS: usize = 16;
 /// `push ebp; mov ebp, esp`
 const BUILD_FRAME: [u8; 3] = [0x55, 0x8b, 0xec];
 /// How much code at the start of a procedure may deal with its parameters.
@@ -71,11 +75,35 @@ pub struct Scope {
     /// Local variables cannot be read then.
     pub frame_ready: bool,
     pub locals: Vec<VariableInfo>,
+    /// Typed constants from inside a procedure whose address stands in the code of
+    /// this one. The debug information does not say where they belong.
+    pub constants: Vec<VariableInfo>,
     /// Variables of the unit the procedure belongs to.
     pub globals: Vec<VariableInfo>,
     pub hidden_temporaries: usize,
-    /// The procedure stands inside another one, whose variables it can use too.
-    pub is_nested: bool,
+    /// The start of the procedure this one stands inside. It can use the variables
+    /// of that one too. No scope is there when the file is damaged.
+    pub outer: Option<Rva>,
+}
+
+/// What a name means in a class or its ancestors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InClass {
+    Field,
+    /// A property or a method, and the class that has it.
+    Member(String, Member),
+    Nothing,
+    /// Some of the classes cannot be read.
+    Unknown,
+}
+
+/// A typed constant from inside a procedure of the unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InnerConstant {
+    pub variable: VariableInfo,
+    /// Procedures with its address in their code. Without any it may belong to
+    /// each procedure of the unit.
+    pub users: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +188,7 @@ impl Symbols {
         let procedure = self.procedure_at(at)?;
         let line = self.line_at(procedure, at)?;
         Some(CodePlace {
-            procedure: make_readable(&self.tables.name(procedure.name, Bytes::new(&self.image))),
+            procedure: self.name_procedure(procedure),
             file: self.tables.files.get(line.file)?.clone(),
             line: line.number,
         })
@@ -169,7 +197,7 @@ impl Symbols {
     pub fn describe_procedure(&self, at: Rva) -> Option<ProcedureInfo> {
         let procedure = self.procedure_at(at)?;
         Some(ProcedureInfo {
-            name: make_readable(&self.tables.name(procedure.name, Bytes::new(&self.image))),
+            name: self.name_procedure(procedure),
             start: procedure.start,
             builds_frame: self.starts_with(procedure.start, &BUILD_FRAME),
         })
@@ -189,22 +217,105 @@ impl Symbols {
         let distance = at.0.checked_sub(procedure.start.0)?;
         let globals = self.tables.globals.iter();
         let globals = globals.filter(|variable| variable.module == procedure.module);
-        let globals: Vec<_> = globals.copied().collect();
+        let (globals, constants): (Vec<_>, Vec<_>) =
+            globals.partition(|variable| self.belongs_to_unit(variable));
         let (locals, hidden_locals) = self.describe(&procedure.variables, short_name, |index| {
             self.find_passing(procedure, index)
         });
-        let name_global = match self.tables.has_units {
-            true => short_name,
-            false => short_global_name,
-        };
-        let (globals, hidden_globals) = self.describe(&globals, name_global, |_| Passing::Direct);
+        let constants = constants.into_iter();
+        let used: Vec<_> = constants.filter(|own| self.uses(procedure, own)).collect();
+        let (globals, hidden_globals) =
+            self.describe(&globals, short_global_name, |_| Passing::Direct);
         Some(Scope {
             frame_ready: self.has_frame(procedure, distance),
             locals,
+            constants: self.describe(&used, short_name, |_| Passing::Direct).0,
             globals,
             hidden_temporaries: hidden_locals.saturating_add(hidden_globals),
-            is_nested: procedure.is_nested,
+            outer: procedure.outer,
         })
+    }
+
+    /// Constants with this name inside procedures of the same unit, except those
+    /// that the procedure at `at` uses itself.
+    pub fn find_inner_constants(&self, at: Rva, name: &str) -> Vec<InnerConstant> {
+        let Some(own) = self.procedure_at(at) else {
+            return Vec::new();
+        };
+        let wanted = name.to_lowercase();
+        let is_wanted = |variable: &&Variable| {
+            let name = self.tables.name(variable.name, Bytes::new(&self.image));
+            variable.module == own.module
+                && !self.belongs_to_unit(variable)
+                && short_name(&name).to_lowercase() == wanted
+                && !self.uses(own, variable)
+        };
+        let found = self.tables.globals.iter().filter(is_wanted);
+        let describe = |variable: &Variable| {
+            let mut described = self
+                .describe(&[variable], short_name, |_| Passing::Direct)
+                .0;
+            let procedures = self.tables.procedures.iter();
+            let users = procedures.filter(|p| p.module == own.module && self.uses(p, variable));
+            Some(InnerConstant {
+                variable: described.pop()?,
+                users: users.map(|user| self.name_procedure(user)).collect(),
+            })
+        };
+        found.filter_map(describe).collect()
+    }
+
+    /// The compiler marks a variable of a unit with the name of the unit or with
+    /// `_`. A constant inside a procedure has no mark.
+    fn belongs_to_unit(&self, variable: &Variable) -> bool {
+        let mark = if self.tables.has_units { '@' } else { '_' };
+        let name = self.tables.name(variable.name, Bytes::new(&self.image));
+        name.starts_with(mark)
+    }
+
+    /// Whether the address of the variable stands in the code of the procedure.
+    fn uses(&self, procedure: &Procedure, variable: &Variable) -> bool {
+        let Storage::Global(at) = variable.storage else {
+            return false;
+        };
+        // Code counts elements from the number 0, also when the first one is
+        // number 1.
+        let before = self.measure_missing_elements(variable.ty);
+        let first = self.headers.image_base.wrapping_add(at.0);
+        let first = first.wrapping_sub(before);
+        let size = self.size(variable.ty).unwrap_or(1).max(1);
+        let size = size.saturating_add(before);
+        let code = self.code_from(procedure.start);
+        let length = usize::try_from(procedure.length).unwrap_or(code.len());
+        let code = code.get(..length).unwrap_or(code);
+        code.windows(4).any(|word| {
+            let word = word.try_into().map(u32::from_le_bytes).unwrap_or_default();
+            word.checked_sub(first).is_some_and(|inside| inside < size)
+        })
+    }
+
+    /// How far before an array its element number 0 would be.
+    fn measure_missing_elements(&self, mut ty: TypeId) -> u32 {
+        let mut distance = 0_u32;
+        for _ in 0..MOST_DIMENSIONS {
+            let Shape::Array {
+                element,
+                low,
+                stride,
+                ..
+            } = self.shape(ty)
+            else {
+                break;
+            };
+            let low = u32::try_from(low).unwrap_or(0);
+            distance = distance.saturating_add(low.saturating_mul(stride));
+            ty = element;
+        }
+        distance
+    }
+
+    fn name_procedure(&self, procedure: &Procedure) -> String {
+        make_readable(&self.tables.name(procedure.name, Bytes::new(&self.image)))
     }
 
     pub fn shape(&self, ty: TypeId) -> Shape {
@@ -248,6 +359,36 @@ impl Symbols {
     /// Nothing when the type is no class or its fields cannot be read.
     pub fn class(&self, ty: TypeId) -> Option<ClassInfo> {
         self.tables.class(ty, Bytes::new(&self.image))
+    }
+
+    /// What the source means by this name inside a method of the class.
+    pub fn find_in_class(&self, ty: TypeId, name: &str) -> InClass {
+        let wanted = name.to_lowercase();
+        let mut next = Some(ty);
+        for _ in 0..MOST_ANCESTORS {
+            let Some(ty) = next else {
+                return InClass::Nothing;
+            };
+            let Some(info) = self.class(ty) else {
+                return InClass::Unknown;
+            };
+            if info.fields.iter().any(|f| f.name.to_lowercase() == wanted) {
+                return InClass::Field;
+            }
+            if let Some(member) = self.find_member(ty, name) {
+                let class = self.type_name(ty).unwrap_or_default();
+                return InClass::Member(class, member);
+            }
+            next = info.parent;
+        }
+        InClass::Unknown
+    }
+
+    /// Whether the name means something in the class itself that is no field.
+    /// Ancestors are not asked.
+    pub fn find_member(&self, ty: TypeId, name: &str) -> Option<Member> {
+        let file = Bytes::new(&self.image);
+        self.tables.find_member(ty, name, file)
     }
 
     /// Every class with this name. The compiler writes the unit into the name of a
@@ -331,11 +472,12 @@ impl Symbols {
 
     fn describe(
         &self,
-        variables: &[Variable],
+        variables: &[impl Borrow<Variable>],
         shorten: impl Fn(&str) -> String,
         find_passing: impl Fn(usize) -> Passing,
     ) -> (Vec<VariableInfo>, usize) {
         let named = variables.iter().enumerate().map(|(index, variable)| {
+            let variable = variable.borrow();
             let stored = self.tables.name(variable.name, Bytes::new(&self.image));
             VariableInfo {
                 name: shorten(&stored),

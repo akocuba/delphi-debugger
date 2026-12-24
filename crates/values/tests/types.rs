@@ -4,8 +4,8 @@
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, EXTENDED, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Elements, Life, Memory, Part, PathError, Place, Program, Reason, Step, Unreadable,
-    Value,
+    Address, Elements, Life, Memory, Miss, Part, PathError, Place, Program, Reason, Step,
+    Unreadable, Value,
 };
 
 const AT: u32 = 0x100;
@@ -64,7 +64,7 @@ impl Shown {
         self.value()
     }
 
-    fn walk(&self, steps: &[Step]) -> Result<Value, PathError> {
+    fn walk(&self, steps: &[Step]) -> Result<Value, Miss> {
         self.ask(|program, place| {
             let found = program.walk(place, "It", steps)?;
             Ok(program.show(found.place))
@@ -201,7 +201,8 @@ fn reads_records_in_place() {
     assert_eq!(order.value(), expected);
     let path = [Step::Field("price"), Step::Field("SUM")];
     assert_eq!(order.walk(&path), Ok(Value::Currency(123_400)));
-    let Err(PathError::NoField(missing)) = order.walk(&[Step::Field("Name")]) else {
+    let missing = order.walk(&[Step::Field("Name")]).unwrap_err();
+    let PathError::NoField(missing) = missing.why else {
         panic!();
     };
     assert_eq!(
@@ -236,11 +237,14 @@ fn an_element_has_the_number_from_the_source() {
             low: 2,
             count: 3,
         };
-        assert_eq!(pick(&["1", index]), Err(expected), "{index}");
+        assert_eq!(pick(&["1", index]), Err(expected.into()), "{index}");
     }
     let deeper = pick(&["1", "2", "0"]);
     assert!(
-        matches!(deeper, Err(PathError::NoArray { .. })),
+        matches!(
+            deeper.as_ref().map_err(|miss| &miss.why),
+            Err(PathError::NoArray { .. })
+        ),
         "{deeper:?}"
     );
 }
@@ -314,9 +318,9 @@ fn elements_need_a_proof_of_their_size() {
         };
         assert_eq!(shown, count);
         let first = array.walk(&[Step::Element("0")]);
-        let is_unclear = |error: &PathError| {
+        let is_unclear = |miss: &Miss| {
             let reason = Value::Unknown(Reason::UnclearElements);
-            matches!(error, PathError::NoArray { value, .. } if **value == reason)
+            matches!(&miss.why, PathError::NoArray { value, .. } if **value == reason)
         };
         assert!(first.as_ref().err().is_none_or(is_unclear), "{first:?}");
         (elements.len(), first.is_ok())
@@ -368,6 +372,28 @@ fn reads_texts_of_bytes() {
     // Only ASCII is the same everywhere.
     assert_eq!(ask(852, b"Za\xbe"), expect("Za\u{fffd}", 3));
     assert_eq!(ask(1200, b"Za"), expect("?", 0));
+    // The bytes have no encoding.
+    assert_eq!(ask(65535, b"Za\xbf"), expect("Za\u{fffd}", 3));
+    // In Japanese 0x5c may be the second half of a character. Behind the first
+    // strange one nobody knows where characters begin.
+    assert_eq!(ask(932, b"Cena 12"), expect("Cena 12", 7));
+    assert_eq!(
+        ask(932, b"A\x83\x5cB"),
+        expect("A\u{fffd}\u{fffd}\u{fffd}", 4)
+    );
+    // Letters are elsewhere, or a sign begins something else.
+    for encoding in [37, 20924, 21025, 65000] {
+        assert_eq!(ask(encoding, b"A+"), expect("\u{fffd}\u{fffd}", 2));
+    }
+    let mut middle = show(DebugInfo::ansi_text);
+    middle.memory.put_word(AT, 0x210);
+    middle.memory.put_ansi_text(0x210, 932, b"\x83\x5cB");
+    let part = Part {
+        from: 1,
+        ..Part::BRIEF
+    };
+    let shown = middle.ask(|program, place| program.show_part(place, part));
+    assert!(matches!(shown, Value::Text(text) if text.units == [0xfffd; 2]));
 }
 
 struct Dice(u64);

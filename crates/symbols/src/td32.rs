@@ -12,7 +12,8 @@ use std::ops::Range;
 use crate::bytes::{Bytes, offset, to_size};
 use crate::pe::Headers;
 use crate::{
-    ClassInfo, Damage, DebugInfoCounts, FieldInfo, Rva, Shape, Storage, SymbolsError, TypeId,
+    ClassInfo, Damage, DebugInfoCounts, FieldInfo, Member, Rva, Shape, Storage, SymbolsError,
+    TypeId,
 };
 use types::{CLASS_RECORD, RECORD_RECORD};
 
@@ -36,13 +37,11 @@ const GLOBAL_DATA: u16 = 0x0202;
 const LOCAL_PROCEDURE: u16 = 0x0204;
 const GLOBAL_PROCEDURE: u16 = 0x0205;
 const BLOCK: u16 = 0x0207;
-/// Where a procedure keeps the frame of the one it stands in.
-const OUTER_FRAME: u16 = 0x0230;
 const REGISTER_RANGE: u16 = 0x0211;
 const REGISTER_RANGE_PART: usize = 10;
 /// Known records that carry nothing a debugger needs.
-const IGNORED: [u16; 8] = [
-    0x0001, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0000,
+const IGNORED: [u16; 9] = [
+    0x0001, 0x0005, 0x0024, 0x0025, 0x0026, 0x0027, 0x0208, 0x0230, 0x0000,
 ];
 
 #[derive(Debug, Default)]
@@ -84,6 +83,7 @@ struct Members {
     parent: Option<TypeId>,
     fields: Vec<Field>,
     properties: Vec<NameId>,
+    methods: Vec<NameId>,
 }
 
 #[derive(Debug)]
@@ -106,7 +106,9 @@ pub(crate) struct Procedure {
     pub name: NameId,
     pub ty: TypeId,
     pub variables: Vec<Variable>,
-    pub is_nested: bool,
+    /// The start of the procedure it stands in. No procedure begins there when
+    /// the file is damaged.
+    pub outer: Option<Rva>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -311,6 +313,10 @@ impl Reader<'_> {
         // Procedures and blocks around the current record. A block belongs to
         // the procedure outside it.
         let mut open: Vec<Option<usize>> = Vec::new();
+        let first = self.tables.procedures.len();
+        // Where the record of a procedure stands in this table, and the outer one.
+        let mut starts: HashMap<u32, Rva> = HashMap::new();
+        let mut outer = Vec::new();
         while offset(at, 1, 4)? <= entry.end {
             let length = usize::from(self.file.u16(at)?);
             if length < 2 {
@@ -327,6 +333,10 @@ impl Reader<'_> {
             match self.file.u16(offset(at, 1, 2)?)? {
                 LOCAL_PROCEDURE | GLOBAL_PROCEDURE => {
                     let procedure = self.read_procedure(data, entry.module)?;
+                    if let Ok(place) = u32::try_from(at.saturating_sub(entry.start)) {
+                        starts.insert(place, procedure.start);
+                    }
+                    outer.push(self.file.u32(data)?);
                     open.push(Some(self.tables.procedures.len()));
                     self.tables.procedures.push(procedure);
                 }
@@ -348,12 +358,6 @@ impl Reader<'_> {
                         self.read_variable(data, 8, 12, Storage::Global(rva), entry.module)?;
                     self.tables.globals.push(variable);
                 }
-                OUTER_FRAME => {
-                    let owner = open.last().copied().flatten();
-                    if let Some(owner) = owner.and_then(|at| self.tables.procedures.get_mut(at)) {
-                        owner.is_nested = true;
-                    }
-                }
                 TYPE_OF_MODULE => {
                     if let Shape::Class(class) = self.tables.shape(TypeId(self.file.u32(data)?)) {
                         let modules = self.tables.class_modules.entry(class).or_default();
@@ -365,6 +369,11 @@ impl Reader<'_> {
                 _ => self.tables.skipped_records = self.tables.skipped_records.saturating_add(1),
             }
             at = next;
+        }
+        let own = self.tables.procedures.iter_mut().skip(first);
+        for (procedure, outer) in own.zip(outer) {
+            let start = starts.get(&outer).copied().unwrap_or(Rva(u32::MAX));
+            procedure.outer = (outer != 0).then_some(start);
         }
         Ok(())
     }
@@ -396,7 +405,7 @@ impl Reader<'_> {
             // Number 0 for library code. A wrong number tells nothing later.
             ty: TypeId(self.file.u32(offset(data, 1, 32)?)?),
             variables: Vec::new(),
-            is_nested: false,
+            outer: None,
         })
     }
 
@@ -570,13 +579,25 @@ impl Tables {
         // A property that reads a part of a record adds a copy of that part. Its
         // name is a zero and whatever was in the memory of the compiler.
         let fields = fields.filter(|field| !field.name.starts_with('\0'));
-        let properties = members.properties.iter();
         Some(ClassInfo {
             parent: members.parent,
             size: u32::from(class.size),
             fields: fields.collect(),
-            properties: properties.map(|name| self.name(*name, file)).collect(),
         })
+    }
+
+    pub fn find_member(&self, ty: TypeId, wanted: &str, file: Bytes) -> Option<Member> {
+        let members = self.classes.get(&ty)?.members.as_ref()?;
+        let wanted = wanted.to_lowercase();
+        let has = |names: &[NameId]| {
+            let mut names = names.iter().map(|name| self.name(*name, file));
+            names.any(|name| name.to_lowercase() == wanted)
+        };
+        match (has(&members.properties), has(&members.methods)) {
+            (true, _) => Some(Member::Property),
+            (_, true) => Some(Member::Method),
+            _ => None,
+        }
     }
 
     pub fn find_classes(&self, name: &str) -> &[TypeId] {

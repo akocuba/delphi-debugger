@@ -1,5 +1,7 @@
 //! Texts of both kinds. Every number before the characters has to make sense.
 
+use std::ops::RangeInclusive;
+
 use crate::{Address, Life, Part, Program, Reason, Value, heap, read_array, to_units};
 
 /// Before the first character of a text: its encoding, the size of a character,
@@ -8,6 +10,25 @@ const TEXT_HEADER: u32 = 12;
 const UTF_16: u16 = 1200;
 const UTF_8: u16 = 65001;
 const POLISH: u16 = 1250;
+/// Every byte is one character, and the ones below 0x80 are ASCII. Number 0 and
+/// 65535 stand for bytes without an encoding.
+const EXTENDED_ASCII: [RangeInclusive<u16>; 13] = [
+    0..=0,
+    437..=437,
+    737..=775,
+    850..=858,
+    860..=863,
+    865..=869,
+    874..=874,
+    1250..=1258,
+    20127..=20127,
+    20866..=20866,
+    21866..=21866,
+    28591..=28605,
+    65535..=65535,
+];
+/// Here the second byte of a character may look like a letter.
+const DOUBLE_BYTES: [u16; 4] = [932, 936, 949, 950];
 const UNKNOWN_CHARACTER: char = char::REPLACEMENT_CHARACTER;
 
 /// A part of a text. Lengths count what `Length` in Delphi does: UTF-16 units,
@@ -79,7 +100,7 @@ impl Program<'_> {
         self.memory.read(Address(at.0 + size * first), &mut bytes)?;
         Ok(Value::Text(Text {
             units: match is_ansi {
-                true => decode(&bytes, encoding).encode_utf16().collect(),
+                true => decode(&bytes, encoding, first > 0).encode_utf16().collect(),
                 false => to_units(&bytes),
             },
             code_page: is_ansi.then_some(encoding),
@@ -99,11 +120,19 @@ impl Program<'_> {
     }
 }
 
-fn decode(bytes: &[u8], encoding: u16) -> String {
+/// A part may begin inside a character.
+fn decode(bytes: &[u8], encoding: u16, is_part: bool) -> String {
     if encoding == UTF_8 {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    let decode = |byte: &u8| match (byte.checked_sub(0x80), encoding) {
+    let is_extended = EXTENDED_ASCII.iter().any(|own| own.contains(&encoding));
+    let readable = match DOUBLE_BYTES.contains(&encoding) && !is_part {
+        _ if is_extended => bytes.len(),
+        true => bytes.iter().take_while(|byte| byte.is_ascii()).count(),
+        false => 0,
+    };
+    let decode = |(index, byte): (usize, &u8)| match (byte.checked_sub(0x80), encoding) {
+        _ if index >= readable => UNKNOWN_CHARACTER,
         (None, _) => char::from(*byte),
         (Some(index), POLISH) => POLISH_CHARACTERS
             .get(usize::from(index))
@@ -111,7 +140,7 @@ fn decode(bytes: &[u8], encoding: u16) -> String {
             .unwrap_or(UNKNOWN_CHARACTER),
         _ => UNKNOWN_CHARACTER,
     };
-    bytes.iter().map(decode).collect()
+    bytes.iter().enumerate().map(decode).collect()
 }
 
 /// Windows-1250 from 0x80 on.

@@ -1,8 +1,8 @@
 //! Types with parts, and parameters that may be an address.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use fixtures::{CURRENCY, DebugInfo, INTEGER, Procedure};
-use symbols::{Passing, Rva, Shape, Symbols, TypeId};
+use fixtures::{CURRENCY, DebugInfo, INTEGER, METHOD, Procedure};
+use symbols::{InClass, Member, Passing, Rva, Shape, Symbols, TypeId};
 
 const BYTE: u32 = 0x20;
 const WORD: u32 = 0x73;
@@ -315,14 +315,125 @@ fn a_procedure_knows_that_it_is_inside_another_one() {
         locals: &[],
         registers: &[],
     };
-    let mut outer = DebugInfo::new("Shop.pas");
-    outer.procedure(&own);
-    let mut inner = DebugInfo::new("Shop.pas");
-    inner.nested_procedure(&own);
-    for (info, is_nested) in [(outer, false), (inner, true)] {
-        let scope = read(info).scope_at(Rva(FRAME_READY)).unwrap();
-        assert_eq!(scope.is_nested, is_nested);
+    let start = |distance| Procedure {
+        distance: START - 0x1000 + distance,
+        ..own
+    };
+    let mut info = DebugInfo::new("Shop.pas");
+    let outer = info.procedure(&start(0));
+    let inner = info.nested_procedure(&start(0x60), outer);
+    info.nested_procedure(&start(0xc0), inner);
+    info.nested_procedure(&start(0x120), 3);
+    let symbols = read(info);
+    let outer = |at| symbols.scope_at(Rva(START + at)).unwrap().outer;
+    assert_eq!(outer(0), None);
+    assert_eq!(outer(0x60), Some(Rva(START)));
+    assert_eq!(outer(0xc0), Some(Rva(START + 0x60)));
+    // Damage: no procedure stands there. It is still known to be inside one.
+    assert!(symbols.scope_at(outer(0x120).unwrap()).is_none());
+}
+
+/// Two procedures of one unit, and a constant with the given name and place in the
+/// data. The code of the first one has the address `used`.
+fn use_constant(names: [&str; 2], used: u32, ty: impl Fn(&mut DebugInfo) -> u32) -> Symbols {
+    let mut info = DebugInfo::new("Shop.pas");
+    let ty = ty(&mut info);
+    let own = Procedure {
+        name: "@Shop@Sell",
+        section: 1,
+        distance: START - 0x1000,
+        length: 0x20,
+        frame_start: 6,
+        frame_end: 0x18,
+        locals: &[],
+        registers: &[],
+    };
+    // `mov eax,[address]`
+    let code = [&[0xa1][..], &DebugInfo::address_of_data(used)].concat();
+    info.procedure_with_code(&own, 0, &code);
+    let other = Procedure {
+        name: "@Shop@Other",
+        distance: START - 0x1000 + 0x20,
+        ..own
+    };
+    info.procedure(&other);
+    info.global(names[0], 2, 0x40, ty);
+    info.global(names[1], 2, 0x80, INTEGER);
+    read(info)
+}
+
+#[test]
+fn a_constant_belongs_to_the_procedure_with_its_address() {
+    let shown = |symbols: &Symbols, at| {
+        let scope = symbols.scope_at(Rva(at)).unwrap();
+        let names = |own: Vec<symbols::VariableInfo>| -> Vec<_> {
+            own.into_iter().map(|own| own.name).collect()
+        };
+        (names(scope.constants), names(scope.globals))
+    };
+    let both = |constants: &[&str], globals: &[&str]| {
+        let own = |names: &[&str]| -> Vec<_> { names.iter().map(|n| (*n).to_owned()).collect() };
+        (own(constants), own(globals))
+    };
+    const OTHER: u32 = START + 0x20;
+    for (constant, global) in [("Rate", "@Shop@Total"), ("Rate", "_Total")] {
+        let symbols = use_constant([constant, global], 0x40, |_| INTEGER);
+        assert_eq!(shown(&symbols, FRAME_READY), both(&["Rate"], &["Total"]));
+        assert_eq!(shown(&symbols, OTHER + 6), both(&[], &["Total"]));
+        assert_eq!(symbols.find_inner_constants(Rva(START), "rate"), []);
+        let elsewhere = symbols.find_inner_constants(Rva(OTHER), "rate");
+        let [found] = &elsewhere[..] else {
+            panic!("{elsewhere:?}");
+        };
+        assert_eq!(found.variable.name, "Rate");
+        assert_eq!(found.users, ["Shop.Sell"]);
+        assert_eq!(symbols.find_inner_constants(Rva(OTHER), "Total"), []);
     }
+    // The code reads a part of it, or counts the elements 3 and 4 from 0.
+    let numbers = |info: &mut DebugInfo| {
+        let index = info.range("", INTEGER, 3, 4, 1);
+        info.array(INTEGER, index, 8, 2)
+    };
+    for (used, is_used) in [
+        (0x33, false),
+        (0x34, true),
+        (0x44, true),
+        (0x47, true),
+        (0x48, false),
+    ] {
+        let symbols = use_constant(["Rates", "@Shop@Total"], used, numbers);
+        let constants = symbols.scope_at(Rva(FRAME_READY)).unwrap().constants;
+        assert_eq!(!constants.is_empty(), is_used, "{used:x}");
+        let lost = symbols.find_inner_constants(Rva(OTHER), "Rates");
+        assert_eq!(lost[0].users.is_empty(), !is_used, "{used:x}");
+    }
+}
+
+#[test]
+fn a_class_says_what_a_name_means_in_its_methods() {
+    let mut info = DebugInfo::new("Shop.pas");
+    let property = info.property(INTEGER);
+    let members = [
+        ("FId", 4, INTEGER),
+        ("Id", 4, property),
+        ("Tag", 8, INTEGER),
+    ];
+    let root = info.class_with("@Shop@TRoot", None, 12, &members);
+    let members = [("Sell", 0, METHOD), ("Tag", 0, METHOD)];
+    let item = info.class_with("@Shop@TItem", Some(root), 12, &members);
+    let symbols = read(info);
+    let Shape::Class(item) = symbols.shape(TypeId(item)) else {
+        panic!();
+    };
+    let find = |name| symbols.find_in_class(item, name);
+    let member = |class: &str, member| InClass::Member(class.to_owned(), member);
+    assert_eq!(find("fid"), InClass::Field);
+    assert_eq!(find("ID"), member("TRoot", Member::Property));
+    assert_eq!(find("Sell"), member("TItem", Member::Method));
+    // The closest class decides.
+    assert_eq!(find("Tag"), member("TItem", Member::Method));
+    assert_eq!(find("Nothing"), InClass::Nothing);
+    assert_eq!(symbols.find_in_class(TypeId(1), "Tag"), InClass::Unknown);
 }
 
 #[test]

@@ -21,7 +21,8 @@ use bytes::Bytes;
 use td32::Tables;
 
 pub use lookup::{
-    CodePlace, FoundClasses, LineError, ProcedureInfo, Scope, StopPlace, VariableInfo,
+    CodePlace, FoundClasses, InClass, InnerConstant, LineError, ProcedureInfo, Scope, StopPlace,
+    VariableInfo,
 };
 pub use pe::ExeIdentity;
 
@@ -130,8 +131,14 @@ pub struct ClassInfo {
     pub size: u32,
     /// In the order of the source.
     pub fields: Vec<FieldInfo>,
-    /// Names only. Reading a property may run code of the program.
-    pub properties: Vec<String>,
+}
+
+/// What a name in a class may mean besides a field. Its value would come from
+/// code of the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    Property,
+    Method,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -104,6 +104,22 @@ _Unikaj_: wyrażenie
 Obiekt klasy `TList`, `TList<T>` lub jej potomka, pokazywany przez swoje elementy.
 _Unikaj_: kolekcja, tablica
 
+**Odmowa** (`Miss`):
+Powód, dla którego **Ścieżka** nie prowadzi do wartości, np. `nil` po drodze. Pochodzi z tej samej pamięci co wartości, więc ma te same dopiski.
+_Unikaj_: błąd
+
+**Wątpliwość** (`Doubt`, `NameDoubt`):
+Inne znaczenie, które nazwa może mieć w kodzie, np. właściwość albo zmienna procedury zewnętrznej. Zawsze widoczna obok wartości.
+_Unikaj_: ostrzeżenie
+
+**Procedura zewnętrzna** (`Outer`):
+Procedura, wewnątrz której zapisano bieżącą. Jej zmienne i `Self` są w bieżącej widoczne.
+_Unikaj_: wołający, rodzic
+
+**Stała z procedury** (`constants`):
+Stała z typem zapisana wewnątrz procedury. Należy do tej, której kod zawiera jej adres.
+_Unikaj_: zmienna modułu
+
 **Podpowiedź daty** (`guess`):
 Data dopisana do liczby, której typ nie mówi, czy jest datą. Liczba zostaje widoczna.
 _Unikaj_: data jako pewnik

@@ -4,8 +4,9 @@
 //! the fields are. The two are joined by unit, name and size, because names
 //! repeat: a wrong class would give wrong values that look right.
 
-use symbols::{ClassInfo, FieldInfo, FoundClasses, Shape, Symbols, TypeId};
+use symbols::{ClassInfo, FieldInfo, FoundClasses, Member, Shape, Symbols, TypeId};
 
+use crate::array::Holds;
 use crate::declared::{Declared, read_description, read_doubles, read_unit};
 use crate::{
     Address, CLASS_PARENT, CLASS_SIZE, Life, MOST_ANCESTORS, Memory, Part, Place, Program, Reason,
@@ -68,18 +69,50 @@ pub struct Found {
     pub path: String,
     /// The worst life of the objects on the way.
     pub reached: Life,
-    /// Every place on the way where the name may mean another field.
-    pub also_in: Vec<SameName>,
+    /// Everything on the way that the source may mean in another way.
+    pub doubts: Vec<Doubt>,
 }
 
-/// Another class of the same object with a field of the same name.
+/// Why the source may mean something else than what was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SameName {
-    /// The path of the field that was taken.
-    pub path: String,
-    pub class: String,
-    /// False when the fields of the class are not known, so it only may have one.
-    pub is_certain: bool,
+pub enum Doubt {
+    /// Another class of the same object has a field of the same name.
+    SameField {
+        /// The path of the field that was taken.
+        path: String,
+        class: String,
+        /// False when the fields of the class are not known, so it only may
+        /// have one.
+        is_certain: bool,
+    },
+    /// The name means a property or a method, which hides the field.
+    Hidden {
+        path: String,
+        class: String,
+        member: Member,
+    },
+    /// The list does not say what it holds. The first bytes look like an object.
+    Guessed { path: String },
+}
+
+/// A path that leads nowhere. What it says comes from the same memory as any
+/// value, so it is as doubtful.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Miss {
+    pub why: PathError,
+    /// The worst life of the objects on the way.
+    pub reached: Life,
+    pub doubts: Vec<Doubt>,
+}
+
+impl From<PathError> for Miss {
+    fn from(why: PathError) -> Self {
+        Self {
+            why,
+            reached: Life::Allocated,
+            doubts: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +144,8 @@ pub struct MissingField {
     /// Of the object, or the name of the record.
     pub class: String,
     pub name: String,
-    pub is_property: bool,
+    /// The name means something, but no field.
+    pub member: Option<Member>,
     /// The field behind a property with this name, by custom.
     pub similar: Option<String>,
     /// Classes whose fields are not known.
@@ -159,23 +193,29 @@ struct RuntimeClass {
 
 impl Program<'_> {
     /// Goes from a variable through fields and elements.
-    pub fn walk(&self, start: Place, name: &str, steps: &[Step]) -> Result<Found, PathError> {
+    pub fn walk(&self, start: Place, name: &str, steps: &[Step]) -> Result<Found, Miss> {
         let mut found = Found {
             place: start,
             path: name.to_owned(),
             reached: self.examine_reference(start),
-            also_in: Vec::new(),
+            doubts: Vec::new(),
         };
         for step in steps {
             found = match step {
-                Step::Field(name) => self.enter(&found, name)?,
-                Step::Element(index) => self.pick(&found, index)?,
-            };
+                Step::Field(name) => self.enter(&found, name),
+                Step::Element(index) => self.pick(&found, index),
+            }
+            .map_err(|(why, life)| Miss {
+                why,
+                reached: found.reached.max(life),
+                doubts: std::mem::take(&mut found.doubts),
+            })?;
         }
         Ok(found)
     }
 
-    fn enter(&self, before: &Found, name: &str) -> Result<Found, PathError> {
+    /// An error comes with the life of what it was read from.
+    fn enter(&self, before: &Found, name: &str) -> Result<Found, (PathError, Life)> {
         let place = self.follow(before.place);
         let declared = place.map(|place| self.symbols.shape(place.ty));
         if let (Ok(place), Ok(Shape::Record { .. })) = (place, declared) {
@@ -188,11 +228,14 @@ impl Program<'_> {
             _ => None,
         };
         let Some((object, declared)) = object else {
-            return Err(PathError::NoObject {
+            let value = self.show(before.place);
+            let life = value.life();
+            let why = PathError::NoObject {
                 before: before.path.clone(),
-                value: Box::new(self.show(before.place)),
+                value: Box::new(value),
                 name: name.to_owned(),
-            });
+            };
+            return Err((why, life));
         };
         let levels = self.find_levels(object.at, declared);
         let is_wanted = |field: &&FieldInfo| is_same(&field.name, name);
@@ -209,18 +252,37 @@ impl Program<'_> {
         let declared_at = levels.iter().position(is_declared);
         let visible = declared_at.unwrap_or(0);
         matching.sort_by_key(|(index, ..)| *index < visible);
+        let mut members: Vec<_> = levels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, level)| {
+                let member = self.symbols.find_member(level.known.as_ref()?.0, name)?;
+                Some((index, level, member))
+            })
+            .collect();
+        members.sort_by_key(|(index, ..)| *index < visible);
         let Some((taken, level, field)) = matching.first() else {
-            let known: Vec<_> = levels
-                .iter()
-                .filter_map(|level| Some(&level.known.as_ref()?.1))
-                .collect();
-            let unknown = levels.iter().filter(|level| level.known.is_none());
-            let unknown = unknown.map(|level| level.name.clone()).collect();
-            return Err(miss_field(before, object.class, name, &known, unknown));
+            let missing = MissingField {
+                before: before.path.clone(),
+                class: object.class,
+                name: name.to_owned(),
+                member: members.first().map(|(.., member)| *member),
+                similar: levels.iter().find_map(|level| {
+                    let fields = &level.known.as_ref()?.1.fields;
+                    find_similar(fields, name)
+                }),
+                unknown: levels
+                    .iter()
+                    .filter(|level| level.known.is_none())
+                    .map(|level| level.name.clone())
+                    .collect(),
+            };
+            return Err((PathError::NoField(Box::new(missing)), object.life));
         };
         let path = format!("{}.{}", before.path, field.name);
         // Between the declared class and the taken one all are known, unless the
         // description of one of them does not fit.
+        let is_seen = declared_at.is_some_and(|declared| *taken >= declared);
         let is_sure = declared_at.is_some_and(|declared| {
             let between = levels.get(declared..*taken).unwrap_or_default();
             *taken >= declared && between.iter().all(|level| level.known.is_some())
@@ -228,67 +290,112 @@ impl Program<'_> {
         let others = matching.iter().skip(1).map(|(_, level, _)| (*level, true));
         let unknown = levels.iter().filter(|level| level.known.is_none());
         let unknown = unknown.filter(|_| !is_sure).map(|level| (level, false));
-        let mut also_in = before.also_in.clone();
-        also_in.extend(others.chain(unknown).map(|(level, is_certain)| SameName {
+        // A name that the declared class sees means the member closest to it.
+        // Without such a field nobody knows which class the source means.
+        let hiding = members
+            .iter()
+            .find(|(index, ..)| !is_seen || (visible..*taken).contains(index));
+        let mut doubts = before.doubts.clone();
+        doubts.extend(hiding.map(|(_, level, member)| Doubt::Hidden {
             path: path.clone(),
             class: level.name.clone(),
-            is_certain,
+            member: *member,
         }));
+        doubts.extend(
+            others
+                .chain(unknown)
+                .map(|(level, is_certain)| Doubt::SameField {
+                    path: path.clone(),
+                    class: level.name.clone(),
+                    is_certain,
+                }),
+        );
         Ok(Found {
             place: self.place_field(object.at, field, &mut Doubles::of(level)),
             path,
             reached: before.reached.max(object.life),
-            also_in,
+            doubts,
         })
     }
 
-    fn enter_record(&self, before: &Found, place: Place, name: &str) -> Result<Found, PathError> {
+    fn enter_record(
+        &self,
+        before: &Found,
+        place: Place,
+        name: &str,
+    ) -> Result<Found, (PathError, Life)> {
         let record = self.symbols.type_name(place.ty).unwrap_or_default();
-        let Some(info) = self.symbols.class(place.ty) else {
-            let unknown = vec![record.clone()];
-            return Err(miss_field(before, record, name, &[], unknown));
-        };
-        let Some(field) = info.fields.iter().find(|field| is_same(&field.name, name)) else {
-            return Err(miss_field(before, record, name, &[&info], Vec::new()));
+        let info = self.symbols.class(place.ty);
+        let fields = info.as_ref().map_or(&[][..], |info| &info.fields);
+        let Some(field) = fields.iter().find(|field| is_same(&field.name, name)) else {
+            let missing = MissingField {
+                before: before.path.clone(),
+                class: record.clone(),
+                name: name.to_owned(),
+                member: self.symbols.find_member(place.ty, name),
+                similar: find_similar(fields, name),
+                unknown: if info.is_none() {
+                    vec![record]
+                } else {
+                    Vec::new()
+                },
+            };
+            return Err((PathError::NoField(Box::new(missing)), Life::Allocated));
         };
         Ok(Found {
             place: Place::new(Address(place.at.0.wrapping_add(field.offset)), field.ty),
             path: format!("{}.{}", before.path, field.name),
             reached: before.reached,
-            also_in: before.also_in.clone(),
+            doubts: before.doubts.clone(),
         })
     }
 
-    fn pick(&self, before: &Found, index: &str) -> Result<Found, PathError> {
+    fn pick(&self, before: &Found, index: &str) -> Result<Found, (PathError, Life)> {
         let place = self.follow(before.place);
         let row = place.and_then(|place| self.find_row(place));
         let (Ok(place), Ok(Some(row))) = (place, row) else {
-            return Err(PathError::NoArray {
+            let value = self.show(before.place);
+            let life = value.life();
+            let why = PathError::NoArray {
                 before: before.path.clone(),
-                value: Box::new(self.show(before.place)),
-            });
+                value: Box::new(value),
+            };
+            return Err((why, life));
         };
         let number = match index.parse().ok() {
             Some(number) => Some(number),
             None => self.find_index(place, index),
         };
         match number.and_then(|number| self.find_element(&row, number)) {
-            Some(Ok(place)) => Ok(Found {
-                place,
-                path: format!("{}[{index}]", before.path),
-                reached: before.reached.max(row.life),
-                also_in: before.also_in.clone(),
-            }),
-            Some(Err(reason)) => Err(PathError::NoArray {
-                before: format!("{}[{index}]", before.path),
-                value: Box::new(Value::Unknown(reason)),
-            }),
-            None => Err(PathError::NoElement {
-                before: before.path.clone(),
-                index: index.to_owned(),
-                low: row.low.into(),
-                count: row.count,
-            }),
+            Some(Ok(place)) => {
+                let path = format!("{}[{index}]", before.path);
+                let mut doubts = before.doubts.clone();
+                if row.holds == Holds::Anything && place.ty != row.element {
+                    doubts.push(Doubt::Guessed { path: path.clone() });
+                }
+                Ok(Found {
+                    place,
+                    path,
+                    reached: before.reached.max(row.life),
+                    doubts,
+                })
+            }
+            Some(Err(reason)) => {
+                let why = PathError::NoArray {
+                    before: format!("{}[{index}]", before.path),
+                    value: Box::new(Value::Unknown(reason)),
+                };
+                Err((why, row.life))
+            }
+            None => {
+                let why = PathError::NoElement {
+                    before: before.path.clone(),
+                    index: index.to_owned(),
+                    low: row.low.into(),
+                    count: row.count,
+                };
+                Err((why, row.life))
+            }
         }
     }
 
@@ -537,25 +644,11 @@ fn is_same_kind(symbols: &Symbols, left: TypeId, right: TypeId, depth: usize) ->
     }
 }
 
-fn miss_field(
-    before: &Found,
-    class: String,
-    name: &str,
-    known: &[&ClassInfo],
-    unknown: Vec<String>,
-) -> PathError {
-    let mut fields = known.iter().flat_map(|info| &info.fields);
-    let mut properties = known.iter().flat_map(|info| &info.properties);
+/// The field behind a property, by custom.
+fn find_similar(fields: &[FieldInfo], name: &str) -> Option<String> {
     let behind = format!("F{name}");
-    let similar = fields.find(|field| is_same(&field.name, &behind));
-    PathError::NoField(Box::new(MissingField {
-        before: before.path.clone(),
-        class,
-        name: name.to_owned(),
-        is_property: properties.any(|own| is_same(own, name)),
-        similar: similar.map(|field| field.name.clone()),
-        unknown,
-    }))
+    let similar = fields.iter().find(|field| is_same(&field.name, &behind));
+    similar.map(|field| field.name.clone())
 }
 
 /// Pascal does not tell capital letters from small ones.

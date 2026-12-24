@@ -10,8 +10,8 @@ use std::time::Duration;
 use fixtures::{DebugInfo, INTEGER, MemoryPieces, Procedure};
 use script::{BASE, Log, Script};
 use session::{
-    Address, Detail, Event, Life, NotFound, Origin, PathError, Refused, Registers, Session,
-    Symbols, ThreadId, Value,
+    Address, Detail, Event, Holder, InClass, Life, Member, NameDoubt, NotFound, Origin, Outer,
+    PathError, Refused, Registers, Session, Symbols, ThreadId, Value,
 };
 
 const FRAME: u32 = 0x10_0000;
@@ -23,21 +23,30 @@ const CLASS: u32 = BASE + 0x2400;
 /// Memory that Delphi's manager did not give out.
 const ELSEWHERE: u32 = 0x60_0000;
 
-/// Stands in a method of `TItem` with fields `Price`, `Count` and `Both`. The
+/// An object of `TSale`, which adds a field `Total` to `TItem`.
+const SALE: u32 = BASE + 0x2c00;
+
+/// Stands in a method of `TItem` with fields `Price`, `Count`, `Both` and `FKind`,
+/// and with a property `Kind`. The
 /// local variables are `Self`, `Count`, two of the name `Twice`, long ones and
 /// the parameter `Sum`.
 fn stand_in_method(change: impl FnOnce(&mut MemoryPieces)) -> Session<Script> {
-    stand(false, change)
+    stand(None, change)
 }
 
-fn stand(is_nested: bool, change: impl FnOnce(&mut MemoryPieces)) -> Session<Script> {
+/// Inside a procedure with these variables, if there are any. Then `Self` is
+/// theirs.
+fn stand(outer: Option<&[&str]>, change: impl FnOnce(&mut MemoryPieces)) -> Session<Script> {
     let mut info = DebugInfo::new("Shop.pas");
     let fields = [
         ("Price", 4, INTEGER),
         ("Count", 8, INTEGER),
         ("Both", 12, INTEGER),
+        ("FKind", 16, INTEGER),
+        ("Kind", 0, info.property(INTEGER)),
     ];
-    let class = info.class_with("@Shop@TItem", None, 16, &fields);
+    let class = info.class_with("@Shop@TItem", None, 20, &fields);
+    info.class_with("@Shop@TSale", Some(class), 24, &[("Total", 20, INTEGER)]);
     let names: Vec<_> = (0..101).map(|index| format!("F{index}")).collect();
     let fields = names.iter().zip((4..).step_by(4));
     let fields: Vec<_> = fields.map(|(n, at)| (&**n, at, INTEGER)).collect();
@@ -59,12 +68,51 @@ fn stand(is_nested: bool, change: impl FnOnce(&mut MemoryPieces)) -> Session<Scr
         length: 0x30,
         frame_start: 9,
         frame_end: 0x2a,
-        locals: &locals[usize::from(is_nested)..],
+        locals: &locals[usize::from(outer.is_some())..],
         registers: &[("Fast", INTEGER)],
     };
-    match is_nested {
-        true => info.nested_procedure(&procedure),
-        false => info.procedure(&procedure),
+    let code = [
+        &[0xa1][..],
+        &DebugInfo::address_of_data(20),
+        // The line of the stop begins with a zero in memory.
+        &[0, 0, 0, 0xa1],
+        &DebugInfo::address_of_data(24),
+    ];
+    let around = |name, distance, locals| Procedure {
+        name,
+        distance,
+        length: 0x20,
+        locals,
+        registers: &[],
+        ..procedure
+    };
+    let code_of_other = [&[0xa1][..], &DebugInfo::address_of_data(40)].concat();
+    info.procedure_with_code(&around("@Shop@Other", 0xa0, &[]), 0, &code_of_other);
+    match outer {
+        Some(names) => {
+            let locals: Vec<_> = names
+                .iter()
+                .map(|name| (*name, -4, if *name == "Self" { class } else { INTEGER }))
+                .collect();
+            let first = info.procedure(&around("@Shop@First", 0x40, &locals));
+            let middle = info.nested_procedure(&around("@Shop@Middle", 0x60, &[]), first);
+            info.nested_procedure(&procedure, middle);
+        }
+        None => info.procedure_with_code(&procedure, 0, &code.concat()),
+    }
+    // Without a unit these are constants inside procedures. The code of this one
+    // uses the first two.
+    for (name, distance) in [
+        ("@Shop@Kind", 16),
+        ("Rate", 20),
+        ("Fee", 24),
+        ("@Shop@Fee", 28),
+        ("Lost", 32),
+        ("@Shop@Spare", 36),
+        ("Taken", 40),
+        ("Spare", 44),
+    ] {
+        info.global(name, 2, distance, INTEGER);
     }
     info.global("@Shop@Both", 2, 8, INTEGER);
     info.global("@Shop@Total", 2, 12, INTEGER);
@@ -74,7 +122,8 @@ fn stand(is_nested: bool, change: impl FnOnce(&mut MemoryPieces)) -> Session<Scr
 
     let mut memory = MemoryPieces::default();
     memory.put(BASE + 0x1000, &[0; 0x100]);
-    memory.put_class(CLASS, "Shop", "TItem", 20, 0);
+    memory.put_class(CLASS, "Shop", "TItem", 24, 0);
+    memory.put_class(SALE, "Shop", "TSale", 28, CLASS);
     memory.put_class(CLASS + 0x400, "Shop", "TWide", 412, 0);
     memory.put(ELSEWHERE, &[0; 0x3000]);
     memory.put_word(ELSEWHERE, CLASS + 0x400);
@@ -97,7 +146,12 @@ fn stand(is_nested: bool, change: impl FnOnce(&mut MemoryPieces)) -> Session<Scr
         (OBJECT + 12, 5),
         (BASE + 0x2008, 6),
         (BASE + 0x200c, 7),
+        (OBJECT + 16, 8),
+        (OBJECT + 20, 10),
     ];
+    for distance in (16..48).step_by(4) {
+        memory.put_word(BASE + 0x2000 + distance, distance);
+    }
     for (at, value) in values {
         memory.put_word(at, value);
     }
@@ -151,18 +205,26 @@ fn a_name_means_what_it_means_in_the_source() {
     ] {
         let detail = session.look_up(1, path, 0).unwrap();
         assert_eq!(number(&detail), (whole, value), "{path}");
-        assert!(!detail.is_self_unknown && detail.is_certain);
+        assert!(detail.doubts.is_empty() && detail.is_certain);
     }
 }
 
+/// The declared class of `Self` says what the source means, also when the object
+/// cannot be read.
 #[test]
-fn a_variable_of_the_unit_is_doubtful_when_self_is_not_known() {
+fn a_variable_of_the_unit_is_doubtful_when_self_hides_it() {
     let without_self = stand_in_method(|memory| memory.put_word(FRAME - 4, 0));
     let foreign = stand_in_method(|memory| memory.put_word(CLASS - 52, 60));
     for session in [without_self, foreign] {
         let detail = session.look_up(1, "Both", 0).unwrap();
         assert_eq!(number(&detail), ("Both", 6));
-        assert!(detail.is_self_unknown);
+        let doubt = NameDoubt::InSelf {
+            meaning: InClass::Field,
+            similar: None,
+        };
+        assert_eq!(detail.doubts, [doubt]);
+        // This one no class has.
+        assert_eq!(session.look_up(1, "Total", 0).unwrap().doubts, []);
         let missing = session.look_up(1, "Price", 0).unwrap_err();
         assert!(matches!(
             missing,
@@ -172,6 +234,50 @@ fn a_variable_of_the_unit_is_doubtful_when_self_is_not_known() {
             }
         ));
     }
+    let detail = stand_in_method(|_| ()).look_up(1, "kind", 0).unwrap();
+    assert_eq!(number(&detail), ("Kind", 16));
+    let doubt = NameDoubt::InSelf {
+        meaning: InClass::Member("TItem".to_owned(), Member::Property),
+        similar: Some("FKind".to_owned()),
+    };
+    assert_eq!(detail.doubts, [doubt]);
+}
+
+#[test]
+fn a_method_does_not_mean_a_field_of_a_descendant() {
+    let session = stand_in_method(|memory| memory.put_word(OBJECT, SALE));
+    let detail = session.look_up(1, "Total", 0).unwrap();
+    assert_eq!(number(&detail), ("Total", 7));
+    assert_eq!(detail.doubts, []);
+    let own = session.look_up(1, "Self.Total", 0).unwrap();
+    assert_eq!(number(&own), ("Self.Total", 10));
+}
+
+#[test]
+fn a_constant_of_a_procedure_is_known_by_its_address_in_the_code() {
+    let session = stand_in_method(|_| ());
+    for (name, value, doubts) in [
+        ("Rate", 20, &[][..]),
+        // A variable of the unit has the name too.
+        ("Fee", 24, &[NameDoubt::ConstantByCode]),
+        // No code has the address of the constant.
+        ("Lost", 32, &[NameDoubt::MaybeConstant]),
+        ("Spare", 36, &[NameDoubt::MaybeConstant]),
+    ] {
+        let detail = session.look_up(1, name, 0).unwrap();
+        assert_eq!(number(&detail), (name, value));
+        assert_eq!(detail.doubts, doubts, "{name}");
+    }
+    let missing = session.look_up(1, "Taken", 0).unwrap_err();
+    let NotFound::Variable { users, .. } = missing else {
+        panic!("{missing:?}");
+    };
+    assert_eq!(users, ["Shop.Other"]);
+    let variables = session.variables(1).unwrap();
+    let names = |own: &[session::Named]| own.iter().map(|own| own.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&variables.constants), ["Rate", "Fee"]);
+    let globals = ["Kind", "Fee", "Spare", "Both", "Total"];
+    assert_eq!(names(&variables.globals), globals);
 }
 
 #[test]
@@ -181,7 +287,7 @@ fn shows_every_variable_with_the_name() {
         let found = session.look_up(1, path, 0).unwrap().found;
         found
             .into_iter()
-            .map(|seen| seen.map(|seen| seen.value))
+            .map(|seen| seen.map(|seen| seen.value).map_err(|miss| miss.why))
             .collect::<Vec<_>>()
     };
     assert_eq!(values("Twice"), [Ok(Value::Integer(2)), Ok(Value::Nil)]);
@@ -201,9 +307,9 @@ fn shows_fields_of_an_object_only() {
         Ok(seen) => seen.fields,
         other => panic!("{other:?}"),
     };
-    assert_eq!(fields("Self", 0).unwrap().shown.len(), 3);
+    assert_eq!(fields("Self", 0).unwrap().shown.len(), 4);
     let rest = fields("Self", 2).unwrap();
-    assert_eq!((rest.from, rest.shown.len(), rest.count()), (2, 1, 3));
+    assert_eq!((rest.from, rest.shown.len(), rest.count()), (2, 2, 4));
     assert_eq!(rest.shown[0].value, Value::Integer(5));
     assert_eq!(fields("Count", 0), None);
 }
@@ -232,35 +338,48 @@ fn refuses_what_is_not_a_path() {
     let missing = refuse("Nothing");
     let NotFound::Variable {
         name,
-        in_self: Some(PathError::NoField(_)),
-        is_nested: false,
+        in_self: Some(in_self),
+        outer: None,
+        users,
     } = missing
     else {
         panic!("{missing:?}");
     };
-    assert_eq!(name, "Nothing");
+    assert_eq!((&*name, users), ("Nothing", Vec::new()));
+    assert!(matches!(in_self.why, PathError::NoField(_)));
     let wrong = session.look_up(4, "Self", 0).unwrap_err();
     assert_eq!(wrong, NotFound::Refused(Refused::NoSuchFrame(1)));
 }
 
 #[test]
-fn a_nested_procedure_may_mean_a_variable_of_the_outer_one() {
-    for (is_nested, path) in [(true, "Total"), (false, "Total")] {
-        let detail = stand(is_nested, |_| ()).look_up(1, path, 0).unwrap();
-        assert_eq!(number(&detail), ("Total", 7));
-        assert_eq!(detail.is_nested, is_nested);
+fn a_nested_procedure_may_mean_something_of_an_outer_one() {
+    let first = |holder| Outer {
+        procedure: Some("Shop.First".to_owned()),
+        holder,
+    };
+    let variable = || first(Holder::Variable);
+    let in_self = |meaning| first(Holder::InSelf(meaning));
+    let property = InClass::Member("TItem".to_owned(), Member::Property);
+    for (names, path, expected) in [
+        (&["Sum2", "Total"][..], "Total", Some(variable())),
+        (&["Self"], "Both", Some(in_self(InClass::Field))),
+        (&["Self"], "Kind", Some(in_self(property))),
+        // Nothing around has the name, so there is nothing to say.
+        (&["Self"], "Total", None),
+        (&[], "Total", None),
+        // Its own variable hides every other.
+        (&["Count"], "Count", None),
+    ] {
+        let detail = stand(Some(names), |_| ()).look_up(1, path, 0).unwrap();
+        let expected: Vec<_> = expected.map(NameDoubt::Outer).into_iter().collect();
+        assert_eq!(detail.doubts, expected, "{names:?} {path}");
     }
-    let session = stand(true, |_| ());
-    // Its own variable hides every other.
-    assert!(!session.look_up(1, "Count", 0).unwrap().is_nested);
-    let missing = session.look_up(1, "Nothing", 0).unwrap_err();
-    assert!(matches!(
-        missing,
-        NotFound::Variable {
-            is_nested: true,
-            ..
-        }
-    ));
+    let missing = |name| match stand(Some(&["Sum2"]), |_| ()).look_up(1, name, 0) {
+        Err(NotFound::Variable { outer, .. }) => outer,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(missing("Sum2"), Some(variable()));
+    assert_eq!(missing("Nothing"), None);
 }
 
 /// A `var` parameter may refer to a field of an object that is freed meanwhile.

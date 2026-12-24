@@ -260,7 +260,7 @@ impl Reader<'_> {
         }
         let mut at = offset(list, 1, 4)?;
         let mut parent = None;
-        let (mut fields, mut properties) = (Vec::new(), Vec::new());
+        let (mut fields, mut properties, mut methods) = (Vec::new(), Vec::new(), Vec::new());
         let mut found = 0_u16;
         while at < end {
             if let Some(filling) = read_filling(self.file, at)? {
@@ -283,6 +283,9 @@ impl Reader<'_> {
             if kind == BASE {
                 let base = TypeId(self.file.u32(offset(at, 1, 2)?)?);
                 parent = find_record(&self.records, base, at)?.map(|_| base);
+            }
+            if kind == METHOD {
+                methods.push(self.read_name_id(offset(at, 1, 8)?)?);
             }
             if kind == FIELD {
                 let distance = self.file.u16(offset(at, 1, 16)?)?;
@@ -311,6 +314,7 @@ impl Reader<'_> {
             parent,
             fields,
             properties,
+            methods,
         }))
     }
 }

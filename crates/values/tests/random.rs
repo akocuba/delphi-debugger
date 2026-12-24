@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, DelphiHeap, INTEGER, MemoryPieces};
 use symbols::{Symbols, TypeId};
 use values::{
-    Address, Declared, Life, Memory, Part, PathError, Place, Program, Reason, Step, Text,
+    Address, Declared, Life, Memory, Miss, Part, PathError, Place, Program, Reason, Step, Text,
     Unreadable, Value,
 };
 
@@ -353,6 +353,8 @@ struct Tally {
     needless: u32,
     /// Nobody can tell that these arrays have another type.
     other_array: u32,
+    /// Answers that say why there is no value.
+    refused: u32,
 }
 
 struct Judge<'a> {
@@ -386,7 +388,12 @@ impl Judge<'_> {
                     self.check_object(&value, at);
                     self.check_date(index, at);
                     self.check_price(index, at);
-                    for path in [&["FPrice"][..], &["FNext", "FPrice"], &["FName"]] {
+                    for path in [
+                        &["FPrice"][..],
+                        &["FNext", "FPrice"],
+                        &["FNext", "FNext", "FPrice"],
+                        &["FName"],
+                    ] {
                         self.check_path(index, path, at);
                     }
                 }
@@ -394,8 +401,12 @@ impl Judge<'_> {
                 4 => {
                     self.check_object(&value, at);
                     self.check_last_price(index, at);
+                    self.check_missing_element(index, at);
                 }
-                _ => self.check_array(index, &value, at),
+                _ => {
+                    self.check_array(index, &value, at);
+                    self.check_missing_element(index, at);
+                }
             }
         }
     }
@@ -418,7 +429,9 @@ impl Judge<'_> {
                 };
                 let is_right = items.is_some_and(|items| items.len() == *count as usize);
                 self.count(is_right, *life);
-                assert!(strange.is_none() || self.is_damaged);
+                // Something else may lie where the list was. Then it has a mark.
+                let is_marked = *life != Life::Allocated;
+                assert!(strange.is_none() || is_marked || self.is_damaged);
                 for (element, item) in elements.iter().zip(items.into_iter().flatten()) {
                     self.check_object(element, *item);
                 }
@@ -505,8 +518,22 @@ impl Judge<'_> {
                 let value = self.program.show(found.place);
                 self.count(price == Some(value), found.reached);
             }
+            Err(miss) if miss.reached != Life::Allocated || self.has_units => {
+                self.check_miss(&miss, from, price.is_some());
+            }
             // Without the names of units a list is only an object.
             Err(_) => self.count_unknown(price.is_some() && self.has_units),
+        }
+    }
+
+    fn check_missing_element(&mut self, index: u32, from: u32) {
+        let steps = [Step::Element("999")];
+        match self.program.walk(self.place(index), "Table", &steps) {
+            Err(miss) if index / COUNT != 4 || self.has_units => {
+                self.check_miss(&miss, from, false);
+            }
+            Err(_) => {}
+            Ok(found) => panic!("{found:?}"),
         }
     }
 
@@ -582,20 +609,19 @@ impl Judge<'_> {
                 self.count(expected.get(last) == Some(&value), found.reached);
             }
             // Nothing proves how large names are. The count is still right.
-            Err(_) if index / COUNT == 3 => self.tally.unknown += 1,
-            Err(_) => self.count_unknown(truth.is_some()),
+            Err(miss) => self.check_miss(&miss, at, truth.is_some() && index / COUNT != 3),
         }
     }
 
     fn check_path(&mut self, index: u32, path: &[&str], from: u32) {
         let blocks = &self.world.blocks;
-        let holder = match path {
-            [_, _] => match blocks.get(&from) {
+        let mut holder = blocks.get(&from);
+        for _ in 1..path.len() {
+            holder = match holder {
                 Some(Block::Object { next, .. }) => blocks.get(next),
                 _ => None,
-            },
-            _ => blocks.get(&from),
-        };
+            };
+        }
         let truth = match holder {
             Some(Block::Object { price, name, .. }) => Some((*price, *name)),
             _ => None,
@@ -603,10 +629,7 @@ impl Judge<'_> {
         let steps: Vec<_> = path.iter().copied().map(Step::Field).collect();
         let found = match self.program.walk(self.place(index), "Item", &steps) {
             Ok(found) => found,
-            Err(PathError::NoObject { value, .. }) if *value == Value::Nil => {
-                return assert!(truth.is_none(), "an object became nil");
-            }
-            Err(_) => return self.count_unknown(truth.is_some()),
+            Err(miss) => return self.check_miss(&miss, from, truth.is_some()),
         };
         match (self.program.show(found.place), truth) {
             (value @ (Value::Text(_) | Value::Unknown(_)), Some((_, name)))
@@ -619,6 +642,47 @@ impl Judge<'_> {
                 self.count(price == Some(value), found.reached);
             }
         }
+    }
+
+    /// Why there is no value is an answer too, right or marked.
+    fn check_miss(&mut self, miss: &Miss, from: u32, is_alive: bool) {
+        let blocks = &self.world.blocks;
+        let is_right = match &miss.why {
+            PathError::NoObject { before, value, .. } if **value == Value::Nil => {
+                let element = before.strip_suffix(']').and_then(|b| b.split_once('['));
+                let mut at = match (element, blocks.get(&from)) {
+                    (None, _) => Some(from),
+                    (Some((_, index)), Some(Block::List { items, .. })) => {
+                        items.get(index.parse::<usize>().unwrap()).copied()
+                    }
+                    _ => None,
+                };
+                for _ in before.matches('.') {
+                    at = match at.and_then(|at| blocks.get(&at)) {
+                        Some(Block::Object { next, .. }) => Some(*next),
+                        _ => None,
+                    };
+                }
+                at == Some(0)
+            }
+            PathError::NoArray { value, .. } if matches!(**value, Value::Array { .. }) => from == 0,
+            PathError::NoElement { count, .. } => {
+                let held = blocks
+                    .get(&from)
+                    .or(blocks.get(&from.wrapping_sub(ARRAY_HEADER)));
+                let length = match held {
+                    Some(Block::List { items, .. }) => Some(items.len()),
+                    Some(Block::Numbers(numbers)) => Some(numbers.len()),
+                    Some(Block::Names(names)) => Some(names.len()),
+                    Some(Block::Room(room)) => Some(*room as usize),
+                    _ => None,
+                };
+                length == Some(*count as usize)
+            }
+            _ => return self.count_unknown(is_alive),
+        };
+        self.tally.refused += 1;
+        self.count(is_right, miss.reached);
     }
 
     fn count(&mut self, is_right: bool, life: Life) {
@@ -727,13 +791,14 @@ fn a_value_is_right_or_marked_or_unknown() {
             whole.unknown += tally.unknown;
             whole.needless += tally.needless;
             whole.other_array += tally.other_array;
+            whole.refused += tally.refused;
         }
     }
     println!("{whole:?}");
     assert_eq!(whole.needless, 0);
     assert!(whole.other_array < whole.right / 20);
     // The rule must not hold because nothing is shown.
-    assert!(whole.right > whole.marked / 2 && whole.marked > 0);
+    assert!(whole.right > whole.marked / 2 && whole.marked > 0 && whole.refused > 0);
 }
 
 struct Counted<'a> {

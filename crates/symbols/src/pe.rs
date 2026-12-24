@@ -20,6 +20,8 @@ pub struct ExeIdentity {
 pub(crate) struct Headers {
     pub identity: ExeIdentity,
     pub sections: Vec<Section>,
+    /// Where the code expects the program to be loaded.
+    pub image_base: u32,
     imports: u32,
 }
 
@@ -57,6 +59,7 @@ pub(crate) fn read_headers(file: Bytes) -> Result<Headers, SymbolsError> {
             image_size: file.u32(field(80)?)?,
         },
         sections,
+        image_base: file.u32(field(52)?)?,
         imports: file.u32(field(128)?)?,
     })
 }

@@ -41,6 +41,7 @@ fn list(locals: Vec<Named>, globals: Vec<Named>) -> Variables {
         place: place(),
         is_certain: true,
         locals,
+        constants: Vec::new(),
         globals,
         hidden_temporaries: 0,
     }
@@ -186,17 +187,16 @@ fn see(path: &str, value: Value) -> Seen {
         value,
         fields: None,
         reached: Life::Allocated,
-        also_in: Vec::new(),
+        doubts: Vec::new(),
     }
 }
 
-fn detail(found: Vec<Result<Seen, PathError>>) -> Detail {
+fn detail(found: Vec<Result<Seen, Miss>>) -> Detail {
     Detail {
         place: place(),
         is_certain: true,
         found,
-        is_self_unknown: false,
-        is_nested: false,
+        doubts: Vec::new(),
     }
 }
 
@@ -291,22 +291,22 @@ fn says_how_to_read_further() {
 
 #[test]
 fn explains_what_is_missing() {
-    let missing = |is_property, similar: Option<&str>| {
+    let missing = |member, similar: Option<&str>| {
         PathError::NoField(Box::new(MissingField {
             before: "Item".to_owned(),
             class: "TItem".to_owned(),
             name: "Price".to_owned(),
-            is_property,
+            member,
             similar: similar.map(str::to_owned),
             unknown: Vec::new(),
         }))
     };
     assert_eq!(
-        describe_path_error(&missing(false, None), 1),
+        describe_path_error(&missing(None, None), 1),
         "TItem nie ma pola Price."
     );
     assert_eq!(
-        describe_path_error(&missing(true, Some("FPrice")), 2),
+        describe_path_error(&missing(Some(Member::Property), Some("FPrice")), 2),
         "Price to właściwość, debugger odczytuje tylko pola. Jest pole FPrice: variables(name: \
          \"Item.FPrice\", frame: 2)"
     );
@@ -336,22 +336,16 @@ fn explains_what_is_missing() {
 #[test]
 fn doubts_are_said_next_to_the_value() {
     let seen = || Ok(see("Both", Value::Integer(6)));
-    let unknown = Detail {
-        is_self_unknown: true,
-        ..detail(vec![seen()])
-    };
-    let shown = describe_detail(&unknown, 1, 0).unwrap_or_default();
-    assert!(shown.starts_with("Both = 6\nTo zmienna modułu."), "{shown}");
     let nil = PathError::NoObject {
         before: "E".to_owned(),
         value: Box::new(Value::Nil),
         name: "FMessage".to_owned(),
     };
-    let twice = describe_detail(&detail(vec![seen(), Err(nil.clone())]), 1, 0);
+    let twice = describe_detail(&detail(vec![seen(), Err(nil.clone().into())]), 1, 0);
     let expected = "Both = 6\nE jest nil, nie ma pola FMessage.\nKilka bloków ma zmienną o tej \
                     nazwie. Nie wiadomo, która teraz obowiązuje.";
     assert_eq!(twice, Ok(expected.to_owned()));
-    let only = describe_detail(&detail(vec![Err(nil)]), 1, 0);
+    let only = describe_detail(&detail(vec![Err(nil.into())]), 1, 0);
     assert_eq!(only, Err("E jest nil, nie ma pola FMessage.".to_owned()));
 }
 
@@ -571,6 +565,7 @@ fn objects(elements: Vec<Value>, count: u32, life: Life, strange: Option<&str>) 
         count,
         life,
         strange: strange.map(str::to_owned),
+        is_guessed: false,
     }
 }
 
@@ -673,48 +668,260 @@ fn a_parameter_outside_the_stack_is_marked() {
 }
 
 #[test]
-fn says_which_class_may_have_the_same_field() {
-    let other = |is_certain| SameName {
-        path: "Item.FTag".to_owned(),
-        class: "TDiscount".to_owned(),
+fn says_what_else_a_name_on_the_way_may_mean() {
+    let (path, class) = ("Item.FTag".to_owned(), "TDiscount".to_owned());
+    let same = |is_certain| Doubt::SameField {
+        path: path.clone(),
+        class: class.clone(),
         is_certain,
     };
-    let shown = |is_certain| {
+    let hidden = |member| Doubt::Hidden {
+        path: path.clone(),
+        class: class.clone(),
+        member,
+    };
+    let guessed = Doubt::Guessed {
+        path: "Items[0]".to_owned(),
+    };
+    for (doubt, expected) in [
+        (
+            same(true),
+            "Item.FTag: pole o tej nazwie ma w tym obiekcie też klasa TDiscount.",
+        ),
+        (
+            same(false),
+            "Item.FTag: pole o tej nazwie może mieć też klasa TDiscount, jej pola są nieznane. \
+             Wtedy w kodzie może chodzić o tamto pole.",
+        ),
+        (
+            hidden(Member::Property),
+            "Item.FTag: w kodzie ta nazwa może znaczyć właściwość klasy TDiscount, a pokazano pole \
+             innej klasy tego obiektu.",
+        ),
+        (
+            hidden(Member::Method),
+            "Item.FTag: w kodzie ta nazwa może znaczyć metodę klasy TDiscount, a pokazano pole \
+             innej klasy tego obiektu.",
+        ),
+        (
+            guessed,
+            "Items[0]: ta lista nie podaje typu elementów, obiekt rozpoznano tylko po początku \
+             jego pamięci.",
+        ),
+    ] {
         let seen = Seen {
-            also_in: vec![other(is_certain)],
+            doubts: vec![doubt.clone()],
             ..see("Item.FTag", Value::Integer(1))
         };
-        show(seen, 0)
+        assert_eq!(show(seen, 0), format!("Item.FTag = 1\nUwaga, {expected}"));
+        // A path that ends without a value goes the same way.
+        let miss = Miss {
+            doubts: vec![doubt],
+            ..nil_item()
+        };
+        assert_eq!(
+            describe_miss(&miss, 1),
+            format!("Item jest nil, nie ma pola FTag.\nUwaga, {expected}")
+        );
+    }
+}
+
+fn nil_item() -> Miss {
+    let why = PathError::NoObject {
+        before: "Item".to_owned(),
+        value: Box::new(Value::Nil),
+        name: "FTag".to_owned(),
     };
-    assert_eq!(
-        shown(true),
-        "Item.FTag = 1\nUwaga, Item.FTag: pole o tej nazwie ma w tym obiekcie też klasa TDiscount."
-    );
-    assert!(shown(false).contains("może mieć też klasa TDiscount, jej pola są nieznane"));
+    why.into()
 }
 
 #[test]
-fn a_nested_procedure_points_to_the_outer_one() {
-    let nested = Detail {
-        is_nested: true,
-        ..detail(vec![Ok(see("Total", Value::Integer(0)))])
+fn a_refusal_is_as_doubtful_as_what_it_was_read_from() {
+    let ask = |reached| {
+        let miss = Miss {
+            reached,
+            ..nil_item()
+        };
+        describe_detail(&detail(vec![Err(miss)]), 1, 0).unwrap_err()
     };
-    let shown = describe_detail(&nested, 1, 0).unwrap_or_default();
-    let start = "Total = 0\nTo zmienna modułu. Procedura jest zagnieżdżona";
-    assert!(shown.starts_with(start), "{shown}");
-    let missing = |is_nested| NotFound::Variable {
-        name: "Sum".to_owned(),
-        in_self: None,
-        is_nested,
+    let plain = "Item jest nil, nie ma pola FTag.";
+    assert_eq!(ask(Life::Allocated), plain);
+    assert_eq!(
+        ask(Life::Freed),
+        format!(
+            "{plain}\nUwaga: pamięć, z której to odczytano, jest już zwolniona, odpowiedź może być \
+             nieaktualna."
+        )
+    );
+    assert_eq!(
+        ask(Life::Unconfirmed),
+        format!(
+            "{plain}\nUwaga: nie potwierdzono, że pamięć, z której to odczytano, jest nadal zajęta."
+        )
+    );
+}
+
+#[test]
+fn says_what_else_the_name_may_mean() {
+    let in_self = |meaning, similar: Option<&str>| NameDoubt::InSelf {
+        meaning,
+        similar: similar.map(str::to_owned),
+    };
+    let property = || InClass::Member("TItem".to_owned(), Member::Property);
+    let outer = |procedure: Option<&str>, holder| Outer {
+        procedure: procedure.map(str::to_owned),
+        holder,
+    };
+    let first = |holder| NameDoubt::Outer(outer(Some("Shop.First"), holder));
+    let go = "Podaj numer tej procedury ze stosu w frame. Pokazano co innego.";
+    let from_first = |meaning: &str| {
+        format!("w kodzie ta nazwa znaczy {meaning} z procedury zewnętrznej Shop.First. {go}")
+    };
+    for (doubt, expected) in [
+        (
+            in_self(InClass::Field, None),
+            "w kodzie tej metody nazwa znaczy pole Self, a nie to, co pokazano.".to_owned(),
+        ),
+        (
+            in_self(property(), Some("FKind")),
+            "w kodzie tej metody nazwa znaczy właściwość klasy TItem, a nie to, co pokazano. Jest \
+             pole FKind: variables(name: \"Self.FKind\")"
+                .to_owned(),
+        ),
+        (
+            in_self(InClass::Unknown, None),
+            "nie udało się sprawdzić, czy Self ma coś o tej nazwie. Wtedy w kodzie obowiązuje \
+             Self, a nie to, co pokazano."
+                .to_owned(),
+        ),
+        (first(Holder::Variable), from_first("zmienną")),
+        (
+            first(Holder::InSelf(InClass::Field)),
+            from_first("pole Self"),
+        ),
+        (
+            first(Holder::InSelf(property())),
+            from_first("właściwość klasy TItem"),
+        ),
+        (
+            NameDoubt::Outer(outer(None, Holder::InSelf(InClass::Unknown))),
+            "nie udało się sprawdzić, czy ta nazwa znaczy coś w procedurze zewnętrznej. Wtedy w \
+             kodzie obowiązuje tamto. Pokazano co innego."
+                .to_owned(),
+        ),
+        (
+            NameDoubt::ConstantByCode,
+            "to stała z typem z wnętrza procedury. Tę samą nazwę ma tu też coś innego. Stałą \
+             wybrano, bo kod tej procedury zawiera jej adres."
+                .to_owned(),
+        ),
+        (
+            NameDoubt::MaybeConstant,
+            "stała z typem o tej nazwie jest wewnątrz którejś procedury tego modułu, nie wiadomo \
+             której."
+                .to_owned(),
+        ),
+    ] {
+        let doubtful = Detail {
+            doubts: vec![doubt],
+            ..detail(vec![Ok(see("Kind", Value::Integer(6)))])
+        };
+        let shown = describe_detail(&doubtful, 1, 0).unwrap_or_default();
+        assert_eq!(shown, format!("Kind = 6\nUwaga: {expected}"));
+        let refused = Detail {
+            found: vec![Err(nil_item())],
+            ..doubtful
+        };
+        let shown = describe_detail(&refused, 1, 0).unwrap_err();
+        assert!(shown.ends_with(&format!("\nUwaga: {expected}")), "{shown}");
+    }
+}
+
+#[test]
+fn a_missing_name_says_who_has_it() {
+    let missing = |outer, users: &[&str], in_self: Option<Miss>| {
+        let error = NotFound::Variable {
+            name: "Sum".to_owned(),
+            in_self: in_self.map(Box::new),
+            outer,
+            users: users.iter().map(|own| (*own).to_owned()).collect(),
+        };
+        describe_not_found(&error, 1)
+    };
+    assert_eq!(missing(None, &[], None), "Nie ma tu zmiennej Sum.");
+    let outer = Outer {
+        procedure: Some("Shop.First".to_owned()),
+        holder: Holder::Variable,
     };
     assert_eq!(
-        describe_not_found(&missing(false), 1),
-        "Nie ma tu zmiennej Sum."
+        missing(Some(outer), &[], None),
+        "Nie ma tu zmiennej Sum. Uwaga: w kodzie ta nazwa znaczy zmienną z procedury zewnętrznej \
+         Shop.First. Podaj numer tej procedury ze stosu w frame."
     );
-    let shown = describe_not_found(&missing(true), 1);
-    assert!(
-        shown.ends_with("podaj jej numer ze stosu w frame."),
-        "{shown}"
+    assert_eq!(
+        missing(None, &["Shop.Sell", "Shop.Buy"], None),
+        "Nie ma tu zmiennej Sum. Stała z typem o tej nazwie jest w innej procedurze, używa jej: \
+         Shop.Sell, Shop.Buy."
+    );
+    let freed = Miss {
+        reached: Life::Freed,
+        ..PathError::NoField(Box::new(MissingField {
+            before: "Self".to_owned(),
+            class: "TItem".to_owned(),
+            name: "Sum".to_owned(),
+            member: Some(Member::Method),
+            similar: None,
+            unknown: Vec::new(),
+        }))
+        .into()
+    };
+    assert_eq!(
+        missing(None, &[], Some(freed)),
+        "Nie ma tu zmiennej Sum. Sum to metoda, debugger odczytuje tylko pola.\nUwaga: pamięć, z \
+         której to odczytano, jest już zwolniona, odpowiedź może być nieaktualna."
+    );
+    assert_eq!(
+        missing(None, &[], Some(nil_item())),
+        "Nie ma tu zmiennej Sum. Pól Self nie sprawdzono: Self = nil."
+    );
+}
+
+#[test]
+fn a_list_of_anything_says_that_it_guesses() {
+    let items = |elements: Vec<Value>, is_guessed| Value::List {
+        class: "TList".to_owned(),
+        at: Address(0x5000),
+        count: 1,
+        elements,
+        life: Life::Allocated,
+        strange: None,
+        is_guessed,
+    };
+    let item = || object(0x6000, Life::Allocated);
+    let shown = show(see("Items", items(vec![item()], true)), 0);
+    let expected = format!(
+        "Items = lista TList, elementów 1\n  [0] obiekt TItem ($00006000)\nUwaga, Items: {GUESSED}"
+    );
+    assert_eq!(shown, expected);
+    // Then there is nothing to guess.
+    let number = Value::Pointer(Address(7));
+    for list in [items(vec![item()], false), items(vec![number], true)] {
+        let shown = show(see("Items", list), 0);
+        assert!(!shown.contains("Uwaga"), "{shown}");
+    }
+}
+
+#[test]
+fn constants_of_procedures_stand_apart() {
+    let one = |own: &str| vec![name(own, Value::Integer(1))];
+    let variables = Variables {
+        constants: one("Rate"),
+        ..list(one("Count"), one("Total"))
+    };
+    assert_eq!(
+        describe_variables(&variables),
+        "Zmienne lokalne:\n  Count = 1\nStałe z typem z wnętrza procedur, użyte w kodzie tej \
+         procedury:\n  Rate = 1\nZmienne modułu:\n  Total = 1"
     );
 }
 
@@ -748,7 +955,7 @@ fn a_missing_field_or_element_is_not_overstated() {
         before: "Item".to_owned(),
         class: "TOther".to_owned(),
         name: "FPercent".to_owned(),
-        is_property: false,
+        member: None,
         similar: None,
         unknown: vec!["TOther".to_owned()],
     }));

@@ -17,9 +17,10 @@ use symbols::{Enumeration, Shape, Symbols, TypeId};
 
 pub use declared::Declared;
 pub use heap::Life;
-pub use object::{Field, Fields, Found, MissingField, PathError, SameName, Step};
+pub use object::{Doubt, Field, Fields, Found, Miss, MissingField, PathError, Step};
 pub use text::Text;
 
+use array::Holds;
 use object::Object;
 
 /// Address in the memory of the debugged program.
@@ -137,6 +138,9 @@ pub enum Value {
         life: Life,
         /// The type of elements that cannot be shown yet. Empty when unknown.
         strange: Option<String>,
+        /// The list does not say what it holds, so what looks like an object may
+        /// be something else.
+        is_guessed: bool,
     },
     Nil,
     Unknown(Reason),
@@ -228,6 +232,17 @@ const MOST_ANCESTORS: usize = 64;
 const MOST_CHARACTERS: u32 = 200;
 /// A set has at most 256 elements.
 const MOST_SET_BYTES: u16 = 32;
+
+impl Value {
+    /// Whether the memory it was read from still belongs to somebody.
+    pub fn life(&self) -> Life {
+        match self {
+            Self::Text(text) => text.life,
+            Self::Array { life, .. } | Self::Object { life, .. } | Self::List { life, .. } => *life,
+            _ => Life::Allocated,
+        }
+    }
+}
 
 impl Program<'_> {
     /// Only the class of an object.
@@ -392,6 +407,7 @@ impl Program<'_> {
                     count: list.row.count,
                     life: list.row.life,
                     strange: list.strange,
+                    is_guessed: list.row.holds == Holds::Anything,
                 }
             }
             None => Value::Object {

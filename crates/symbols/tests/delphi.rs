@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use symbols::{FoundClasses, LineError, Shape, Symbols, SymbolsError, inspect};
+use symbols::{FoundClasses, LineError, Member, Shape, Symbols, SymbolsError, inspect};
 
 #[test]
 #[ignore = "needs DELPHI_TEST_FILES, a folder with programs built with TD32"]
@@ -43,7 +43,11 @@ fn check_ancestor_of_all(symbols: &Symbols) {
     let object = symbols.class(find("System", "TObject")).unwrap();
     assert_eq!((object.parent, object.size), (None, 4));
     assert_eq!(object.fields, []);
-    assert_eq!(object.properties, ["Disposed"]);
+    let ty = find("System", "TObject");
+    let member = |name| symbols.find_member(ty, name);
+    assert_eq!(member("Disposed"), Some(Member::Property));
+    assert_eq!(member("ClassName"), Some(Member::Method));
+    assert_eq!(member("Nothing"), None);
     let error = symbols.class(find("System.SysUtils", "Exception")).unwrap();
     assert_eq!(error.parent, Some(find("System", "TObject")));
     let shape = |name: &str| {
