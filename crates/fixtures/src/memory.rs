@@ -16,12 +16,24 @@ impl MemoryPieces {
         self.put(at, &value.to_le_bytes());
     }
 
+    pub fn word(&self, at: u32) -> u32 {
+        let bytes = self.get(at, 4).and_then(|bytes| bytes.try_into().ok());
+        bytes.map_or(0, u32::from_le_bytes)
+    }
+
+    /// Nobody can read these bytes any more.
+    pub fn remove(&mut self, at: u32, length: u32) {
+        self.bytes
+            .retain(|place, _| !(at..at + length).contains(place));
+    }
+
     /// An object of a class whose table ends at `class`.
     pub fn put_object(&mut self, at: u32, class: u32, name: &str) {
         let text = class + 0x100;
         self.put_word(at, class);
         self.put_word(class - 88, class);
         self.put_word(class - 56, text);
+        self.put_word(class - 52, 8);
         self.put(text, &name.len().to_le_bytes()[..1]);
         self.put(text + 1, name.as_bytes());
     }

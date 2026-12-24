@@ -14,7 +14,7 @@ pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
 pub use symbols::{CodePlace, ExeIdentity, LineError, Symbols, TypeId};
-pub use values::{Address, Memory, Reason, Unreadable, Value};
+pub use values::{Address, Life, Memory, Reason, Unreadable, Value};
 
 use exceptions::Exceptions;
 use stack::{OwnFilter, Walker};
@@ -810,7 +810,12 @@ impl<D: Debuggee> Session<D> {
             at: Address(at),
             ty: variable.ty,
         };
-        values::show(&self.debuggee, &self.symbols, place)
+        let program = values::Program {
+            memory: &self.debuggee,
+            symbols: &self.symbols,
+            base: self.debuggee.base(),
+        };
+        program.show(place)
     }
 }
 

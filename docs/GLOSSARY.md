@@ -88,6 +88,14 @@ _Unikaj_: błąd stosu
 Adres i typ danych w pamięci **Programu**. Z **Miejsca** powstaje wartość.
 _Unikaj_: wskaźnik, referencja
 
+**Zwolnione** (`Freed`):
+Pamięć, którą **Program** już oddał, choć stare bajty nadal tam leżą. Wartość stamtąd ma dopisek.
+_Unikaj_: usunięte, nieważne
+
+**Niepotwierdzone** (`Unconfirmed`):
+Pamięć, o której zapis menedżera pamięci nie mówi jasno, że jest zajęta. Wartość stamtąd ma dopisek.
+_Unikaj_: niepewne, uszkodzone
+
 **Ścieżka** (`path`):
 Nazwy pól i numery elementów prowadzące do **Miejsca**, np. `Self.FTimer.FInterval`. Nie jest wyrażeniem Pascala.
 _Unikaj_: wyrażenie

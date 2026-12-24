@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use process::{AttachError, Found};
 use session::{
-    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How,
+    Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How, Life,
     LineError, Named, Nearest, Reason, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
     Value, Variables,
 };
@@ -22,6 +22,7 @@ const MOST_VARIABLES: usize = 100;
 /// Counted after calls without source have been joined.
 const MOST_ROWS: usize = 100;
 const MOST_THREADS: usize = 100;
+const UNCONFIRMED: &str = ", nie potwierdzono, że ta pamięć jest nadal zajęta";
 
 pub fn describe_symbols(error: SymbolsError) -> String {
     match error {
@@ -446,6 +447,7 @@ pub fn describe_variables(variables: &Variables) -> String {
     if text.is_empty() {
         text.push_str("Brak zmiennych.\n");
     }
+    move_common_doubt(&mut text);
     let left = variables.locals.len() + variables.globals.len() - locals - globals;
     if left > 0 {
         let _ = writeln!(
@@ -461,6 +463,18 @@ pub fn describe_variables(variables: &Variables) -> String {
     text.trim_end().to_owned()
 }
 
+/// With another memory manager nothing can be confirmed. One sentence then says
+/// it better than every row.
+fn move_common_doubt(text: &mut String) {
+    let objects = text.matches(" = obiekt ").count();
+    if objects > 1 && text.matches(UNCONFIRMED).count() == objects {
+        *text = text.replace(UNCONFIRMED, "");
+        text.push_str(
+            "Dla żadnego z tych obiektów nie potwierdzono, że jego pamięć jest nadal zajęta.\n",
+        );
+    }
+}
+
 pub fn describe_variable(variable: &Named) -> String {
     format!("{} = {}", variable.name, describe_value(&variable.value))
 }
@@ -470,9 +484,19 @@ fn describe_value(value: &Value) -> String {
         Value::Integer(number) => number.to_string(),
         // All digits, because a rounding error may be what the user looks for.
         Value::Double(number) => format!("{number:?}"),
-        Value::Object { class, at } => format!("obiekt {class} (${:08X})", at.0),
+        Value::Object { class, at, life } => {
+            format!("obiekt {class} (${:08X}){}", at.0, describe_life(*life))
+        }
         Value::Nil => "nil".to_owned(),
         Value::Unknown(reason) => format!("nieznana: {}", describe_reason(*reason)),
+    }
+}
+
+fn describe_life(life: Life) -> &'static str {
+    match life {
+        Life::Allocated => "",
+        Life::Freed => ", pamięć już zwolniona, wartości mogą być stare",
+        Life::Unconfirmed => UNCONFIRMED,
     }
 }
 
@@ -554,6 +578,8 @@ fn describe_build(identity: ExeIdentity) -> String {
 
 #[cfg(test)]
 mod tests {
+    use session::Address;
+
     use super::*;
 
     fn name_variables(prefix: &str, count: usize) -> Vec<Named> {
@@ -589,6 +615,50 @@ mod tests {
         let only_locals = describe(150, 5);
         assert!(!only_locals.contains("Global"), "{only_locals}");
         assert!(only_locals.contains("pominięto 55."), "{only_locals}");
+    }
+
+    #[test]
+    fn says_a_common_doubt_once() {
+        let describe = |lives: &[Life]| {
+            let objects = lives.iter().map(|life| Named {
+                name: "Item".to_owned(),
+                value: Value::Object {
+                    class: "TItem".to_owned(),
+                    at: Address(0x5000),
+                    life: *life,
+                },
+            });
+            describe_variables(&Variables {
+                place: CodePlace {
+                    procedure: "Unit1.Show".to_owned(),
+                    file: "Unit1.pas".to_owned(),
+                    line: 5,
+                },
+                is_certain: true,
+                locals: objects.collect(),
+                globals: Vec::new(),
+                hidden_temporaries: 0,
+            })
+        };
+        let row = "  Item = obiekt TItem ($00005000)";
+        let doubt = "nie potwierdzono, że ta pamięć jest nadal zajęta";
+        assert_eq!(
+            describe(&[Life::Unconfirmed]),
+            format!("Zmienne lokalne:\n{row}, {doubt}")
+        );
+        let common = "Dla żadnego z tych obiektów nie potwierdzono, że jego pamięć jest nadal \
+             zajęta.";
+        assert_eq!(
+            describe(&[Life::Unconfirmed, Life::Unconfirmed]),
+            format!("Zmienne lokalne:\n{row}\n{row}\n{common}")
+        );
+        assert_eq!(
+            describe(&[Life::Unconfirmed, Life::Allocated, Life::Freed]),
+            format!(
+                "Zmienne lokalne:\n{row}, {doubt}\n{row}\n{row}, pamięć już zwolniona, \
+                 wartości mogą być stare"
+            )
+        );
     }
 
     #[test]

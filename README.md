@@ -61,6 +61,7 @@ Klient MCP uruchamia serwer z argumentami:
 - **Lista wyjątków jest pełna od Windows 10.** W starszym może zabraknąć wyjątku zgłoszonego dokładnie w chwili pauzy lub przechodzenia breakpointu.
 - **Tekst wyjątku pochodzi z programu**, więc może zawierać dane użytkownika. Nie ma go w części „Do raportu”.
 - **Pauza pokazuje główny wątek**, bo to on obsługuje okna. Pod stosem są inne wątki z naszym kodem.
+- **Obiekt po `Free` ma dopisek.** Delphi zostawia w pamięci stare bajty, więc zwolniony obiekt wygląda jak żywy. Debugger sprawdza zapis menedżera pamięci Delphi i dopisuje „pamięć już zwolniona”. Gdy zapis nie jest jasny, na przykład przy innym menedżerze pamięci albo gdy wątek stanął w środku jego pracy, dopisek brzmi „nie potwierdzono”. Jednego nie da się wykryć: gdy program zajął to samo miejsce nowym obiektem, widać nowy.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
 - **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Gdy pytanie przyjdzie tuż po takim wznowieniu, ten sam przebieg linii może zatrzymać się drugi raz i podnieść licznik trafień. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi. Tak samo działa `step`, którego odpowiedź podaje zatrzymanie. Program, który po `start` stoi przed pierwszą instrukcją, czeka bez limitu.
@@ -84,7 +85,7 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 | Moduł | Wie | Ukrywa |
 |---|---|---|
 | [`symbols`](crates/symbols/src/lib.rs) | co plik exe mówi o swoich źródłach | format TD32. Sprawdza cały plik raz, późniejsze pytania nie kończą się błędem formatu |
-| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów, klas i wyjątków. Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
+| [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ obiektów, klas i wyjątków, [zapis menedżera pamięci](crates/values/src/heap.rs). Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
 | [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [odtwarzanie stosu](crates/session/src/stack.rs), [koniec kroku](crates/session/src/step.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
 | [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie, [praca poza procesem klienta](crates/server/src/apart.rs) |
