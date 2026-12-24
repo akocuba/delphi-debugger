@@ -135,10 +135,11 @@ impl MemoryPieces {
         }
     }
 
-    /// `None` when any byte is missing.
+    /// `None` when any byte is missing, also behind the last address.
     pub fn get(&self, at: u32, length: usize) -> Option<Vec<u8>> {
+        let last = at.checked_add(u32::try_from(length.saturating_sub(1)).ok()?)?;
         let mut stored = self.bytes.range(at..);
-        (at..)
+        (at..=last)
             .take(length)
             .map(|at| stored.next().filter(|(place, _)| **place == at))
             .map(|found| found.map(|(_, byte)| *byte))
