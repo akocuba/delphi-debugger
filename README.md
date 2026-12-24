@@ -2,7 +2,7 @@
 
 Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
 
-**Stan: etap 2 odebrany.** Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Z etapu 3 działają ścieżki przez pola i elementy, na przykład `Item.FPrice` albo `Items[2].FName`. Czytelne typy to liczby, znaki, `string`, `AnsiString`, wyliczenia, zbiory, rekordy, tablice stałe i dynamiczne, obiekty, listy `TList`, `TList<T>` i `TObjectList<T>` z obiektami, daty w polach oraz parametry `var` tych typów. `Variant`, `WideString`, `ShortString`, wskaźniki metod i interfejsy pozostają „nieznane” z podanym powodem.
+**Stan: etap 3 odebrany bez ostatniej części.** Czeka ona na drugi zestaw testowy skompilowany w Delphi i obejmuje listy liczb, kwot i rekordów, daty w zmiennych oraz sporne parametry. Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Działają też ścieżki przez pola i elementy, na przykład `Item.FPrice` albo `Items[2].FName`. Czytelne typy to liczby, znaki, `string`, `AnsiString`, wyliczenia, zbiory, rekordy, tablice stałe i dynamiczne, obiekty, listy `TList`, `TList<T>` i `TObjectList<T>` z obiektami, daty w polach oraz parametry `var` tych typów. `Variant`, `WideString`, `ShortString`, wskaźniki metod i interfejsy pozostają „nieznane” z podanym powodem.
 
 ## Czego nie widzi
 
