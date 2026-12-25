@@ -17,12 +17,14 @@ use process::WindowsProgram;
 use serde_json::Value;
 use session::{End, How, Origin, Refused, Session, State, StepProgress, StopReason, ThreadId};
 
+use crate::check_exe;
 use crate::options::{self, Options};
 use crate::protocol::{self, Incoming};
 use crate::sources::Sources;
 use crate::target::{self, Opened};
 use crate::text;
 use crate::tools::{self, Request};
+use crate::unknown::UnknownValues;
 use crate::values;
 
 /// The longest delay of an answer while the program runs.
@@ -208,6 +210,8 @@ struct Numbers {
     resumed_unattended: u32,
     last_until_wait: Duration,
     longest_until_wait: Duration,
+    /// In answers of `variables`.
+    unknown: UnknownValues,
 }
 
 impl Numbers {
@@ -558,6 +562,7 @@ impl Server {
     fn show_variables(&mut self, frame: usize) -> Result<String, String> {
         let variables = self.require_session()?.variables(frame);
         let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
+        self.numbers.unknown.add_variables(&variables);
         Ok(format!(
             "{}\n{}{}",
             text::describe_call(&variables.place, variables.is_certain),
@@ -569,6 +574,7 @@ impl Server {
     fn show_value(&mut self, name: &str, frame: usize, from: u32) -> Result<String, String> {
         let detail = self.require_session()?.look_up(frame, name, from);
         let detail = detail.map_err(|error| values::describe_not_found(&error, frame))?;
+        self.numbers.unknown.add_detail(&detail);
         let shown = values::describe_detail(&detail, frame, from)?;
         let place = text::describe_call(&detail.place, detail.is_certain);
         Ok(format!("{place}\n{shown}"))
@@ -862,6 +868,9 @@ impl Server {
             parts.extend(self.describe_exceptions());
         }
         let numbers = &self.numbers;
+        let lost = self
+            .session()
+            .map(|session| check_exe::describe_lost_lines(&session.symbols().lost_lines()));
         parts.push(format!(
             "\nDo raportu (bez nazw z programu):\n{}\nZatrzymania: {}\nSamoczynne wznowienia: {}\n\
              Czas od zatrzymania do odpowiedzi wait: ostatni {}, najdłuższy {}\nLimit bez pytania: {}",
@@ -872,6 +881,8 @@ impl Server {
             text::describe_time(numbers.longest_until_wait),
             text::describe_time(self.options.unattended),
         ));
+        parts.extend(lost);
+        parts.push(numbers.unknown.describe());
         parts.join("\n")
     }
 

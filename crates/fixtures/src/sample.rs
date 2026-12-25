@@ -61,6 +61,13 @@ impl SampleLines {
 
 /// Returns the sample with debug information, or `None` if it has no table.
 pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
+    add_changed_debug_info(sample, |_| {})
+}
+
+pub(crate) fn add_changed_debug_info(
+    sample: &[u8],
+    change: impl FnOnce(&mut DebugInfo),
+) -> Option<Vec<u8>> {
     let mark = sample.windows(MARK.len()).position(|bytes| bytes == MARK)?;
     let word = |index: usize| read32(sample, mark + MARK.len() + 4 * index);
     let [line11, line12, line14, length, product] =
@@ -258,6 +265,7 @@ pub fn add_debug_info(sample: &[u8]) -> Option<Vec<u8>> {
     info.line(text, start + smash + line96, SampleLines::SMASH + 1);
     info.line(text, start + smash + line97, SampleLines::SMASH + 2);
     info.line(text, start + smash + line98, SampleLines::SMASH + 3);
+    change(&mut info);
     let mut exe = sample.to_vec();
     exe.extend(info.build());
     Some(exe)

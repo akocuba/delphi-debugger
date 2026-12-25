@@ -64,6 +64,10 @@ _Unikaj_: krytyczny
 Wiedza z pliku exe: linie, procedury, zmienne i typy.
 _Unikaj_: mapa, debug info
 
+**Pominięty wpis** (`LostLine`):
+Wpis linii w pliku exe, którego adres leży za końcem sekcji. Plik i numer linii są w nim czytelne. Zawsze widoczny w odpowiedziach o jego module.
+_Unikaj_: uszkodzona linia, brak kodu
+
 **Wejście do procedury** (`prologue`):
 Kilka pierwszych instrukcji, zanim powstanie **Ramka**. Zmienne są wtedy nieczytelne.
 _Unikaj_: prolog

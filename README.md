@@ -43,7 +43,7 @@ Klient MCP uruchamia serwer z argumentami:
 | `wait` | czeka na zatrzymanie najwyżej 30 s, oddaje też wcześniejsze |
 | `stack` | kto wywołał bieżącą procedurę. Numer mają procedury ze źródłami. `thread` wybiera inny wątek |
 | `variables` | zmienne procedury i jej modułu. Z `name` jedna wartość dokładniej: ścieżka przez pola i elementy, wszystkie pola obiektu, do 100 pól rekordu lub elementów tablicy albo listy, dłuższy tekst. `from` oddaje dalszą część. `frame` to numer ze `stack` wywołanego bez `thread`, a gdy go nie ma, najbliższa procedura ze źródłem |
-| `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu |
+| `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu, w tym pominięte miejsca pliku exe i liczba wartości „nieznanych” z powodami |
 | `end` | kończy sesję |
 
 ### Zasady, które warto znać
@@ -79,6 +79,8 @@ Klient MCP uruchamia serwer z argumentami:
 - **Niesprawdzone na prawdziwym programie:** zmienne przejęte przez metodę anonimową, tablica `array[0..MaxInt]` używana przez wskaźnik i zmienna z bloku, który już się skończył.
 - **`Extended` ma więcej cyfr niż `Double`.** Gdy cyfry giną, jest dopisek „zaokrąglone do Double”.
 - **Obiekt i tekst po zwolnieniu mają dopisek.** Delphi zostawia w pamięci stare bajty, więc zwolniony obiekt wygląda jak żywy. Dopisek ma też wartość, do której droga prowadzi przez zwolniony obiekt, i odmowa oparta na takiej pamięci, na przykład „jest nil” albo „nie ma elementu [5]”. Debugger sprawdza zapis menedżera pamięci Delphi i dopisuje „pamięć już zwolniona”. Gdy zapis nie jest jasny, na przykład przy innym menedżerze pamięci albo gdy wątek stanął w środku jego pracy, dopisek brzmi „nie potwierdzono”. Jednego nie da się wykryć: gdy program zajął to samo miejsce nowym obiektem, widać nowy. Tablica dynamiczna nie ma w pamięci swojego typu, więc na miejscu zwolnionej może być widać tablicę innych wartości.
+- **Wpis linii z adresem za końcem sekcji jest pomijany.** Reszta pliku działa. Pytanie o tę jedną linię mówi, że jej adresu nie da się odczytać. Numer linii w całym jej module ma dopisek „numer linii niepewny”, bo kod pominiętej linii wygląda jak dalszy ciąg poprzedniej, a krok na niej nie stanie. Inne moduły, także z linią o tym samym numerze, dopisku nie mają. Każde inne uszkodzenie nadal odrzuca cały plik.
+- **Odmowa breakpointu podaje najbliższe linie, na których naprawdę da się go ustawić**, z nazwą procedury. Linia z innej procedury albo z innej gałęzi `if` może się w ogóle nie wykonać. Gałęzi debugger nie zna.
 - **Breakpoint powstaje tylko w kodzie zgodnym z plikiem.** Gdy pamięć programu ma w tym miejscu inny bajt, debugger odmawia.
 - **Program uruchomiony przez `start` działa trochę inaczej niż zwykle.** Windows daje mu wtedy stertę do debugowania, więc niezainicjowane dane mogą mieć inne wartości. `attach` tego nie zmienia.
 - **Zatrzymany program nie odpowiada na klikanie.** Jeśli narzędzie klikające czeka na okno, agent nie może zapytać debuggera. Dlatego po 60 s bez pytania, także po `pause`, debugger zapisuje stos ze zmiennymi najwyżej pięciu procedur i wznawia program. Zapis oddaje następne `wait`. Gdy pytanie przyjdzie tuż po takim wznowieniu, ten sam przebieg linii może zatrzymać się drugi raz i podnieść licznik trafień. Każde pytanie zadane wcześniej wyłącza ten limit dla danego zatrzymania, a odpowiedź mówi, że program stoi. Tak samo działa `step`, którego odpowiedź podaje zatrzymanie. Program, który po `start` stoi przed pierwszą instrukcją, czeka bez limitu.
@@ -155,7 +157,7 @@ Testy nie potrzebują Delphi. Część z nich wymusza odmowy Windows przez opcj�
 $env:DELPHI_TEST_FILES = "C:\folder"; cargo test -p symbols --test delphi -- --ignored
 ```
 
-Dwa testy losowe sprawdzają reguły, których złamania nikt by nie zauważył: [stos](crates/session/tests/stack.rs) i [wartości](crates/values/tests/random.rs) są prawdziwe, oznaczone albo nieznane. Dłuższy przebieg:
+Trzy testy losowe sprawdzają reguły, których złamania nikt by nie zauważył: [stos](crates/session/tests/stack.rs), [wartości](crates/values/tests/random.rs) i [numery linii](crates/symbols/tests/lines.rs) są prawdziwe, oznaczone albo nieznane. Dłuższy przebieg:
 
 ```powershell
 $env:ROUNDS = "40000"; cargo test --release -p values --test random

@@ -33,15 +33,31 @@ pub struct StopPlace {
     /// The byte the file has there. No relocation changes the first byte of an
     /// instruction.
     pub code: u8,
+    /// See [`CodePlace::lost_lines`].
+    pub lost_lines: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineError {
     UnknownFile,
-    NoCode {
-        before: Option<u32>,
-        after: Option<u32>,
-    },
+    NoCode(Nearby),
+    /// The line has code, but its address cannot be used.
+    Lost(Nearby),
+}
+
+/// The nearest lines of the file where a breakpoint can stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nearby {
+    pub before: Option<NearLine>,
+    pub after: Option<NearLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearLine {
+    pub line: u32,
+    /// The first one, when several have code of this line.
+    pub procedure: String,
+    pub places: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +65,9 @@ pub struct CodePlace {
     pub procedure: String,
     pub file: String,
     pub line: u32,
+    /// How many lines of the same unit have an address that cannot be used. This
+    /// code may belong to one of them instead.
+    pub lost_lines: usize,
 }
 
 /// What is known about any procedure, also one from a library without lines.
@@ -124,21 +143,52 @@ pub enum FoundClasses {
 
 impl Symbols {
     /// Finds the first instruction of a line in every procedure that contains it.
+    /// Ask [`Symbols::count_lost`] whether some are missing.
     pub fn find_line(&self, file: &str, line: u32) -> Result<Vec<StopPlace>, LineError> {
-        let wanted = file_name(file);
-        let is_wanted = |entry: &&Line| {
-            self.tables
-                .files
-                .get(entry.file)
-                .is_some_and(|name| file_name(name).eq_ignore_ascii_case(wanted))
-        };
-        let in_file: Vec<&Line> = self.tables.lines.iter().filter(is_wanted).collect();
-        if in_file.is_empty() {
+        let is_known = self
+            .tables
+            .files
+            .iter()
+            .any(|name| is_same_file(name, file));
+        if !is_known {
             return Err(LineError::UnknownFile);
         }
+        let is_wanted = |entry: &&Line| self.is_in_file(entry.file, file);
+        let mut in_file: Vec<&Line> = self.tables.lines.iter().filter(is_wanted).collect();
+        // Stable, so the entries of one line stay sorted by address.
+        in_file.sort_by_key(|entry| entry.number);
+        let start = in_file.partition_point(|entry| entry.number < line);
+        let end = in_file.partition_point(|entry| entry.number <= line);
+        let part = |range| in_file.get(range).unwrap_or_default();
+        let found = self.find_stops(part(start..end));
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let mut before = part(0..start).chunk_by(is_same_line).rev();
+        let mut after = part(end..in_file.len()).chunk_by(is_same_line);
+        let nearest = Nearby {
+            before: before.find_map(|entries| self.describe_near(entries)),
+            after: after.find_map(|entries| self.describe_near(entries)),
+        };
+        Err(match self.count_lost(file, line) {
+            0 => LineError::NoCode(nearest),
+            _ => LineError::Lost(nearest),
+        })
+    }
+
+    /// How many times the line has code at an address that cannot be used.
+    pub fn count_lost(&self, file: &str, line: u32) -> usize {
+        let lost = self.tables.lost_lines.values().flatten();
+        lost.filter(|lost| lost.number == line && self.is_in_file(lost.file, file))
+            .count()
+    }
+
+    /// Where the entries of one line can stop, once per procedure.
+    fn find_stops(&self, entries: &[&Line]) -> Vec<StopPlace> {
         let mut found: Vec<(Rva, StopPlace)> = Vec::new();
-        for entry in in_file.iter().filter(|entry| entry.number == line) {
-            // Some records point at data behind the last procedure of a unit.
+        for entry in entries {
+            // The end of a unit is written as a line too, behind its last
+            // procedure.
             let Some(procedure) = self.procedure_at(entry.at) else {
                 continue;
             };
@@ -147,14 +197,21 @@ impl Symbols {
                 found.extend(place.map(|place| (procedure.start, place)));
             }
         }
-        if found.is_empty() {
-            let numbers = || in_file.iter().map(|entry| entry.number);
-            return Err(LineError::NoCode {
-                before: numbers().filter(|number| *number < line).max(),
-                after: numbers().filter(|number| *number > line).min(),
-            });
-        }
-        Ok(found.into_iter().map(|(_, place)| place).collect())
+        found.into_iter().map(|(_, place)| place).collect()
+    }
+
+    fn describe_near(&self, entries: &[&Line]) -> Option<NearLine> {
+        let found = self.find_stops(entries);
+        Some(NearLine {
+            line: entries.first()?.number,
+            procedure: self.name_procedure(self.procedure_at(found.first()?.at)?),
+            places: found.len(),
+        })
+    }
+
+    fn is_in_file(&self, id: usize, file: &str) -> bool {
+        let name = self.tables.files.get(id);
+        name.is_some_and(|name| is_same_file(name, file))
     }
 
     /// Where to stop in a procedure that begins here. Nothing without source.
@@ -179,6 +236,7 @@ impl Symbols {
                 at: line.at,
                 line: line.number,
                 code: self.code_at(line.at)?,
+                lost_lines: self.count_lost_around(procedure),
             })
         })
         .collect()
@@ -200,6 +258,7 @@ impl Symbols {
             procedure: self.name_procedure(procedure),
             file: self.tables.files.get(line.file)?.clone(),
             line: line.number,
+            lost_lines: self.count_lost_around(procedure),
         })
     }
 
@@ -515,7 +574,14 @@ impl Symbols {
             at,
             line: line.number,
             code: self.code_at(at)?,
+            lost_lines: self.count_lost_around(procedure),
         })
+    }
+
+    /// Nothing tells which procedure of its unit a lost line belongs to.
+    fn count_lost_around(&self, procedure: &Procedure) -> usize {
+        let lost = self.tables.lost_lines.get(&procedure.module);
+        lost.map_or(0, Vec::len)
     }
 
     fn describe(
@@ -665,6 +731,14 @@ fn short_name(stored: &str) -> String {
 /// Without names of units the compiler puts `_` before a variable of a unit.
 fn short_global_name(stored: &str) -> String {
     short_name(stored.strip_prefix('_').unwrap_or(stored))
+}
+
+fn is_same_line(a: &&Line, b: &&Line) -> bool {
+    a.number == b.number
+}
+
+fn is_same_file(a: &str, b: &str) -> bool {
+    file_name(a).eq_ignore_ascii_case(file_name(b))
 }
 
 fn file_name(path: &str) -> &str {

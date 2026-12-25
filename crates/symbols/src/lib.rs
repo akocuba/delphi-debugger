@@ -22,8 +22,8 @@ use bytes::Bytes;
 use td32::Tables;
 
 pub use lookup::{
-    CodePlace, FoundClasses, InClass, InnerConstant, LineError, ProcedureInfo, Scope, StopPlace,
-    VariableInfo,
+    CodePlace, FoundClasses, InClass, InnerConstant, LineError, NearLine, Nearby, ProcedureInfo,
+    Scope, StopPlace, VariableInfo,
 };
 pub use pe::ExeIdentity;
 pub use survey::{Group, Place, Record, Survey, Table, TableTotal};
@@ -235,6 +235,12 @@ impl Symbols {
         self.tables.skipped_records
     }
 
+    /// Entries for lines that are left out, because their address lies behind the
+    /// section.
+    pub fn lost_lines(&self) -> Vec<Place> {
+        self.tables.lost_places().collect()
+    }
+
     /// Records that say where in a procedure a variable is in a register.
     pub fn register_ranges(&self) -> usize {
         self.tables.register_ranges
@@ -290,7 +296,9 @@ pub fn inspect(image: &[u8]) -> Inspection {
             None => Err(SymbolsError::NoDebugInfo),
             Some(survey) => match survey.first() {
                 Some(damage) => Err(damage.into()),
-                None if survey.usable.lines == 0 => Err(SymbolsError::NoDebugInfo),
+                None if survey.usable.lines == 0 => {
+                    Err(td32::explain_no_lines(survey.lost_lines.first().copied()))
+                }
                 None => Ok(survey.usable),
             },
         },

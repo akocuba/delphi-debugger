@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use fixtures::sample_exe;
+use fixtures::{sample_exe, sample_exe_with};
 use process::WindowsProgram;
 use serde_json::{Value, json};
 use session::{Address, Debuggee, Memory, Symbols};
@@ -481,7 +481,10 @@ fn explains_refusals() {
         let place = json!({ "file": file, "line": line });
         client.call("set_breakpoint", place).unwrap_err()
     };
-    assert_contains(&set("Sample.pas", 13), &["12 i 14"]);
+    assert_contains(
+        &set("Sample.pas", 13),
+        &["12 (Sample.TSample.Compute) i 14 (Sample.TSample.Compute)."],
+    );
     assert_contains(&set("Other.pas", 1), &["takim pliku", "Program stoi"]);
     let mut other = Client::new(sample_exe(), &[]);
     let own = json!({ "process_id": std::process::id() });
@@ -558,8 +561,77 @@ fn check_exe_reports_numbers_without_names() {
     ];
     assert_contains(&report, &expected);
     assert!(!report.to_lowercase().contains("sample"), "{report}");
+    let lost = check(&sample_exe_with("lost-check", |info| info.lose_line(12)));
+    let expected = [
+        "Informacje TD32: tak, do użycia, pominięte wpisy linii: 1",
+        "Linie: 34",
+        "Pominięte miejsca TD32: 1. pozycja ",
+    ];
+    assert_contains(&lost, &expected);
+    assert!(!lost.contains("nie do odczytania"), "{lost}");
     let own = check(Path::new(env!("CARGO_BIN_EXE_delphi-debugger")));
     assert_contains(&own, &["to nie jest program Win32"]);
+}
+
+const LOST_IN_UNIT: &str = "(numer linii niepewny, 1 wpisu linii w module nie da się odczytać)";
+
+/// The end of a unit, written as a line of a library, as in a real program.
+#[test]
+fn a_lost_end_of_a_unit_only_marks_line_numbers() {
+    let exe = sample_exe_with("lost-end", |info| {
+        info.next_file("Library.pas");
+        info.line(2, 0x0100_0000, 901);
+    });
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("start", json!({}));
+    let mut set = |file, line| client.call("set_breakpoint", json!({ "file": file, "line": line }));
+    assert_eq!(
+        set("Library.pas", 901).unwrap_err().lines().next(),
+        Some(
+            "Program ma w tej linii kod, którego adresu nie da się odczytać. W tym pliku nie ma \
+             linii, na której można ustawić breakpoint."
+        )
+    );
+    assert!(!set("Sample.pas", 12).unwrap().contains("odczytać"));
+    client.call_ok("continue", json!({}));
+    let stop = client.call_ok("wait", json!({}));
+    let place = format!("Sample.TSample.Compute, Sample.pas:12 {LOST_IN_UNIT}");
+    assert_contains(&stop, &[&place]);
+    assert_contains(&client.call_ok("stack", json!({})), &[&place]);
+    let shown = client.call_ok("variables", json!({}));
+    assert_contains(&shown, &[&place, "Doubled = 42"]);
+    let status = client.call_ok("status", json!({}));
+    let (_, report) = status.split_once("Do raportu").unwrap();
+    let lost = "Pominięte miejsca TD32: 1. pozycja ";
+    assert_contains(report, &[lost, "tabela linii", "Wartości nieznane: "]);
+    assert!(!report.contains("Library"), "{report}");
+    client.call_ok("end", json!({}));
+}
+
+/// The code of line 12 looks like line 11, and nobody would notice.
+#[test]
+fn a_lost_line_inside_a_procedure_is_told_everywhere() {
+    let exe = sample_exe_with("lost-line", |info| info.lose_line(12));
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("start", json!({}));
+    let place = |line| json!({ "file": "Sample.pas", "line": line });
+    let lost = client.call("set_breakpoint", place(12)).unwrap_err();
+    assert_eq!(
+        lost.lines().next(),
+        Some(
+            "Program ma w tej linii kod, którego adresu nie da się odczytać. Najbliższe linie, na \
+             których można ustawić breakpoint: 11 (Sample.TSample.Compute) i 14 \
+             (Sample.TSample.Compute)."
+        )
+    );
+    let moved = client.call_ok("set_breakpoint", place(10));
+    assert_contains(&moved, &[&format!("stanie w linii 11 {LOST_IN_UNIT}")]);
+    client.call_ok("continue", json!({}));
+    let stop = client.call_ok("wait", json!({}));
+    assert_contains(&stop, &[&format!("Sample.pas:11 {LOST_IN_UNIT}")]);
+    let step = client.call_ok("step", json!({}));
+    assert_contains(&step, &[&format!("Sample.pas:14 {LOST_IN_UNIT}")]);
+    client.call_ok("end", json!({}));
 }
 
 fn stand_at(client: &mut Client, sample: &mut Running, line: u32) {

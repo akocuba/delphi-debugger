@@ -3,8 +3,8 @@
 
 use fixtures::{CURRENCY, DOUBLE, DebugInfo, EXTENDED, INTEGER, Procedure, build_empty_exe};
 use symbols::{
-    FoundClasses, Inspection, LineError, Member, Rva, Shape, StopPlace, Storage, Symbols,
-    SymbolsError, TypeId,
+    FoundClasses, Inspection, LineError, Member, NearLine, Nearby, Rva, Shape, StopPlace, Storage,
+    Symbols, SymbolsError, TypeId,
 };
 
 const CODE: u16 = 1;
@@ -86,6 +86,7 @@ fn finds_a_line_once_per_procedure() {
         at: Rva(0x1019),
         line: 21,
         code: 0,
+        lost_lines: 0,
     };
     let symbols = read_basket();
     assert_eq!(symbols.find_line("Basket.pas", 21), Ok(vec![place]));
@@ -112,17 +113,26 @@ fn moves_a_begin_line_behind_the_frame_setup() {
         at: Rva(0x1019),
         line: 21,
         code: 0,
+        lost_lines: 0,
     };
     assert_eq!(read_basket().find_line("Basket.pas", 20), Ok(vec![place]));
+}
+
+fn near(line: u32, procedure: &str) -> Option<NearLine> {
+    Some(NearLine {
+        line,
+        procedure: procedure.to_owned(),
+        places: 1,
+    })
 }
 
 #[test]
 fn names_the_nearest_lines_when_a_line_has_no_code() {
     let symbols = read_basket();
-    let nearest = LineError::NoCode {
-        before: Some(23),
-        after: Some(30),
-    };
+    let nearest = LineError::NoCode(Nearby {
+        before: near(23, "Basket.TBasket.Add"),
+        after: near(30, "Basket.TBasket.Show"),
+    });
     assert_eq!(symbols.find_line("Basket.pas", 25), Err(nearest));
     assert_eq!(
         symbols.find_line("Other.pas", 20),
@@ -132,10 +142,12 @@ fn names_the_nearest_lines_when_a_line_has_no_code() {
 
 #[test]
 fn never_stops_on_data_behind_the_code() {
-    let nearest = LineError::NoCode {
-        before: Some(30),
+    let past = read_basket().find_line("Basket.pas", 50);
+    let nearest = LineError::NoCode(Nearby {
+        before: near(30, "Basket.TBasket.Show"),
         after: None,
-    };
+    });
+    assert_eq!(past.as_ref(), Err(&nearest));
     assert_eq!(read_basket().find_line("Basket.pas", 40), Err(nearest));
 }
 

@@ -9,6 +9,7 @@ fn place() -> CodePlace {
         procedure: "Unit1.Show".to_owned(),
         file: "Unit1.pas".to_owned(),
         line: 5,
+        lost_lines: 0,
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use process::{AttachError, Found};
 use session::{
     Breakpoint, Call, Code, CodePlace, DebuggeeError, Ending, Exception, ExeIdentity, How,
-    LineError, Nearest, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
+    LineError, Nearby, Nearest, Refused, Stack, StackEnd, StepNote, StepProgress, ThreadId,
 };
 use symbols::SymbolsError;
 
@@ -87,14 +87,13 @@ pub fn describe_refusal(refused: &Refused) -> String {
         Refused::Line(LineError::UnknownFile) => {
             "Program nie ma informacji o takim pliku.".to_owned()
         }
-        Refused::Line(LineError::NoCode { before, after }) => {
-            let nearest = [before, after].into_iter().flatten();
-            let nearest: Vec<_> = nearest.map(u32::to_string).collect();
-            format!(
-                "Ta linia nie ma kodu. Najbliższe linie z kodem: {}.",
-                nearest.join(" i ")
-            )
+        Refused::Line(LineError::NoCode(nearest)) => {
+            format!("Ta linia nie ma kodu. {}", describe_nearby(nearest))
         }
+        Refused::Line(LineError::Lost(nearest)) => format!(
+            "Program ma w tej linii kod, którego adresu nie da się odczytać. {}",
+            describe_nearby(nearest)
+        ),
         Refused::DifferentCode => {
             "Program w pamięci ma w tym miejscu inny kod niż plik exe, więc numery linii mogą \
              być błędne. Breakpoint nie jest ustawiony."
@@ -129,6 +128,27 @@ pub fn describe_refusal(refused: &Refused) -> String {
     }
 }
 
+/// A line of another procedure may never run, so the procedure is named.
+fn describe_nearby(nearest: &Nearby) -> String {
+    let lines = [&nearest.before, &nearest.after].into_iter().flatten();
+    let lines: Vec<_> = lines
+        .map(|near| {
+            let places = match near.places {
+                1 => String::new(),
+                count => format!(", miejsc w kodzie: {count}"),
+            };
+            format!("{} ({}{places})", near.line, near.procedure)
+        })
+        .collect();
+    match lines.as_slice() {
+        [] => "W tym pliku nie ma linii, na której można ustawić breakpoint.".to_owned(),
+        lines => format!(
+            "Najbliższe linie, na których można ustawić breakpoint: {}.",
+            lines.join(" i ")
+        ),
+    }
+}
+
 pub fn list_processes<'a>(found: impl Iterator<Item = &'a Found>) -> String {
     let lines = found.map(|process| {
         let path = process.path.as_ref();
@@ -151,8 +171,25 @@ pub fn list_processes<'a>(found: impl Iterator<Item = &'a Found>) -> String {
 
 pub fn describe_place(place: Option<&CodePlace>) -> String {
     match place {
-        Some(place) => format!("{}, {}:{}", place.procedure, place.file, place.line),
+        Some(place) => format!(
+            "{}, {}:{}{}",
+            place.procedure,
+            place.file,
+            place.line,
+            describe_lost_lines(place.lost_lines)
+        ),
         None => "kod bez informacji o liniach".to_owned(),
+    }
+}
+
+/// An entry that cannot be used may be the one for this code.
+fn describe_lost_lines(count: usize) -> String {
+    let entries = if count == 1 { "wpisu" } else { "wpisów" };
+    match count {
+        0 => String::new(),
+        _ => {
+            format!(" (numer linii niepewny, {count} {entries} linii w module nie da się odczytać)")
+        }
     }
 }
 
@@ -414,12 +451,19 @@ pub fn describe_breakpoint(breakpoint: &Breakpoint) -> String {
     if breakpoint.line != breakpoint.requested_line {
         let _ = write!(
             text,
-            ". Linia {} tylko przygotowuje procedurę, więc program stanie w linii {}",
-            breakpoint.requested_line, breakpoint.line
+            ". Linia {} tylko przygotowuje procedurę, więc program stanie w linii {}{}",
+            breakpoint.requested_line,
+            breakpoint.line,
+            describe_lost_lines(breakpoint.lost_lines)
         );
     }
     if breakpoint.places.len() > 1 {
         let _ = write!(text, ", miejsc w kodzie: {}", breakpoint.places.len());
+    }
+    if breakpoint.lost_places > 0 {
+        text.push_str(
+            ". Ta linia ma też kod, którego adresu nie da się odczytać, tam program nie stanie",
+        );
     }
     text
 }
@@ -499,12 +543,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_breakpoint_tells_about_places_it_cannot_reach() {
+        let mut breakpoint = Breakpoint {
+            id: 1,
+            file: "Unit1.pas".to_owned(),
+            requested_line: 5,
+            line: 5,
+            places: vec![session::Address(0x1000)],
+            lost_places: 0,
+            lost_lines: 2,
+            hits: 0,
+        };
+        // The line was asked for, so nothing about it is doubtful.
+        let text = describe_breakpoint(&breakpoint);
+        assert_eq!(text, "Breakpoint 1: Unit1.pas:5, trafienia: 0");
+        breakpoint.lost_places = 1;
+        assert!(describe_breakpoint(&breakpoint).ends_with(
+            "Ta linia ma też kod, którego adresu nie da się odczytać, tam program nie stanie"
+        ));
+    }
+
+    #[test]
     fn limits_the_list_of_threads() {
         let nearest = |line| Nearest {
             place: CodePlace {
                 procedure: "Unit1.Work".to_owned(),
                 file: "Unit1.pas".to_owned(),
                 line,
+                lost_lines: 0,
             },
             is_certain: false,
         };

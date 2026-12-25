@@ -14,7 +14,7 @@ mod types;
 
 pub use types::METHOD;
 
-pub use build::{sample_client, sample_exe};
+pub use build::{sample_client, sample_exe, sample_exe_with};
 pub use heap::DelphiHeap;
 pub use memory::MemoryPieces;
 pub use sample::{SAMPLE_CLASS, SAMPLE_FILE, SampleLines, add_debug_info};
@@ -24,17 +24,27 @@ pub const DOUBLE: u32 = 0x41;
 pub const CURRENCY: u32 = 0x04;
 pub const EXTENDED: u32 = 0x42;
 
-/// Debug information of one unit.
+/// Debug information of one unit, or of several after [`DebugInfo::next_unit`].
 pub struct DebugInfo {
     names: Vec<String>,
     types: Vec<Vec<u8>>,
     symbols: Vec<u8>,
     unit: Option<u32>,
-    lines: Vec<(u16, u32, u16)>,
+    lines: Vec<LineEntry>,
     file: u32,
+    /// The tables of the units before this one.
+    finished: Vec<(u16, u16, Vec<u8>)>,
+    module: u16,
     /// Where procedures with a frame begin in the code section, and the code that
     /// follows the frame.
     frames: Vec<(u32, Vec<u8>)>,
+}
+
+struct LineEntry {
+    file: u32,
+    section: u16,
+    distance: u32,
+    number: u16,
 }
 
 /// Before the first symbol.
@@ -64,6 +74,8 @@ impl DebugInfo {
             unit: None,
             lines: Vec::new(),
             file: 0,
+            finished: Vec::new(),
+            module: 1,
             frames: Vec::new(),
         };
         info.file = info.name(file);
@@ -168,7 +180,49 @@ impl DebugInfo {
     }
 
     pub fn line(&mut self, section: u16, distance: u32, number: u16) {
-        self.lines.push((section, distance, number));
+        self.lines.push(LineEntry {
+            file: self.file,
+            section,
+            distance,
+            number,
+        });
+    }
+
+    /// Gives a line an address behind its section, as some programs have.
+    pub fn lose_line(&mut self, number: u16) {
+        let lost = self.lines.iter_mut().filter(|line| line.number == number);
+        lost.for_each(|line| line.distance = u32::MAX / 2);
+    }
+
+    /// The lines that follow come from another file, as the ones of generic code
+    /// from a library do.
+    pub fn next_file(&mut self, file: &str) {
+        self.file = self.name(file);
+    }
+
+    /// Everything that follows belongs to another unit with its own file.
+    pub fn next_unit(&mut self, name: &str, file: &str) {
+        self.finish_unit();
+        self.module += 1;
+        self.unit(name);
+        self.next_file(file);
+    }
+
+    fn finish_unit(&mut self) {
+        let tables = self.build_unit();
+        self.finished.extend(tables);
+        self.unit = None;
+        self.symbols.clear();
+        self.lines.clear();
+    }
+
+    fn build_unit(&self) -> Vec<(u16, u16, Vec<u8>)> {
+        let unit = self.unit.map(|name| words(&[0, 0, name, 0, 0]));
+        let mut tables = Vec::new();
+        tables.extend(unit.map(|data| (0x120, self.module, data)));
+        tables.push((0x125, self.module, self.build_symbols()));
+        tables.push((0x127, self.module, self.build_lines()));
+        tables
     }
 
     /// Adds a record of any kind, also one the reader does not know.
@@ -181,14 +235,12 @@ impl DebugInfo {
 
     /// The complete block with its trailer, ready to follow a program.
     pub fn build(&self) -> Vec<u8> {
-        let unit = self.unit.map(|name| (0x120, 1, words(&[0, 0, name, 0, 0])));
-        let others = [
-            (0x125_u16, 1_u16, self.build_symbols()),
-            (0x127, 1, self.build_lines()),
-            (0x12b, 0, self.build_types()),
+        let shared = [
+            (0x12b_u16, 0_u16, self.build_types()),
             (0x130, 0, self.build_names()),
         ];
-        let parts: Vec<_> = unit.into_iter().chain(others).collect();
+        let own = self.build_unit();
+        let parts: Vec<_> = self.finished.iter().chain(&own).chain(&shared).collect();
         let mut block = b"FB09".to_vec();
         block.extend([0; 4]);
         let mut directory = Vec::new();
@@ -224,29 +276,41 @@ impl DebugInfo {
         data
     }
 
-    /// One file with one part per section.
+    /// One part for every run of lines in the same file and section.
     fn build_lines(&self) -> Vec<u8> {
-        let mut sections: Vec<u16> = self.lines.iter().map(|line| line.0).collect();
-        sections.dedup();
-        let mut data = vec![1, 0];
-        data.extend(count(&sections).to_le_bytes().iter().take(2));
-        data.extend(8_u32.to_le_bytes());
-        data.extend(count(&sections).to_le_bytes().iter().take(2));
-        data.extend(self.file.to_le_bytes());
-        let mut parts = Vec::new();
-        for section in &sections {
-            data.extend((8 + 6 + 4 * count(&sections) + count(&parts)).to_le_bytes());
-            let lines = || self.lines.iter().filter(|line| line.0 == *section);
-            parts.extend(section.to_le_bytes());
-            parts.extend(
-                u16::try_from(lines().count())
-                    .unwrap_or(u16::MAX)
-                    .to_le_bytes(),
-            );
-            parts.extend(lines().flat_map(|line| line.1.to_le_bytes()));
-            parts.extend(lines().flat_map(|line| line.2.to_le_bytes()));
+        let mut files: Vec<u32> = self.lines.iter().map(|line| line.file).collect();
+        files.dedup();
+        if files.is_empty() {
+            files.push(self.file);
         }
-        data.extend(parts);
+        let mut data = vec![];
+        data.extend(half(files.len()));
+        data.extend([0; 2]);
+        let first = 4 + 4 * count(&files);
+        let mut blocks = Vec::new();
+        for file in &files {
+            data.extend((first + count(&blocks)).to_le_bytes());
+            let start = first + count(&blocks);
+            blocks.extend(self.build_file(*file, start));
+        }
+        data.extend(blocks);
+        data
+    }
+
+    fn build_file(&self, file: u32, start: u32) -> Vec<u8> {
+        let own: Vec<_> = self.lines.iter().filter(|line| line.file == file).collect();
+        let parts: Vec<_> = own.chunk_by(|a, b| a.section == b.section).collect();
+        let mut data = half(parts.len()).to_vec();
+        data.extend(file.to_le_bytes());
+        let mut blocks = Vec::new();
+        for lines in &parts {
+            data.extend((start + 6 + 4 * count(&parts) + count(&blocks)).to_le_bytes());
+            blocks.extend(lines[0].section.to_le_bytes());
+            blocks.extend(half(lines.len()));
+            blocks.extend(lines.iter().flat_map(|line| line.distance.to_le_bytes()));
+            blocks.extend(lines.iter().flat_map(|line| line.number.to_le_bytes()));
+        }
+        data.extend(blocks);
         data
     }
 
@@ -275,6 +339,10 @@ impl DebugInfo {
         }
         data
     }
+}
+
+fn half(number: usize) -> [u8; 2] {
+    u16::try_from(number).unwrap_or(u16::MAX).to_le_bytes()
 }
 
 /// Headers of a Win32 program with one empty code section at 0x1000 and one

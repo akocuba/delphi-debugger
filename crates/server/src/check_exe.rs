@@ -10,6 +10,8 @@ use symbols::{Place, Survey, SymbolsError, TableTotal};
 
 /// The kind of table that every module has one of.
 const MODULES: u16 = 0x120;
+/// More of the same kind tell nothing new.
+const MOST_LOST: usize = 3;
 
 pub fn run(path: &Path) -> Result<String, String> {
     let started = Instant::now();
@@ -23,7 +25,11 @@ pub fn run(path: &Path) -> Result<String, String> {
     let mut report = vec![crate::options::describe_version()];
     match &found.debug_info {
         Ok(counts) => {
-            report.push("Informacje TD32: tak".to_owned());
+            let lost = found.survey.as_ref().map_or(0, |s| s.lost_lines.len());
+            report.push(match lost {
+                0 => "Informacje TD32: tak".to_owned(),
+                _ => format!("Informacje TD32: tak, do użycia, pominięte wpisy linii: {lost}"),
+            });
             report.push(format!("Linie: {}", counts.lines));
             report.push(format!(
                 "Procedury z liniami: {}, w tym bez ramki: {}",
@@ -63,6 +69,7 @@ pub fn run(path: &Path) -> Result<String, String> {
     }
     if let Some(survey) = &found.survey {
         report.extend(describe_tables(survey));
+        report.push(describe_lost_lines(&survey.lost_lines));
         report.extend(describe_places(survey));
     }
     report.push(match found.packages {
@@ -105,6 +112,22 @@ fn describe_tables(survey: &Survey) -> Vec<String> {
         )
     }));
     report
+}
+
+/// Entries for lines that the debugger leaves out.
+pub fn describe_lost_lines(places: &[Place]) -> String {
+    let mut parts: Vec<_> = places.iter().take(MOST_LOST).map(describe_place).collect();
+    if places.len() > MOST_LOST {
+        parts.push(format!("dalszych: {}", places.len() - MOST_LOST));
+    }
+    match parts.as_slice() {
+        [] => "Pominięte miejsca TD32: 0".to_owned(),
+        parts => format!(
+            "Pominięte miejsca TD32: {}. {}",
+            places.len(),
+            parts.join("; ")
+        ),
+    }
 }
 
 fn describe_places(survey: &Survey) -> Vec<String> {

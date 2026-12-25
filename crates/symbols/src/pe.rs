@@ -83,21 +83,17 @@ fn read_section(file: Bytes, at: usize) -> Result<Section, Damage> {
 impl Headers {
     /// Turns the section number and distance used by debug records into an address.
     pub fn to_rva(&self, section: u16, distance: u32, at: usize) -> Result<Rva, Damage> {
-        let number = usize::from(section);
-        let section = number
+        self.find_section(section, at)?.to_rva(distance, at)
+    }
+
+    pub fn find_section(&self, number: u16, at: usize) -> Result<&Section, Damage> {
+        let number = usize::from(number);
+        number
             .checked_sub(1)
             .and_then(|index| self.sections.get(index))
             .ok_or_else(|| {
                 Damage::new(at, "section number outside the program")
                     .because(number, self.sections.len())
-            })?;
-        Some(distance)
-            .filter(|distance| *distance <= section.virtual_size)
-            .and_then(|distance| section.rva.checked_add(distance))
-            .map(Rva)
-            .ok_or_else(|| {
-                Damage::new(at, "address outside its section")
-                    .because(to_count(distance), to_count(section.virtual_size))
             })
     }
 
@@ -111,6 +107,19 @@ impl Headers {
             })
             .next()
             .ok_or(overflow(0))
+    }
+}
+
+impl Section {
+    pub fn to_rva(&self, distance: u32, at: usize) -> Result<Rva, Damage> {
+        Some(distance)
+            .filter(|distance| *distance <= self.virtual_size)
+            .and_then(|distance| self.rva.checked_add(distance))
+            .map(Rva)
+            .ok_or_else(|| {
+                Damage::new(at, "address outside its section")
+                    .because(to_count(distance), to_count(self.virtual_size))
+            })
     }
 }
 

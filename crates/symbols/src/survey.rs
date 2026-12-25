@@ -29,6 +29,9 @@ pub struct Survey {
     pub files: usize,
     /// What a reader that leaves out the unusable places would know.
     pub usable: DebugInfoCounts,
+    /// Entries for lines that are left out, because their address lies behind the
+    /// section. The rest of the file is used, so they do not count below.
+    pub lost_lines: Vec<Place>,
     /// How many places cannot be used.
     pub total: usize,
     /// The ones in tables that belong to no single module.

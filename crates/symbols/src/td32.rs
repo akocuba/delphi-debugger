@@ -6,7 +6,7 @@
 
 mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -71,6 +71,8 @@ pub(crate) struct Tables {
     pub has_units: bool,
     /// Sorted by address.
     pub lines: Vec<Line>,
+    /// By module.
+    pub lost_lines: BTreeMap<u16, Vec<LostLine>>,
     pub files: Vec<String>,
     pub register_ranges: usize,
     pub skipped_records: usize,
@@ -132,6 +134,15 @@ pub(crate) struct Line {
     pub file: usize,
 }
 
+/// An entry for a line whose address lies behind its section. Everything else in
+/// it can be read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LostLine {
+    pub number: u32,
+    pub file: usize,
+    pub place: Place,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NameId(usize);
 
@@ -141,9 +152,14 @@ pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, Symb
     reader.read(base)?;
     let tables = reader.tables;
     if tables.lines.is_empty() {
-        return Err(SymbolsError::NoDebugInfo);
+        return Err(explain_no_lines(tables.lost_places().next()));
     }
     Ok(tables)
+}
+
+/// A program that has only lines without an address is damaged.
+pub(crate) fn explain_no_lines(lost: Option<Place>) -> SymbolsError {
+    lost.map_or(SymbolsError::NoDebugInfo, |lost| lost.damage.into())
 }
 
 /// Reads the tables like [`read_tables`], but goes on after a place that cannot
@@ -166,6 +182,7 @@ pub(crate) fn survey_tables(file: Bytes, headers: &Headers) -> Option<Survey> {
         modules: tables.modules.len(),
         procedures: tables.procedures.len(),
         files: tables.files.len(),
+        lost_lines: tables.lost_places().collect(),
         usable: tables.count(),
         ..reader.survey?
     })
@@ -653,11 +670,24 @@ impl<'a> Reader<'a> {
         for index in 0..count {
             let address = offset(addresses, index, 4)?;
             let distance = self.file.u32(address)?;
-            self.tables.lines.push(Line {
-                at: self.headers.to_rva(section, distance, address)?,
-                number: u32::from(self.file.u16(offset(numbers, index, 2)?)?),
-                file,
-            });
+            let number = u32::from(self.file.u16(offset(numbers, index, 2)?)?);
+            let section = self.headers.find_section(section, address)?;
+            match section.to_rva(distance, address) {
+                Ok(at) => self.tables.lines.push(Line { at, number, file }),
+                Err(damage) => {
+                    let place = Place {
+                        damage,
+                        table: Some(*entry),
+                        record: None,
+                    };
+                    let lost = self.tables.lost_lines.entry(entry.module).or_default();
+                    lost.push(LostLine {
+                        number,
+                        file,
+                        place,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -728,6 +758,10 @@ impl Tables {
     pub fn find_classes(&self, name: &str) -> &[TypeId] {
         let found = self.class_names.get(&name.to_lowercase());
         found.map_or(&[], Vec::as_slice)
+    }
+
+    pub fn lost_places(&self) -> impl Iterator<Item = Place> {
+        self.lost_lines.values().flatten().map(|lost| lost.place)
     }
 
     pub fn count(&self) -> DebugInfoCounts {

@@ -18,7 +18,8 @@ pub use look_up::{
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
 pub use symbols::{
-    CodePlace, Enumeration, ExeIdentity, InClass, LineError, Member, Symbols, TypeId,
+    CodePlace, Enumeration, ExeIdentity, InClass, LineError, Member, NearLine, Nearby, Symbols,
+    TypeId,
 };
 pub use values::{
     Address, Declared, Doubt, Elements, Field, Fields, Life, Memory, Miss, MissingField, PathError,
@@ -108,6 +109,11 @@ pub struct Breakpoint {
     pub line: u32,
     /// One line can have code in several procedures.
     pub places: Vec<Address>,
+    /// How many more places the requested line has whose address cannot be used.
+    /// The program does not stop there.
+    pub lost_places: usize,
+    /// The program may really stop at another line, see [`CodePlace::lost_lines`].
+    pub lost_lines: usize,
     pub hits: u32,
 }
 
@@ -315,6 +321,8 @@ impl<D: Debuggee> Session<D> {
                 .iter()
                 .map(|place| Address(base.wrapping_add(place.at.0)))
                 .collect(),
+            lost_places: self.symbols.count_lost(file, line),
+            lost_lines: found.first().map_or(0, |place| place.lost_lines),
             hits: 0,
         };
         for (place, at) in found.iter().zip(&breakpoint.places) {
