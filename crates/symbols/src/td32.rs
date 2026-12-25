@@ -8,9 +8,11 @@ mod types;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Instant;
 
-use crate::bytes::{Bytes, offset, to_size};
+use crate::bytes::{Bytes, offset, to_count, to_size};
 use crate::pe::Headers;
+use crate::survey::{Place, Record, Survey, Table};
 use crate::{
     ClassInfo, Damage, DebugInfoCounts, FieldInfo, Member, Rva, Shape, Storage, SymbolsError,
     TypeId,
@@ -21,6 +23,10 @@ const MARK: &[u8] = b"FB09";
 /// Delphi leaves a short gap between the section start and the mark.
 const MARK_SEARCH: usize = 4096;
 const FIRST_STORED_TYPE: u32 = 0x1000;
+
+/// Stands for the place of a type record that cannot be read. Only a survey goes
+/// on after one.
+const UNREADABLE: usize = usize::MAX;
 
 const MODULE: u16 = 0x120;
 const SYMBOLS: u16 = 0x125;
@@ -73,7 +79,7 @@ pub(crate) struct Tables {
 #[derive(Debug)]
 pub(crate) struct Class {
     name: NameId,
-    size: u16,
+    size: u32,
     /// Nothing when they are written in an unknown way.
     members: Option<Members>,
 }
@@ -129,45 +135,40 @@ pub(crate) struct Line {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NameId(usize);
 
-struct Entry {
-    kind: u16,
-    module: u16,
-    start: usize,
-    end: usize,
-}
-
 pub(crate) fn read_tables(file: Bytes, headers: &Headers) -> Result<Tables, SymbolsError> {
     let base = find_mark(file, headers).ok_or(SymbolsError::NoDebugInfo)?;
-    let entries = read_directory(file, base)?;
-    let mut reader = Reader {
-        file,
-        headers,
-        tables: Tables::default(),
-        records: Vec::new(),
-    };
-    // Other tables refer to names and types by number.
-    for kind in [NAMES, MODULE, TYPES, SYMBOLS, LINES] {
-        for entry in entries.iter().filter(|entry| entry.kind == kind) {
-            match kind {
-                NAMES => reader.read_names(entry)?,
-                MODULE => reader.read_module(entry)?,
-                TYPES => reader.read_types(entry)?,
-                SYMBOLS => reader.read_symbols(entry)?,
-                _ => reader.read_lines(entry)?,
-            }
-        }
-    }
-    let mut tables = reader.tables;
-    tables.records = reader.records;
-    tables.procedures.sort_by_key(|procedure| procedure.start);
-    tables.lines.sort_by_key(|line| line.at);
-    let mut globals = tables.globals.iter();
-    let has_units = globals.any(|variable| tables.name(variable.name, file).starts_with('@'));
-    tables.has_units = has_units;
+    let mut reader = Reader::new(file, headers, None);
+    reader.read(base)?;
+    let tables = reader.tables;
     if tables.lines.is_empty() {
         return Err(SymbolsError::NoDebugInfo);
     }
     Ok(tables)
+}
+
+/// Reads the tables like [`read_tables`], but goes on after a place that cannot
+/// be used.
+pub(crate) fn survey_tables(file: Bytes, headers: &Headers) -> Option<Survey> {
+    let base = find_mark(file, headers)?;
+    let survey = Survey {
+        start: base,
+        sections: headers.sections.len(),
+        ..Survey::default()
+    };
+    let mut reader = Reader::new(file, headers, Some(survey));
+    let read = reader.read(base);
+    // Nothing is left to stop at, because every step below allows damage.
+    reader.allow(read, None).ok()?;
+    let tables = reader.tables;
+    Some(Survey {
+        names: tables.names.len(),
+        types: tables.types.len(),
+        modules: tables.modules.len(),
+        procedures: tables.procedures.len(),
+        files: tables.files.len(),
+        usable: tables.count(),
+        ..reader.survey?
+    })
 }
 
 fn find_mark(file: Bytes, headers: &Headers) -> Option<usize> {
@@ -192,48 +193,16 @@ fn find_appended_mark(file: Bytes) -> Option<usize> {
     (file.take(start, 4).ok()? == MARK).then_some(start)
 }
 
-fn read_directory(file: Bytes, base: usize) -> Result<Vec<Entry>, Damage> {
-    let mut entries = Vec::new();
-    let mut block = file.size(offset(base, 1, 4)?)?;
-    let mut previous = 0;
-    while block != 0 {
-        let at = offset(base, 1, block)?;
-        if block <= previous {
-            return Err(Damage {
-                offset: at,
-                reason: "directory blocks form a loop",
-            });
-        }
-        previous = block;
-        let header = usize::from(file.u16(at)?);
-        let width = usize::from(file.u16(offset(at, 1, 2)?)?);
-        let count = file.size(offset(at, 1, 4)?)?;
-        if width < 12 {
-            return Err(Damage {
-                offset: at,
-                reason: "directory entries are too short",
-            });
-        }
-        let first = offset(at, 1, header)?;
-        file.take(first, offset(0, count, width)?)?;
-        for index in 0..count {
-            entries.push(read_entry(file, base, offset(first, index, width)?)?);
-        }
-        block = file.size(offset(at, 1, 8)?)?;
-    }
-    Ok(entries)
-}
-
-fn read_entry(file: Bytes, base: usize, at: usize) -> Result<Entry, Damage> {
-    let start = offset(base, 1, file.size(offset(at, 1, 4)?)?)?;
-    let length = file.size(offset(at, 1, 8)?)?;
-    file.take(start, length)?;
-    Ok(Entry {
-        kind: file.u16(at)?,
-        module: file.u16(offset(at, 1, 2)?)?,
-        start,
-        end: offset(start, 1, length)?,
-    })
+/// What surrounds a record in a table of symbols.
+#[derive(Default)]
+struct Scopes {
+    /// Procedures and blocks around the current record. A block belongs to the
+    /// procedure outside it. Nothing for a procedure that cannot be read.
+    open: Vec<Option<usize>>,
+    /// Where the record of a procedure stands in this table.
+    starts: HashMap<u32, Rva>,
+    /// The place of the record around every procedure of this table.
+    outer: Vec<u32>,
 }
 
 struct Reader<'a> {
@@ -242,11 +211,136 @@ struct Reader<'a> {
     tables: Tables,
     /// Where every type is described.
     records: Vec<usize>,
+    /// Collects the places that cannot be used. Without it the first one stops
+    /// the reader.
+    survey: Option<Survey>,
+    /// The table being read.
+    table: Option<Table>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(file: Bytes<'a>, headers: &'a Headers, survey: Option<Survey>) -> Self {
+        Self {
+            file,
+            headers,
+            tables: Tables::default(),
+            records: Vec::new(),
+            survey,
+            table: None,
+        }
+    }
+
+    fn read(&mut self, base: usize) -> Result<(), Damage> {
+        let mut entries = Vec::new();
+        let read = self.read_directory(base, &mut entries);
+        self.allow(read, None)?;
+        if let Some(survey) = &mut self.survey {
+            entries.iter().for_each(|entry| survey.add_table(entry));
+        }
+        // Other tables refer to names and types by number.
+        for kind in [NAMES, MODULE, TYPES, SYMBOLS, LINES] {
+            let started = Instant::now();
+            for entry in entries.iter().filter(|entry| entry.kind == kind) {
+                self.table = Some(*entry);
+                let read = match kind {
+                    NAMES => self.read_names(entry),
+                    MODULE => self.read_module(entry),
+                    TYPES => self.read_types(entry),
+                    SYMBOLS => self.read_symbols(entry),
+                    _ => self.read_lines(entry),
+                };
+                self.allow(read, None)?;
+            }
+            if let Some(survey) = &mut self.survey {
+                survey.add_time(kind, started.elapsed());
+            }
+        }
+        self.table = None;
+        let (file, tables) = (self.file, &mut self.tables);
+        tables.records = std::mem::take(&mut self.records);
+        tables.procedures.sort_by_key(|procedure| procedure.start);
+        tables.lines.sort_by_key(|line| line.at);
+        let mut globals = tables.globals.iter();
+        let has_units = globals.any(|variable| tables.name(variable.name, file).starts_with('@'));
+        tables.has_units = has_units;
+        Ok(())
+    }
+
+    /// Nothing for a place that cannot be used, when a survey is made. Otherwise
+    /// the damage stops the reader.
+    fn allow<T>(
+        &mut self,
+        read: Result<T, Damage>,
+        record: Option<usize>,
+    ) -> Result<Option<T>, Damage> {
+        let damage = match read {
+            Ok(found) => return Ok(Some(found)),
+            Err(damage) => damage,
+        };
+        let record = record.and_then(|at| self.describe_record(at).ok());
+        let Some(survey) = &mut self.survey else {
+            return Err(damage);
+        };
+        survey.add_place(Place {
+            damage,
+            table: self.table,
+            record,
+        });
+        Ok(None)
+    }
+
+    fn describe_record(&self, at: usize) -> Result<Record, Damage> {
+        Ok(Record {
+            start: at,
+            length: self.file.u16(at)?,
+            kind: self.file.u16(offset(at, 1, 2)?)?,
+        })
+    }
+
+    fn read_directory(&mut self, base: usize, entries: &mut Vec<Table>) -> Result<(), Damage> {
+        let file = self.file;
+        let mut block = file.size(offset(base, 1, 4)?)?;
+        let mut previous = 0;
+        while block != 0 {
+            let at = offset(base, 1, block)?;
+            if block <= previous {
+                let damage = Damage::new(at, "directory blocks form a loop");
+                return Err(damage.because(block, previous));
+            }
+            previous = block;
+            let header = usize::from(file.u16(at)?);
+            let width = usize::from(file.u16(offset(at, 1, 2)?)?);
+            let count = file.size(offset(at, 1, 4)?)?;
+            if width < 12 {
+                let damage = Damage::new(at, "directory entries are too short");
+                return Err(damage.because(width, 12));
+            }
+            let first = offset(at, 1, header)?;
+            file.take(first, offset(0, count, width)?)?;
+            for index in 0..count {
+                let read = self.read_entry(base, offset(first, index, width)?);
+                entries.extend(self.allow(read, None)?);
+            }
+            block = file.size(offset(at, 1, 8)?)?;
+        }
+        Ok(())
+    }
+
+    fn read_entry(&self, base: usize, at: usize) -> Result<Table, Damage> {
+        let file = self.file;
+        let start = offset(base, 1, file.size(offset(at, 1, 4)?)?)?;
+        let length = file.size(offset(at, 1, 8)?)?;
+        file.take(start, length)?;
+        Ok(Table {
+            kind: file.u16(at)?,
+            module: file.u16(offset(at, 1, 2)?)?,
+            start,
+            end: offset(start, 1, length)?,
+        })
+    }
+
     /// A length byte, the text and a zero. Longer texts continue in 256-byte steps.
-    fn read_names(&mut self, entry: &Entry) -> Result<(), Damage> {
+    fn read_names(&mut self, entry: &Table) -> Result<(), Damage> {
         let count = self.file.u32(entry.start)?;
         let mut at = offset(entry.start, 1, 4)?;
         for _ in 0..count {
@@ -256,10 +350,15 @@ impl Reader<'_> {
                 end = offset(end, 1, 256)?;
             }
             if end >= entry.end {
-                return Err(Damage {
-                    offset: at,
-                    reason: "a name reaches past its table",
-                });
+                return Err(
+                    Damage::new(at, "a name reaches past its table").because(end, entry.end)
+                );
+            }
+            if let Some(survey) = &mut self.survey
+                && end.saturating_sub(start) > usize::from(u8::MAX)
+            {
+                survey.long_names = survey.long_names.saturating_add(1);
+                survey.first_long_name.get_or_insert(at);
             }
             self.tables.names.push(start..end);
             at = offset(end, 1, 1)?;
@@ -267,56 +366,58 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn read_module(&mut self, entry: &Entry) -> Result<(), Damage> {
+    fn read_module(&mut self, entry: &Table) -> Result<(), Damage> {
         let name = self.read_name_id(offset(entry.start, 1, 8)?)?;
         self.tables.modules.insert(entry.module, name);
         Ok(())
     }
 
-    fn read_types(&mut self, entry: &Entry) -> Result<(), Damage> {
+    fn read_types(&mut self, entry: &Table) -> Result<(), Damage> {
         let count = self.file.size(offset(entry.start, 1, 4)?)?;
         let first = offset(entry.start, 1, 8)?;
         self.file.take(first, offset(0, count, 4)?)?;
-        let records = (0..count)
-            .map(|index| {
-                let position = self.file.size(offset(first, index, 4)?)?;
-                let at = offset(entry.start, 1, position)?;
-                let length = usize::from(self.file.u16(at)?);
-                self.file.take(at, offset(2, 1, length)?)?;
-                if length < 2 {
-                    return Err(Damage {
-                        offset: at,
-                        reason: "a type record is too short",
-                    });
-                }
-                Ok(at)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = Vec::with_capacity(count);
+        for index in 0..count {
+            let found = self.find_type_record(entry, offset(first, index, 4)?);
+            records.push(self.allow(found, None)?.unwrap_or(UNREADABLE));
+        }
         self.records = records;
         let numbered = self.records.iter().copied().zip(FIRST_STORED_TYPE..);
         let numbered: Vec<_> = numbered.collect();
         for (at, number) in &numbered {
-            let shape = self.read_shape(*at, TypeId(*number))?;
+            let shape = if *at == UNREADABLE {
+                Shape::Unsupported
+            } else {
+                let shape = self.read_shape(*at, TypeId(*number));
+                let shape = self.allow(shape, Some(*at))?;
+                shape.unwrap_or(Shape::Unsupported)
+            };
             self.tables.types.push(shape);
         }
-        for (at, number) in numbered {
+        for (at, number) in numbered.into_iter().filter(|(at, _)| *at != UNREADABLE) {
             if [CLASS_RECORD, RECORD_RECORD].contains(&self.file.u16(offset(at, 1, 2)?)?) {
-                self.read_class(at, TypeId(number))?;
+                let read = self.read_class(at, TypeId(number));
+                self.allow(read, Some(at))?;
             }
         }
         self.tables.mark_interfaces(self.file);
         Ok(())
     }
 
-    fn read_symbols(&mut self, entry: &Entry) -> Result<(), Damage> {
+    fn find_type_record(&self, entry: &Table, position: usize) -> Result<usize, Damage> {
+        let at = offset(entry.start, 1, self.file.size(position)?)?;
+        let length = usize::from(self.file.u16(at)?);
+        self.file.take(at, offset(2, 1, length)?)?;
+        if length < 2 {
+            return Err(Damage::new(at, "a type record is too short").because(length, 2));
+        }
+        Ok(at)
+    }
+
+    fn read_symbols(&mut self, entry: &Table) -> Result<(), Damage> {
         let mut at = offset(entry.start, 1, 4)?;
-        // Procedures and blocks around the current record. A block belongs to
-        // the procedure outside it.
-        let mut open: Vec<Option<usize>> = Vec::new();
+        let mut scopes = Scopes::default();
         let first = self.tables.procedures.len();
-        // Where the record of a procedure stands in this table, and the outer one.
-        let mut starts: HashMap<u32, Rva> = HashMap::new();
-        let mut outer = Vec::new();
         while offset(at, 1, 4)? <= entry.end {
             let length = usize::from(self.file.u16(at)?);
             if length < 2 {
@@ -324,56 +425,73 @@ impl Reader<'_> {
             }
             let next = offset(at, 1, offset(2, 1, length)?)?;
             if next > entry.end {
-                return Err(Damage {
-                    offset: at,
-                    reason: "a symbol reaches past its table",
-                });
+                let damage = Damage::new(at, "a symbol reaches past its table");
+                let read = Err(damage.because(next, entry.end));
+                self.allow::<()>(read, Some(at))?;
+                break;
             }
-            let data = offset(at, 1, 4)?;
-            match self.file.u16(offset(at, 1, 2)?)? {
-                LOCAL_PROCEDURE | GLOBAL_PROCEDURE => {
-                    let procedure = self.read_procedure(data, entry.module)?;
-                    if let Ok(place) = u32::try_from(at.saturating_sub(entry.start)) {
-                        starts.insert(place, procedure.start);
-                    }
-                    outer.push(self.file.u32(data)?);
-                    open.push(Some(self.tables.procedures.len()));
-                    self.tables.procedures.push(procedure);
-                }
-                BLOCK => open.push(open.last().copied().flatten()),
-                END => {
-                    open.pop();
-                }
-                FRAME_VARIABLE => {
-                    let storage = Storage::Frame(self.file.i32(data)?);
-                    self.add_local(&open, data, 4, 8, storage, entry.module)?;
-                }
-                REGISTER_VARIABLE => {
-                    self.add_local(&open, data, 0, 6, Storage::Register, entry.module)?;
-                }
-                LOCAL_DATA | GLOBAL_DATA => {
-                    let section = self.file.u16(offset(data, 1, 4)?)?;
-                    let rva = self.headers.to_rva(section, self.file.u32(data)?, data)?;
-                    let variable =
-                        self.read_variable(data, 8, 12, Storage::Global(rva), entry.module)?;
-                    self.tables.globals.push(variable);
-                }
-                TYPE_OF_MODULE => {
-                    if let Shape::Class(class) = self.tables.shape(TypeId(self.file.u32(data)?)) {
-                        let modules = self.tables.class_modules.entry(class).or_default();
-                        modules.push(entry.module);
-                    }
-                }
-                REGISTER_RANGE => self.read_register_range(&open, data, length)?,
-                kind if IGNORED.contains(&kind) => {}
-                _ => self.tables.skipped_records = self.tables.skipped_records.saturating_add(1),
-            }
+            let read = self.read_symbol(at, length, entry, &mut scopes);
+            self.allow(read, Some(at))?;
             at = next;
         }
         let own = self.tables.procedures.iter_mut().skip(first);
-        for (procedure, outer) in own.zip(outer) {
-            let start = starts.get(&outer).copied().unwrap_or(Rva(u32::MAX));
-            procedure.outer = (outer != 0).then_some(start);
+        for (procedure, outer) in own.zip(scopes.outer) {
+            let start = scopes.starts.get(&outer).copied();
+            procedure.outer = (outer != 0).then_some(start.unwrap_or(Rva(u32::MAX)));
+        }
+        Ok(())
+    }
+
+    fn read_symbol(
+        &mut self,
+        at: usize,
+        length: usize,
+        entry: &Table,
+        scopes: &mut Scopes,
+    ) -> Result<(), Damage> {
+        let data = offset(at, 1, 4)?;
+        let open = &mut scopes.open;
+        match self.file.u16(offset(at, 1, 2)?)? {
+            LOCAL_PROCEDURE | GLOBAL_PROCEDURE => {
+                // Its end closes it also when the rest cannot be read.
+                open.push(None);
+                let procedure = self.read_procedure(data, entry.module)?;
+                scopes.outer.push(self.file.u32(data)?);
+                if let Ok(place) = u32::try_from(at.saturating_sub(entry.start)) {
+                    scopes.starts.insert(place, procedure.start);
+                }
+                if let Some(own) = open.last_mut() {
+                    *own = Some(self.tables.procedures.len());
+                }
+                self.tables.procedures.push(procedure);
+            }
+            BLOCK => open.push(open.last().copied().flatten()),
+            END => {
+                open.pop();
+            }
+            FRAME_VARIABLE => {
+                let storage = Storage::Frame(self.file.i32(data)?);
+                self.add_local(open, data, 4, 8, storage, entry.module)?;
+            }
+            REGISTER_VARIABLE => {
+                self.add_local(open, data, 0, 6, Storage::Register, entry.module)?;
+            }
+            LOCAL_DATA | GLOBAL_DATA => {
+                let section = self.file.u16(offset(data, 1, 4)?)?;
+                let rva = self.headers.to_rva(section, self.file.u32(data)?, data)?;
+                let variable =
+                    self.read_variable(data, 8, 12, Storage::Global(rva), entry.module)?;
+                self.tables.globals.push(variable);
+            }
+            TYPE_OF_MODULE => {
+                if let Shape::Class(class) = self.tables.shape(TypeId(self.file.u32(data)?)) {
+                    let modules = self.tables.class_modules.entry(class).or_default();
+                    modules.push(entry.module);
+                }
+            }
+            REGISTER_RANGE => self.read_register_range(open, data, length)?,
+            kind if IGNORED.contains(&kind) => {}
+            _ => self.tables.skipped_records = self.tables.skipped_records.saturating_add(1),
         }
         Ok(())
     }
@@ -384,11 +502,13 @@ impl Reader<'_> {
         let start = self.headers.to_rva(section, distance, data)?;
         let length = self.file.u32(offset(data, 1, 12)?)?;
         let frame_start = self.file.u32(offset(data, 1, 16)?)?;
-        if start.0.checked_add(length).is_none() || frame_start > length {
-            return Err(Damage {
-                offset: data,
-                reason: "a procedure reaches past the program",
-            });
+        if start.0.checked_add(length).is_none() {
+            let damage = Damage::new(data, "a procedure reaches past the program");
+            return Err(damage.because(to_count(length), to_count(u32::MAX)));
+        }
+        if frame_start > length {
+            let damage = Damage::new(data, "a frame begins behind its procedure");
+            return Err(damage.because(to_count(frame_start), to_count(length)));
         }
         Ok(Procedure {
             start,
@@ -434,23 +554,27 @@ impl Reader<'_> {
         data: usize,
         length: usize,
     ) -> Result<(), Damage> {
-        let damage = Damage {
-            offset: data,
-            reason: "a register range has a wrong length",
-        };
         let count = usize::from(self.file.u16(data)?);
-        if length != offset(4, count, REGISTER_RANGE_PART)? {
-            return Err(damage);
+        let expected = offset(4, count, REGISTER_RANGE_PART)?;
+        if length != expected {
+            let damage = Damage::new(data, "a register range has a wrong length");
+            return Err(damage.because(length, expected));
         }
         let owner = open.last().copied().flatten();
         let owner = owner.and_then(|index| self.tables.procedures.get(index));
         let limit = owner.map_or(0, |procedure| procedure.length);
+        let reason = match owner {
+            Some(_) => "a register range reaches past its procedure",
+            None => "a register range outside every procedure",
+        };
         for index in 0..count {
             let part = offset(offset(data, 1, 2)?, index, REGISTER_RANGE_PART)?;
             let start = self.file.u32(part)?;
-            let end = start.checked_add(self.file.u32(offset(part, 1, 4)?)?);
-            if end.is_none_or(|end| end > limit) {
-                return Err(damage);
+            let end = start.saturating_add(self.file.u32(offset(part, 1, 4)?)?);
+            // A saturated end may only equal the limit in a damaged file.
+            if end > limit || end == u32::MAX {
+                let damage = Damage::new(part, reason);
+                return Err(damage.because(to_count(end), to_count(limit)));
             }
         }
         self.tables.register_ranges = self.tables.register_ranges.saturating_add(1);
@@ -467,13 +591,12 @@ impl Reader<'_> {
     ) -> Result<Variable, Damage> {
         let at = offset(data, 1, ty)?;
         let ty = self.file.u32(at)?;
-        if let Some(index) = ty.checked_sub(FIRST_STORED_TYPE)
-            && to_size(index, at)? >= self.tables.types.len()
-        {
-            return Err(Damage {
-                offset: at,
-                reason: "type number outside the table",
-            });
+        if let Some(index) = ty.checked_sub(FIRST_STORED_TYPE) {
+            let (index, count) = (to_size(index, at)?, self.tables.types.len());
+            if index >= count {
+                let damage = Damage::new(at, "type number outside the table");
+                return Err(damage.because(index, count));
+            }
         }
         Ok(Variable {
             module,
@@ -487,43 +610,45 @@ impl Reader<'_> {
     fn read_name_id(&self, at: usize) -> Result<NameId, Damage> {
         let id = self.file.size(at)?;
         if id > self.tables.names.len() {
-            return Err(Damage {
-                offset: at,
-                reason: "name number outside the table",
-            });
+            let damage = Damage::new(at, "name number outside the table");
+            return Err(damage.because(id, self.tables.names.len()));
         }
         Ok(NameId(id))
     }
 
     /// The number of files comes before the number of sections.
-    fn read_lines(&mut self, entry: &Entry) -> Result<(), Damage> {
+    fn read_lines(&mut self, entry: &Table) -> Result<(), Damage> {
         let files = usize::from(self.file.u16(entry.start)?);
         for index in 0..files {
-            let position = self
-                .file
-                .size(offset(offset(entry.start, 1, 4)?, index, 4)?)?;
-            let at = offset(entry.start, 1, position)?;
-            let parts = usize::from(self.file.u16(at)?);
-            let name = self.read_name_id(offset(at, 1, 2)?)?;
-            let file = self.add_file(name);
-            for part in 0..parts {
-                let position = self.file.size(offset(offset(at, 1, 6)?, part, 4)?)?;
-                self.read_line_part(offset(entry.start, 1, position)?, entry, file)?;
-            }
+            let read = self.read_lines_of_file(entry, index);
+            self.allow(read, None)?;
         }
         Ok(())
     }
 
-    fn read_line_part(&mut self, at: usize, entry: &Entry, file: usize) -> Result<(), Damage> {
+    fn read_lines_of_file(&mut self, entry: &Table, index: usize) -> Result<(), Damage> {
+        let position = offset(offset(entry.start, 1, 4)?, index, 4)?;
+        let at = offset(entry.start, 1, self.file.size(position)?)?;
+        let parts = usize::from(self.file.u16(at)?);
+        let name = self.read_name_id(offset(at, 1, 2)?)?;
+        let file = self.add_file(name);
+        for part in 0..parts {
+            let position = self.file.size(offset(offset(at, 1, 6)?, part, 4)?)?;
+            let read = self.read_line_part(offset(entry.start, 1, position)?, entry, file);
+            self.allow(read, None)?;
+        }
+        Ok(())
+    }
+
+    fn read_line_part(&mut self, at: usize, entry: &Table, file: usize) -> Result<(), Damage> {
         let section = self.file.u16(at)?;
         let count = usize::from(self.file.u16(offset(at, 1, 2)?)?);
         let addresses = offset(at, 1, 4)?;
         let numbers = offset(addresses, count, 4)?;
-        if offset(numbers, count, 2)? > entry.end {
-            return Err(Damage {
-                offset: at,
-                reason: "a line table reaches past its place",
-            });
+        let end = offset(numbers, count, 2)?;
+        if end > entry.end {
+            let damage = Damage::new(at, "a line table reaches past its place");
+            return Err(damage.because(end, entry.end));
         }
         for index in 0..count {
             let address = offset(addresses, index, 4)?;
@@ -581,7 +706,7 @@ impl Tables {
         let fields = fields.filter(|field| !field.name.starts_with('\0'));
         Some(ClassInfo {
             parent: members.parent,
-            size: u32::from(class.size),
+            size: class.size,
             fields: fields.collect(),
         })
     }

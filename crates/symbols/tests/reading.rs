@@ -476,7 +476,7 @@ fn survives_every_single_byte_change() {
 #[test]
 fn inspection_counts_without_names() {
     let mut info = describe_basket();
-    let counts = |info: &DebugInfo| symbols::inspect(build(info)).debug_info.unwrap();
+    let counts = |info: &DebugInfo| symbols::inspect(&build(info)).debug_info.unwrap();
     let plain = counts(&info);
     assert_eq!(plain.lines, 7);
     assert_eq!(plain.procedures_with_lines, 2);
@@ -505,6 +505,7 @@ fn inspection_works_without_debug_information() {
     let expected = Inspection {
         debug_info: Err(SymbolsError::NoDebugInfo),
         packages: Some(0),
+        survey: None,
     };
-    assert_eq!(symbols::inspect(build_empty_exe()), expected);
+    assert_eq!(symbols::inspect(&build_empty_exe()), expected);
 }

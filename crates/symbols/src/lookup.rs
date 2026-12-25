@@ -379,7 +379,8 @@ impl Symbols {
             Shape::Char => 2,
             Shape::Currency | Shape::Double => 8,
             Shape::Extended => 10,
-            Shape::Set { bytes, .. } | Shape::Record { bytes } => bytes.into(),
+            Shape::Set { bytes, .. } => bytes.into(),
+            Shape::Record { bytes } => bytes,
             Shape::Array { count, stride, .. } => count.checked_mul(stride)?,
             Shape::Single
             | Shape::Text

@@ -19,9 +19,9 @@ impl<'a> Bytes<'a> {
     pub fn take(self, at: usize, length: usize) -> Result<&'a [u8], Damage> {
         at.checked_add(length)
             .and_then(|end| self.data.get(at..end))
-            .ok_or(Damage {
-                offset: at,
-                reason: "data reaches past the end of the file",
+            .ok_or_else(|| {
+                Damage::new(at, "data reaches past the end of the file")
+                    .because(at.saturating_add(length), self.data.len())
             })
     }
 
@@ -47,10 +47,9 @@ impl<'a> Bytes<'a> {
     }
 
     fn array<const N: usize>(self, at: usize) -> Result<[u8; N], Damage> {
-        self.take(at, N)?.try_into().map_err(|_| Damage {
-            offset: at,
-            reason: "data reaches past the end of the file",
-        })
+        self.take(at, N)?
+            .try_into()
+            .map_err(|_| Damage::new(at, "data reaches past the end of the file"))
     }
 }
 
@@ -66,9 +65,11 @@ pub(crate) fn offset(base: usize, index: usize, width: usize) -> Result<usize, D
         .ok_or(overflow(base))
 }
 
+/// For a description, where a number that does not fit may be cut.
+pub(crate) fn to_count(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 pub(crate) fn overflow(at: usize) -> Damage {
-    Damage {
-        offset: at,
-        reason: "position is too large",
-    }
+    Damage::new(at, "position is too large")
 }

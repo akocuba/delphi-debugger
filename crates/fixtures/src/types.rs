@@ -19,14 +19,14 @@ impl DebugInfo {
         &mut self,
         name: &str,
         parent: Option<u32>,
-        size: u16,
+        size: u32,
         fields: &[(&str, u16, u32)],
     ) -> u32 {
         self.type_with_fields(4, name, parent, size, fields)
     }
 
     /// The type of a record in place.
-    pub fn record_with(&mut self, name: &str, size: u16, fields: &[(&str, u16, u32)]) -> u32 {
+    pub fn record_with(&mut self, name: &str, size: u32, fields: &[(&str, u16, u32)]) -> u32 {
         self.type_with_fields(5, name, None, size, fields) - 1
     }
 
@@ -35,7 +35,7 @@ impl DebugInfo {
         kind: u16,
         name: &str,
         parent: Option<u32>,
-        size: u16,
+        size: u32,
         fields: &[(&str, u16, u32)],
     ) -> u32 {
         let list = 0x1000 + count(&self.types);
@@ -78,7 +78,7 @@ impl DebugInfo {
         data.extend(list.to_le_bytes());
         data.extend([0; 14]);
         data.extend(name.to_le_bytes());
-        data.extend(size.to_le_bytes());
+        data.extend(leaf(size.into()));
         self.add_type(data);
         self.pointer(class, 0x002a)
     }

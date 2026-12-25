@@ -1,6 +1,6 @@
 //! Headers of a 32-bit Windows program.
 
-use crate::bytes::{Bytes, offset, overflow};
+use crate::bytes::{Bytes, offset, overflow, to_count};
 use crate::{Damage, Rva, SymbolsError};
 
 const I386: u16 = 0x14c;
@@ -68,10 +68,8 @@ fn read_section(file: Bytes, at: usize) -> Result<Section, Damage> {
     let start = file.size(offset(at, 1, 20)?)?;
     let end = offset(start, 1, file.size(offset(at, 1, 16)?)?)?;
     if end > file.len() {
-        return Err(Damage {
-            offset: at,
-            reason: "the file is incomplete, a section ends past the end of the file",
-        });
+        let reason = "the file is incomplete, a section ends past the end of the file";
+        return Err(Damage::new(at, reason).because(end, file.len()));
     }
     Ok(Section {
         is_debug: file.take(at, 8)? == b".debug\0\0",
@@ -85,15 +83,21 @@ fn read_section(file: Bytes, at: usize) -> Result<Section, Damage> {
 impl Headers {
     /// Turns the section number and distance used by debug records into an address.
     pub fn to_rva(&self, section: u16, distance: u32, at: usize) -> Result<Rva, Damage> {
-        usize::from(section)
+        let number = usize::from(section);
+        let section = number
             .checked_sub(1)
             .and_then(|index| self.sections.get(index))
-            .filter(|section| distance <= section.virtual_size)
-            .and_then(|section| section.rva.checked_add(distance))
+            .ok_or_else(|| {
+                Damage::new(at, "section number outside the program")
+                    .because(number, self.sections.len())
+            })?;
+        Some(distance)
+            .filter(|distance| *distance <= section.virtual_size)
+            .and_then(|distance| section.rva.checked_add(distance))
             .map(Rva)
-            .ok_or(Damage {
-                offset: at,
-                reason: "address outside the program",
+            .ok_or_else(|| {
+                Damage::new(at, "address outside its section")
+                    .because(to_count(distance), to_count(section.virtual_size))
             })
     }
 

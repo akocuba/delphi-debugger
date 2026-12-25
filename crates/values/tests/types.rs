@@ -293,6 +293,28 @@ fn a_dynamic_array_lives_as_long_as_its_block() {
     assert_eq!(reused, Value::Unknown(Reason::Freed(Address(at))));
 }
 
+/// From 32768 bytes on the size of a record is written in another way.
+#[test]
+fn elements_of_large_records_are_where_they_should_be() {
+    let mut dice = Dice(0x9e37_79b9);
+    let around = (0x7ffd..0x8006).chain(0xfffe..0x1_0002);
+    let sizes = around.chain((0..200).map(|_| 4 + dice.roll(0x30_0000)));
+    for size in sizes.collect::<Vec<_>>() {
+        let mut heap = DelphiHeap::default();
+        let block = heap.allocate(8 + 2 * size);
+        let mut array = show(|info| {
+            let record = info.record_with("TBig", size, &[("FId", 0, INTEGER)]);
+            info.dynamic_array(record)
+        });
+        array.memory = heap.memory.clone();
+        array.memory.put_word(AT, block + 8);
+        array.memory.put_array(block + 8, 1, 2, &[7, 0, 0, 0]);
+        array.memory.put_word(block + 8 + size, 9);
+        let second = array.walk(&[Step::Element("1"), Step::Field("FId")]);
+        assert_eq!(second, Ok(Value::Integer(9)), "{size} bytes");
+    }
+}
+
 /// An enumeration made for Windows takes four bytes, and nothing says so.
 #[test]
 fn elements_need_a_proof_of_their_size() {
@@ -476,7 +498,7 @@ fn grow(
                 .iter()
                 .map(|(n, at, ty)| (n.as_str(), *at, *ty))
                 .collect();
-            let ty = info.record_with("TPart", u16::try_from(size).unwrap(), &fields);
+            let ty = info.record_with("TPart", size, &fields);
             (ty, size, leaves)
         }
         _ => {

@@ -13,7 +13,7 @@ fn reads_programs_built_by_delphi() {
     let mut read = 0;
     visit(Path::new(&folder), &mut |file| {
         let image = std::fs::read(file).unwrap();
-        let counts = match inspect(image.clone()).debug_info {
+        let counts = match inspect(&image).debug_info {
             Ok(counts) => counts,
             Err(SymbolsError::Damaged(damage)) => panic!("{}: {damage:?}", file.display()),
             Err(_) => return,

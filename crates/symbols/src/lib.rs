@@ -15,6 +15,7 @@ mod bytes;
 mod lookup;
 mod names;
 mod pe;
+mod survey;
 mod td32;
 
 use bytes::Bytes;
@@ -25,6 +26,7 @@ pub use lookup::{
     VariableInfo,
 };
 pub use pe::ExeIdentity;
+pub use survey::{Group, Place, Record, Survey, Table, TableTotal};
 
 /// Address relative to the start of the loaded program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,7 +97,7 @@ pub enum Shape {
     },
     /// Fields in place. [`Symbols::class`] describes them.
     Record {
-        bytes: u16,
+        bytes: u32,
     },
     /// Elements in place, from `low` on, `stride` bytes apart.
     Array {
@@ -168,6 +170,31 @@ pub enum SymbolsError {
 pub struct Damage {
     pub offset: usize,
     pub reason: &'static str,
+    pub checked: Option<Checked>,
+}
+
+/// The number that was refused and the one it was compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub value: usize,
+    pub limit: usize,
+}
+
+impl Damage {
+    pub(crate) fn new(offset: usize, reason: &'static str) -> Self {
+        Self {
+            offset,
+            reason,
+            checked: None,
+        }
+    }
+
+    pub(crate) fn because(self, value: usize, limit: usize) -> Self {
+        Self {
+            checked: Some(Checked { value, limit }),
+            ..self
+        }
+    }
 }
 
 impl From<Damage> for SymbolsError {
@@ -220,6 +247,8 @@ pub struct Inspection {
     pub debug_info: Result<DebugInfoCounts, SymbolsError>,
     /// Imported run-time packages, `None` when the file has no readable headers.
     pub packages: Option<usize>,
+    /// Nothing when the debug information was not found.
+    pub survey: Option<Survey>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -243,12 +272,29 @@ impl DebugInfoCounts {
 }
 
 /// Examines a file that may have no debug information at all.
-pub fn inspect(image: Vec<u8>) -> Inspection {
-    let packages = pe::read_headers(Bytes::new(&image))
-        .and_then(|headers| Ok(pe::count_packages(Bytes::new(&image), &headers)?))
-        .ok();
+pub fn inspect(image: &[u8]) -> Inspection {
+    let file = Bytes::new(image);
+    let headers = match pe::read_headers(file) {
+        Ok(headers) => headers,
+        Err(error) => {
+            return Inspection {
+                debug_info: Err(error),
+                packages: None,
+                survey: None,
+            };
+        }
+    };
+    let survey = td32::survey_tables(file, &headers);
     Inspection {
-        debug_info: Symbols::read(image).map(|symbols| symbols.tables.count()),
-        packages,
+        debug_info: match &survey {
+            None => Err(SymbolsError::NoDebugInfo),
+            Some(survey) => match survey.first() {
+                Some(damage) => Err(damage.into()),
+                None if survey.usable.lines == 0 => Err(SymbolsError::NoDebugInfo),
+                None => Ok(survey.usable),
+            },
+        },
+        packages: pe::count_packages(file, &headers).ok(),
+        survey,
     }
 }

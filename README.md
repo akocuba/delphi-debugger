@@ -18,7 +18,7 @@ Program musi być zbudowany w Delphi z włączonym *Project Options, Linking, De
 delphi-debugger.exe check-exe C:\Projekt\Program.exe
 ```
 
-Raport zawiera tylko tak, nie i liczby, bez nazw z programu.
+Raport zawiera tylko tak, nie i liczby, bez nazw z programu. Gdy informacji TD32 nie da się odczytać, wymienia wszystkie takie miejsca: powód, tabelę, rekord, sprawdzaną wartość i granicę. Podaje też rozmiary tabel i czas odczytu każdej z nich. Liczby, która może być kawałkiem tekstu, nie pokazuje.
 
 Dwuklik na `delphi-debugger.exe` niczego nie debuguje. Otwiera okno z wyjaśnieniem i gotową konfiguracją dla VS Code, które czeka na Enter. Klient MCP i skrypt, który uruchamia plik bez argumentów w swoim oknie lub przez potok, dostają od razu błąd i kod 2. Skrypt, który otwiera mu osobne okno, wygląda jak dwuklik.
 

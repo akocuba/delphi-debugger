@@ -421,7 +421,7 @@ fn a_property_or_a_method_hides_a_field_of_an_ancestor() {
             let fields = [("Tag", size - 4, ty)];
             let fields = if kind == NOTHING { &[][..] } else { &fields };
             let parent = classes.last().copied();
-            classes.push(info.class_with(&format!("@Shop@{name}"), parent, size, fields));
+            classes.push(info.class_with(&format!("@Shop@{name}"), parent, size.into(), fields));
         }
         info.line(1, 0, 1);
         let symbols = Symbols::read(info.build_exe()).unwrap();

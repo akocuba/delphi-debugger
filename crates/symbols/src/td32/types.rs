@@ -3,7 +3,9 @@
 //! A type has a number. Small numbers mean simple types, larger ones count
 //! records. A record begins with its length and its kind.
 
-use super::{Class, FIRST_STORED_TYPE, Field, Members, NameId, Reader, Tables, to_simple_shape};
+use super::{
+    Class, FIRST_STORED_TYPE, Field, Members, NameId, Reader, Tables, UNREADABLE, to_simple_shape,
+};
 use crate::bytes::{Bytes, offset, to_size};
 use crate::{Damage, Enumeration, Shape, TypeId};
 
@@ -52,8 +54,9 @@ impl Reader<'_> {
             POINTER_RECORD => return self.read_pointer(at),
             // Only behind a pointer or as the element of a list.
             CLASS_RECORD => Shape::Class(ty),
-            RECORD_RECORD => Shape::Record {
-                bytes: self.file.u16(offset(at, 1, 28)?)?,
+            RECORD_RECORD => match read_size(self.file, at)? {
+                Some(bytes) => Shape::Record { bytes },
+                None => Shape::Unsupported,
             },
             ENUMERATION_RECORD => self.shape_enumeration(at, ty)?,
             SET_RECORD => Shape::Set {
@@ -225,17 +228,19 @@ impl Reader<'_> {
         let count = self.file.u16(offset(at, 1, 4)?)?;
         let list = TypeId(self.file.u32(offset(at, 1, 6)?)?);
         let name = self.read_name_id(offset(at, 1, 24)?)?;
-        let size = self.file.u16(offset(at, 1, 28)?)?;
+        let size = read_size(self.file, at)?;
         let members = match find_record(&self.records, list, at)? {
             Some(list) => self.read_members(list, count)?,
             None => (count == 0).then(Members::default),
         };
+        // Without the size nothing proves that an object is one of this class.
+        let members = members.filter(|_| size.is_some());
         if members.is_none() {
             self.tables.skipped_records = self.tables.skipped_records.saturating_add(1);
         }
         let class = Class {
             name,
-            size,
+            size: size.unwrap_or(0),
             members,
         };
         if self.file.u16(offset(at, 1, 2)?)? == CLASS_RECORD {
@@ -421,11 +426,18 @@ fn find_record(records: &[usize], ty: TypeId, at: usize) -> Result<Option<usize>
     let Some(index) = ty.0.checked_sub(FIRST_STORED_TYPE) else {
         return Ok(None);
     };
-    let record = records.get(to_size(index, at)?).ok_or(Damage {
-        offset: at,
-        reason: "type number outside the table",
-    })?;
-    Ok(Some(*record))
+    let index = to_size(index, at)?;
+    match records.get(index) {
+        Some(&UNREADABLE) => Err(Damage::new(at, "a type whose record cannot be read")),
+        Some(record) => Ok(Some(*record)),
+        None => Err(Damage::new(at, "type number outside the table").because(index, records.len())),
+    }
+}
+
+/// How many bytes a class or a record takes.
+fn read_size(file: Bytes, record: usize) -> Result<Option<u32>, Damage> {
+    let size = read_number(file, offset(record, 1, 28)?)?;
+    Ok(size.and_then(|(size, _)| u32::try_from(size).ok()))
 }
 
 /// Nothing unless the list has as many values as the enumeration says.
