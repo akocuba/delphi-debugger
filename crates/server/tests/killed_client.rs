@@ -41,6 +41,10 @@ impl Client {
             .arg(&debugger)
             .arg("--program")
             .arg(program)
+            .env(
+                "LOCALAPPDATA",
+                Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("user-{name}")),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

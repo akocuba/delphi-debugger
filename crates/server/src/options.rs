@@ -62,8 +62,11 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Mode, Stri
     Ok(Mode::Serve(options))
 }
 
+/// What the program was built from.
+pub const COMMIT: Option<&str> = option_env!("DELPHI_DEBUGGER_COMMIT");
+
 pub fn describe_version() -> String {
-    let commit = option_env!("DELPHI_DEBUGGER_COMMIT").unwrap_or("kompilacja lokalna");
+    let commit = COMMIT.unwrap_or("kompilacja lokalna");
     format!("delphi-debugger {} ({commit})", env!("CARGO_PKG_VERSION"))
 }
 

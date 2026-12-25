@@ -4,3 +4,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.i686-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The debugger writes a file there. No test may touch the one of the developer.
+[env]
+LOCALAPPDATA = { value = "target/test-user", relative = true, force = true }

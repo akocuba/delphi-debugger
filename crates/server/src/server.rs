@@ -15,9 +15,13 @@ use std::time::{Duration, Instant};
 
 use process::WindowsProgram;
 use serde_json::Value;
-use session::{End, How, Origin, Refused, Session, State, StepProgress, StopReason, ThreadId};
+use session::{
+    Code, CodePlace, Detail, End, How, LineError, NotFound, Origin, Refused, Seen, Session, State,
+    StepProgress, StopReason, ThreadId,
+};
 
 use crate::check_exe;
+use crate::gaps::{self, Finder, Gap, Gaps};
 use crate::options::{self, Options};
 use crate::protocol::{self, Incoming};
 use crate::sources::Sources;
@@ -166,6 +170,19 @@ struct Server {
     /// How long the last session took, once it is over.
     lasted: Option<Duration>,
     numbers: Numbers,
+    gaps: Gaps,
+}
+
+/// The place of a call with source, counted from 1 as in the answers. Empty when there
+/// is none.
+fn find_place(session: &Session<WindowsProgram>, frame: usize) -> CodePlace {
+    let calls = session.stack(None).map_or(Vec::new(), |stack| stack.calls);
+    let mut own = calls.into_iter().filter_map(|call| match call.code {
+        Code::Own(place) => Some(place),
+        _ => None,
+    });
+    let place = frame.checked_sub(1).and_then(|index| own.nth(index));
+    place.unwrap_or_default()
 }
 
 struct Watch {
@@ -234,6 +251,7 @@ impl Server {
             missed: None,
             lasted: None,
             numbers: Numbers::default(),
+            gaps: Gaps::new(),
         }
     }
 
@@ -405,11 +423,24 @@ impl Server {
         self.stop = None;
         self.missed = None;
         self.lasted = None;
+        self.gaps.begin_session();
     }
 
     fn set_breakpoint(&mut self, file: &str, line: u32) -> Result<String, String> {
         let session = self.require_session()?;
         let breakpoint = session.set_breakpoint(file, line);
+        if let Err(Refused::Line(refused @ LineError::Lost(_))) = breakpoint {
+            // The rest of the path may have the name of the user.
+            let file = file.rsplit(['\\', '/']).next().unwrap_or_default();
+            let place = CodePlace {
+                file: file.to_owned(),
+                line,
+                ..CodePlace::default()
+            };
+            let found = vec![Gap::new(gaps::LOST_LINE, file, &line.to_string())];
+            self.gaps.record("set_breakpoint", "", &place, found);
+            return Err(text::describe_refusal(&Refused::Line(refused)));
+        }
         let breakpoint = breakpoint.map_err(|refused| text::describe_refusal(&refused))?;
         let mut answer = text::describe_breakpoint(breakpoint);
         let built_at = session.symbols().identity().linked_at;
@@ -538,6 +569,11 @@ impl Server {
         }
         let before = session.exception_count();
         let begun = session.step(how);
+        if begun == Err(Refused::CannotStep) {
+            let place = find_place(session, 1);
+            let found = vec![Gap::new(gaps::NO_STEP, &place.procedure, "")];
+            self.gaps.record("step", "", &place, found);
+        }
         begun.map_err(|refused| text::describe_refusal(&refused))?;
         // It may stand again at once, because Windows has refused.
         self.stop = None;
@@ -560,8 +596,16 @@ impl Server {
     }
 
     fn show_variables(&mut self, frame: usize) -> Result<String, String> {
-        let variables = self.require_session()?.variables(frame);
+        let session = self.require_session()?;
+        let variables = session.variables(frame);
         let variables = variables.map_err(|refused| text::describe_refusal(&refused))?;
+        let mut finder = Finder {
+            symbols: session.symbols(),
+            found: Vec::new(),
+        };
+        finder.add_variables(&variables);
+        let found = finder.found;
+        self.gaps.record("variables", "", &variables.place, found);
         self.numbers.unknown.add_variables(&variables);
         Ok(format!(
             "{}\n{}{}",
@@ -573,11 +617,56 @@ impl Server {
 
     fn show_value(&mut self, name: &str, frame: usize, from: u32) -> Result<String, String> {
         let detail = self.require_session()?.look_up(frame, name, from);
+        self.record_value(name, frame, &detail);
         let detail = detail.map_err(|error| values::describe_not_found(&error, frame))?;
         self.numbers.unknown.add_detail(&detail);
         let shown = values::describe_detail(&detail, frame, from)?;
         let place = text::describe_call(&detail.place, detail.is_certain);
         Ok(format!("{place}\n{shown}"))
+    }
+
+    fn record_value(&mut self, path: &str, frame: usize, detail: &Result<Detail, NotFound>) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let place = match detail {
+            Ok(detail) => detail.place.clone(),
+            Err(_) => find_place(session, frame),
+        };
+        let owner = &place.procedure;
+        let mut finder = Finder {
+            symbols: session.symbols(),
+            found: Vec::new(),
+        };
+        match detail {
+            Ok(detail) => {
+                // Only to name the class. Its value goes nowhere, and reading a large
+                // object takes time.
+                let is_unknown = |seen: &Seen| matches!(seen.value, session::Value::Unknown(_));
+                let is_needed = detail.found.iter().flatten().any(is_unknown);
+                let above = path.rsplit_once('.').filter(|_| is_needed);
+                let above = above.map(|(above, _)| above);
+                let above = above.and_then(|above| session.look_up(frame, above, 0).ok());
+                let above = above.and_then(|above| above.found.into_iter().next()?.ok());
+                let class = above.map_or(String::new(), |above| gaps::name_class(above.value));
+                for found in &detail.found {
+                    match found {
+                        Ok(seen) => finder.add_seen(seen, owner, &class),
+                        Err(miss) => finder.add_miss(miss, owner),
+                    }
+                }
+            }
+            Err(NotFound::Variable {
+                in_self: Some(miss),
+                ..
+            }) => finder.add_miss(miss, owner),
+            Err(NotFound::Variable { name, .. }) => {
+                finder.found.push(Gap::new(gaps::NO_NAME, owner, name));
+            }
+            Err(_) => return,
+        }
+        let found = finder.found;
+        self.gaps.record("variables", path, &place, found);
     }
 
     fn end(&mut self, how: End) -> Result<String, String> {

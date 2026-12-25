@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use fixtures::{sample_exe, sample_exe_with};
@@ -12,19 +13,38 @@ use process::WindowsProgram;
 use serde_json::{Value, json};
 use session::{Address, Debuggee, Memory, Symbols};
 
+const GAPS: &str = "delphi-debugger/braki.txt";
+
+/// A new empty folder in the place of the one of the developer.
+fn own_folder() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("user-{number}"));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
 struct Client {
     server: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     next_id: u32,
+    /// Where the debugger believes the user keeps data of programs.
+    folder: PathBuf,
 }
 
 impl Client {
     fn new(exe: &Path, options: &[&str]) -> Self {
+        Self::in_folder(exe, options, &own_folder())
+    }
+
+    fn in_folder(exe: &Path, options: &[&str], folder: &Path) -> Self {
         let mut server = Command::new(env!("CARGO_BIN_EXE_delphi-debugger"))
             .arg("--program")
             .arg(exe)
             .args(options)
+            .env("LOCALAPPDATA", folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -34,6 +54,7 @@ impl Client {
             output: BufReader::new(server.stdout.take().unwrap()),
             server,
             next_id: 1,
+            folder: folder.to_owned(),
         };
         let params = json!({ "protocolVersion": "2025-06-18", "capabilities": {} });
         client.ask("initialize", &params);
@@ -76,6 +97,14 @@ impl Client {
     fn call_ok(&mut self, tool: &str, arguments: Value) -> String {
         self.call(tool, arguments)
             .unwrap_or_else(|text| panic!("{tool}: {text}"))
+    }
+
+    /// Rows of the file with gaps, without the time and the version.
+    fn read_gaps(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.folder.join(GAPS)).unwrap_or_default();
+        let rows = text.lines().skip(1);
+        rows.map(|row| row.splitn(3, '\t').last().unwrap().to_owned())
+            .collect()
     }
 
     /// Closes the connection and waits for the server.
@@ -793,4 +822,124 @@ fn a_program_that_ends_during_a_step_is_an_ordinary_answer() {
     assert_contains(&end, &["Program zakończył się z kodem 1"]);
     killer.join().unwrap();
     client.leave();
+}
+
+/// A test that starts the debugger in its own way gets this folder from Cargo.
+#[test]
+fn no_test_can_write_to_the_folder_of_the_developer() {
+    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    assert!(folder.starts_with(target), "{}", folder.display());
+}
+
+/// A program whose unit has a variable of a type that cannot be shown.
+fn sample_with_event(name: &str) -> PathBuf {
+    sample_exe_with(name, |info| {
+        // The beginning of an event. Only its kind is read.
+        let event = info.other_type(0x34);
+        info.type_of_unit("TNoticeEvent", event);
+        info.global("@Sample@OnNotice", 1, 0, event);
+    })
+}
+
+/// Stands at line 12.
+fn stop_in(exe: &Path, folder: &Path) -> Client {
+    let mut client = Client::in_folder(exe, &[], folder);
+    client.call_ok("start", json!({}));
+    let place = json!({ "file": "Sample.pas", "line": 12 });
+    client.call_ok("set_breakpoint", place);
+    client.call_ok("continue", json!({}));
+    client.call_ok("wait", json!({}));
+    client
+}
+
+#[test]
+fn a_gap_is_written_once_before_its_answer_and_without_values() {
+    let (exe, folder) = (sample_with_event("gaps"), own_folder());
+    let mut client = stop_in(&exe, &folder);
+    assert!(!folder.join(GAPS).exists());
+    let status = client.call_ok("status", json!({}));
+    client.call_ok("variables", json!({}));
+    client.call_ok("variables", json!({}));
+    let mut ask = |name: &str| client.call("variables", json!({ "name": name }));
+    ask("onnotice").unwrap();
+    ask("OnNotice").unwrap();
+    ask("Self.Discount").unwrap_err();
+    ask("Amuont").unwrap_err();
+    // Whoever writes an expression may write a value in it.
+    ask("Count = 77123").unwrap_err();
+    ask("Doubled[77123]").unwrap_err();
+    // It gets no time to finish anything.
+    client.server.kill().unwrap();
+    let place = "Sample.TSample.Compute\tSample.pas\t12";
+    let event = "TNoticeEvent\t0x0034 zdarzenie\ttyp nieobsługiwany";
+    let expected = [
+        format!("variables\t\t{place}\tOnNotice\t\t{event}"),
+        format!("variables\tonnotice\t{place}\tOnNotice\t\t{event}"),
+        format!(
+            "variables\tSelf.Discount\t{place}\tDiscount\tTDerivedSample\t\t\t\
+             nie ma takiej nazwy, klasa ma nieznane pola albo to literówka"
+        ),
+    ];
+    let rows = client.read_gaps();
+    assert_eq!(rows[..3], expected, "{rows:#?}");
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    assert!(rows[3].contains("\tAmuont\t"), "{rows:#?}");
+    let text = std::fs::read_to_string(folder.join(GAPS)).unwrap();
+    for value in ["77123", "42", "8.5", "1.5", "$"] {
+        assert!(!text.contains(value), "{value} in:\n{text}");
+    }
+    // The agent learns nothing about the file.
+    assert!(!status.contains("braki"), "{status}");
+}
+
+#[test]
+fn two_debuggers_add_to_one_file() {
+    let (exe, folder) = (sample_with_event("two-gaps"), own_folder());
+    let mut clients = [stop_in(&exe, &folder), stop_in(&exe, &folder)];
+    for client in &mut clients {
+        client.call_ok("variables", json!({}));
+    }
+    assert_eq!(clients[0].read_gaps().len(), 2);
+    let text = std::fs::read_to_string(folder.join(GAPS)).unwrap();
+    assert_eq!(text.matches("czas_utc").count(), 1, "{text}");
+}
+
+/// The folder cannot be made, because a file has its name.
+#[test]
+fn a_refused_write_changes_no_answer() {
+    let exe = sample_with_event("no-gaps");
+    let [good, bad] = [own_folder(), own_folder()];
+    std::fs::write(bad.join("delphi-debugger"), "").unwrap();
+    let [good, bad] = [good, bad].map(|folder| {
+        let mut client = stop_in(&exe, &folder);
+        let shown = client.call_ok("variables", json!({ "name": "OnNotice" }));
+        let stack = client.call_ok("stack", json!({}));
+        client.call_ok("continue", json!({}));
+        (shown, stack, client.call_ok("end", json!({})))
+    });
+    assert_eq!(good.0, bad.0);
+    assert_eq!(good.1, bad.1);
+    assert_contains(&bad.2, &["Program zakończył się"]);
+}
+
+#[test]
+fn a_lost_line_and_a_refused_step_are_gaps() {
+    let exe = sample_exe_with("lost-gap", |info| info.lose_line(12));
+    let mut sample = Running::in_mode(&exe, "go");
+    let mut client = Client::new(&exe, &[]);
+    client.call_ok("attach", json!({ "process_id": sample.0.id() }));
+    let place = json!({ "file": "C:\\Users\\Nobody\\Sample.pas", "line": 12 });
+    client.call("set_breakpoint", place).unwrap_err();
+    client.call_ok("pause", json!({}));
+    client.call("step", json!({})).unwrap_err();
+    let rows = client.read_gaps();
+    let lost = "linia, której adresu nie da się odczytać";
+    let lost = format!("set_breakpoint\t\t\tSample.pas\t12\t12\t\t\t\t{lost}");
+    assert_eq!(rows[0], lost);
+    assert!(rows[1].starts_with("step\t"), "{rows:#?}");
+    assert!(rows[1].ends_with("krok po pauzie lub wyjątku"), "{rows:#?}");
+    client.call_ok("end", json!({}));
+    sample.go();
+    sample.finish();
 }

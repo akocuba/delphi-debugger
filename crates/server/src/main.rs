@@ -3,6 +3,7 @@
 mod apart;
 mod check_exe;
 mod clicked;
+mod gaps;
 mod options;
 mod protocol;
 mod server;

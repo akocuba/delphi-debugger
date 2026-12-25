@@ -8,6 +8,7 @@ use super::{
     to_simple_shape,
 };
 use crate::bytes::{Bytes, offset, to_size};
+use crate::names::make_readable;
 use crate::{Damage, Enumeration, Shape, TypeId};
 
 const POINTER_RECORD: u16 = 0x0002;
@@ -337,6 +338,14 @@ pub enum Source {
 }
 
 impl Tables {
+    pub fn describe_unsupported(&self, ty: TypeId, file: Bytes) -> (Option<String>, Option<u16>) {
+        let name = self.unsupported_names.get(&ty);
+        let name = name.map(|name| make_readable(&self.name(*name, file)));
+        let record = find_record(&self.records, ty, 0).ok().flatten();
+        let kind = record.and_then(|record| file.u16(offset(record, 1, 2).ok()?).ok());
+        (name, kind)
+    }
+
     pub(super) fn read_source(&self, property: TypeId, file: Bytes) -> Option<Source> {
         let record = find_record(&self.records, property, 0).ok()??;
         let ty = TypeId(file.u32(offset(record, 1, 4).ok()?).ok()?);

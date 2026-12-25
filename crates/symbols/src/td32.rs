@@ -64,6 +64,8 @@ pub(crate) struct Tables {
     modules: HashMap<u16, NameId>,
     /// The modules that list a class among their types.
     class_modules: HashMap<TypeId, Vec<u16>>,
+    /// Types with an unsupported shape. Most have no name.
+    unsupported_names: HashMap<TypeId, NameId>,
     /// Sorted by address. Overlapping ones in a damaged file only make answers
     /// wrong, never unsafe.
     pub procedures: Vec<Procedure>,
@@ -509,9 +511,19 @@ impl<'a> Reader<'a> {
                 self.tables.globals.push(variable);
             }
             TYPE_OF_MODULE => {
-                if let Shape::Class(class) = self.tables.shape(TypeId(self.file.u32(data)?)) {
-                    let modules = self.tables.class_modules.entry(class).or_default();
-                    modules.push(entry.module);
+                let ty = TypeId(self.file.u32(data)?);
+                match self.tables.shape(ty) {
+                    Shape::Class(class) => {
+                        let modules = self.tables.class_modules.entry(class).or_default();
+                        modules.push(entry.module);
+                    }
+                    Shape::Unsupported => {
+                        // Without a name nothing else gets worse.
+                        if let Ok(name) = offset(data, 1, 6).and_then(|at| self.read_name_id(at)) {
+                            self.tables.unsupported_names.insert(ty, name);
+                        }
+                    }
+                    _ => {}
                 }
             }
             REGISTER_RANGE => self.read_register_range(open, data, length)?,

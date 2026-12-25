@@ -83,6 +83,11 @@ impl DebugInfo {
         self.pointer(class, 0x002a)
     }
 
+    /// A type of some other kind, without anything it says.
+    pub fn other_type(&mut self, kind: u16) -> u32 {
+        self.add_type(record(kind))
+    }
+
     /// The type of `string`.
     pub fn text(&mut self) -> u32 {
         self.add_type(vec![0x3a, 0, 0, 0, 0, 0])

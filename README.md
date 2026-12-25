@@ -1,6 +1,6 @@
 # Debugger Delphi dla agentów
 
-Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta, nie zmienia zmiennych ani plików.
+Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta: nie zmienia zmiennych programu, jego pliku exe ani źródeł. Zapisuje jeden własny plik, [listę tego, czego nie umiał pokazać](#lista-braków).
 
 **Stan: etap 3 odebrany bez ostatniej części.** Zostały w niej listy liczb, kwot i rekordów oraz sporne parametry. Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Działają też ścieżki przez pola i elementy, na przykład `Item.FPrice` albo `Items[2].FName`. Czytelne typy to liczby, znaki, `string`, `AnsiString`, wyliczenia, zbiory, rekordy, tablice stałe i dynamiczne, obiekty, listy `TList`, `TList<T>` i `TObjectList<T>` z obiektami, daty w polach oraz parametry `var` tych typów. `Variant`, `WideString`, `ShortString`, wskaźniki metod i interfejsy pozostają „nieznane” z podanym powodem.
 
@@ -107,7 +107,7 @@ Strzałka znaczy „zna”. Zasady debugowania nie znają Windows: `session` mó
 | [`values`](crates/values/src/lib.rs) | co znaczą bajty w pamięci programu Delphi | układ tekstów, klas i wyjątków, [drogę do pola obiektu](crates/values/src/object.rs), [tablice](crates/values/src/array.rs), [listy](crates/values/src/list.rs), [typy pól znane programowi](crates/values/src/declared.rs), [zapis menedżera pamięci](crates/values/src/heap.rs). Niepewna wartość jest „nieznana” z powodem, nigdy zerem |
 | [`session`](crates/session/src/lib.rs) | co wolno w danym stanie i co znaczy zdarzenie | breakpointy, ich wyciszanie, sposób zakończenia, [znaczenie nazwy w danym miejscu](crates/session/src/look_up.rs), [odtwarzanie stosu](crates/session/src/stack.rs), [koniec kroku](crates/session/src/step.rs), [lista wyjątków](crates/session/src/exceptions.rs) |
 | [`process`](crates/process/src/program.rs) | jak Windows debuguje programy Win32 | wątki, pułapki, kolejność zdarzeń. Jedyny `unsafe` jest w [`win32.rs`](crates/process/src/win32.rs) |
-| [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie, [praca poza procesem klienta](crates/server/src/apart.rs) |
+| [`server`](crates/server/src/server.rs) | jak rozmawiać z agentem | MCP, teksty odpowiedzi, samoczynne wznowienie, [lista braków](crates/server/src/gaps.rs), [praca poza procesem klienta](crates/server/src/apart.rs) |
 | [`fixtures`](crates/fixtures/src/lib.rs) | jak zbudować dane do testów | tylko dla testów |
 | [`sample-program`](crates/sample-program/src/lib.rs) | jak wygląda procedura Delphi w kodzie maszynowym | program Win32, który debugują testy |
 
@@ -141,6 +141,22 @@ Najtrudniejsze miejsce to `resume` w [`program.rs`](crates/process/src/program.r
 
 Pojęcia: [GLOSSARY.md](docs/GLOSSARY.md). Decyzje i odrzucone warianty: [docs/adr](docs/adr).
 
+## Lista braków
+
+Gdy debugger czegoś nie umie pokazać, dopisuje wiersz do `%LOCALAPPDATA%\delphi-debugger\braki.txt`. Lista zostaje po zamknięciu klienta i służy do rozwoju debuggera.
+
+- **Są w niej nazwy z badanego programu**: procedura, plik, linia, zmienna lub pole, klasa i typ, a także zapytana ścieżka. **Nie ma wartości zmiennych.** Z nawiasów znika numer elementu, a pytanie, które nie jest nazwą, zapisuje się jako `?`. Słowo wpisane przez agenta w miejsce nazwy, także kilka połączonych kropką, zostaje, nawet gdy jest wartością.
+- **Nic nie jest wysyłane.** Agent nie dowiaduje się o pliku ani z odpowiedzi, ani ze `status`.
+- **To samo miejsce ma jeden wiersz w sesji**, a drugi, gdy agent zapytał o nie wprost. Kolumna `pytanie` jest wtedy wypełniona.
+- **Pusta lista nie znaczy, że niczego nie brakuje.** Nie ma w niej fałszywych wartości bez znaku, powolnych odpowiedzi, funkcji, których debugger nie ma, ani pytań, których agent nie zadał. Pamięć zwolniona lub nieczytelna nie jest brakiem.
+- **Gdy zapis się nie uda**, debugger działa dalej i raz pisze o tym w swoim wyjściu błędów, które klient pokazuje człowiekowi. Odpowiedź czeka na plik najwyżej 0,1 s. Po 1 MB lista przestaje rosnąć: przenieś ją lub usuń.
+
+Zestawienie bez nazw, na przykład do wyniesienia:
+
+```powershell
+Import-Csv "$env:LOCALAPPDATA\delphi-debugger\braki.txt" -Delimiter "`t" -Encoding UTF8 | Group-Object powod, td32 -NoElement | Sort-Object Count -Descending | Format-Table Count, Name -AutoSize
+```
+
 ## Rozwój
 
 Potrzebne są Windows, Rust z narzędziami MSVC i Python 3. Wersję Rusta i cel Win32 dobiera `rust-toolchain.toml`.
@@ -151,7 +167,7 @@ python tools/check.py
 
 To samo polecenie działa w CI. Sprawdza format, Clippy, granice modułów, `unsafe`, tę tabelę modułów, okno po dwukliku i testy, a na końcu podaje liczbę testów wykonanych i pominiętych. `--deny` dodaje kontrolę licencji i podatności.
 
-Testy nie potrzebują Delphi. Część z nich wymusza odmowy Windows przez opcję `faults` pakietu `process`, której gotowy program nie zawiera. Pozostałe debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
+Testy nie potrzebują Delphi. Nie piszą też do folderu użytkownika: `.cargo/config.toml` podstawia własny `LOCALAPPDATA` wszystkiemu, co uruchamia `cargo`, więc `cargo test` wywołuj z folderu repozytorium. Część z nich wymusza odmowy Windows przez opcję `faults` pakietu `process`, której gotowy program nie zawiera. Pozostałe debugują prawdziwy proces Win32, do którego [`fixtures`](crates/fixtures/src/sample.rs) dopisuje informacje TD32. Test na plikach z Delphi jest domyślnie pominięty:
 
 ```powershell
 $env:DELPHI_TEST_FILES = "C:\folder"; cargo test -p symbols --test delphi -- --ignored

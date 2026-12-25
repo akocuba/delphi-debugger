@@ -3,7 +3,7 @@
 //! Every value fits in one row. Whatever is left out is counted, and the answer
 //! says how to ask for it.
 
-mod dates;
+pub mod dates;
 
 use std::fmt::Write;
 

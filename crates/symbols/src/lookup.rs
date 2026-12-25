@@ -62,7 +62,7 @@ pub struct NearLine {
     pub places: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodePlace {
     pub procedure: String,
     pub file: String,
@@ -432,6 +432,13 @@ impl Symbols {
 
     pub fn shape(&self, ty: TypeId) -> Shape {
         self.tables.shape(ty)
+    }
+
+    /// For a type that [`Self::shape`] calls unsupported: its name, if the program
+    /// lists one, and the kind of its record. A simple type has none.
+    pub fn describe_unsupported(&self, ty: TypeId) -> (Option<String>, Option<u16>) {
+        self.tables
+            .describe_unsupported(ty, Bytes::new(&self.image))
     }
 
     /// How many bytes a value takes. Nothing when it is not known.

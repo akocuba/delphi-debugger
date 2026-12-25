@@ -139,3 +139,7 @@ _Unikaj_: zmienna ukryta
 **Nieznane** (`Unknown`):
 Wartość, której nie da się wiarygodnie odczytać, zawsze z powodem. Nie oznacza zera ani `nil`.
 _Unikaj_: błąd, puste
+
+**Brak** (`Gap`):
+Coś, czego debugger nie umie pokazać, choć program jest w porządku. Trafia do listy braków z nazwami, bez wartości.
+_Unikaj_: błąd, nieznane z winy programu, np. pamięć zwolniona
