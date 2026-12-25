@@ -37,6 +37,9 @@ pub enum StepNote {
     Refused(DebuggeeError),
     /// The line called only procedures without source.
     NotEntered,
+    /// The line called a procedure of a unit with lines whose address cannot be used.
+    /// It may have a source.
+    MissedLines,
     /// A nearer own caller may have been passed.
     MissedCaller,
     /// The line took so long that the program ran freely. A nearer line may have
@@ -67,6 +70,8 @@ pub(crate) struct ActiveStep {
     /// It has run an instruction, so it may come by a breakpoint again.
     has_moved: bool,
     missed_library: bool,
+    /// See [`StepNote::MissedLines`].
+    missed_lines: bool,
     /// See [`StopReason::Step`].
     skipped_beginning: bool,
     /// The thread stands at this trap, but Windows did not tell more about it.
@@ -195,6 +200,7 @@ impl<D: Debuggee> Session<D> {
             goal: Goal::Walk,
             has_moved: false,
             missed_library: false,
+            missed_lines: false,
             skipped_beginning: false,
             unread_trap: None,
             walked: Duration::ZERO,
@@ -283,7 +289,11 @@ impl<D: Debuggee> Session<D> {
                 .locate(at)
                 .is_some_and(|place| is_other_line(&place, &step.line))
             {
-                let note = step.missed_library.then_some(StepNote::NotEntered);
+                let note = match (step.missed_lines, step.missed_library) {
+                    (true, _) => Some(StepNote::MissedLines),
+                    (_, true) => Some(StepNote::NotEntered),
+                    _ => None,
+                };
                 let skipped_beginning = !self.symbols.starts_line(at);
                 if let Some(step) = &mut self.step {
                     step.skipped_beginning = skipped_beginning;
@@ -398,13 +408,14 @@ impl<D: Debuggee> Session<D> {
             }
         };
         let base = self.debuggee.base().0;
-        let entry = self
-            .symbols
-            .enter_procedure(Rva(inside.0.wrapping_sub(base)));
+        let place = Rva(inside.0.wrapping_sub(base));
+        let entry = self.symbols.enter_procedure(place);
         match entry.map(|entry| Address(base.wrapping_add(entry.at.0))) {
             Some(first) if first == inside => self.finish_step(first, false, None),
             Some(first) => self.run_to(Goal::Entry(first)),
             None => {
+                let procedure = self.symbols.describe_procedure(place);
+                step.missed_lines |= procedure.is_some_and(|own| own.lost_lines > 0);
                 step.missed_library = true;
                 self.run_to(back);
             }
@@ -508,7 +519,8 @@ impl<D: Debuggee> Session<D> {
             }
             Goal::Callers(callers) => {
                 let arrival = callers.arrive(at, registers.stack);
-                let has_missed = arrival == Some(Arrival::Linked) && callers.has_gap;
+                let has_missed =
+                    arrival == Some(Arrival::Linked) && callers.has_gap || callers.passes_lost;
                 let note = has_missed.then_some(StepNote::MissedCaller);
                 self.arrive(arrival, at, note)
             }

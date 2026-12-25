@@ -1,10 +1,14 @@
 //! Finding a value by the name the source uses for it.
 
-use symbols::{CodePlace, InClass, Rva, Shape, VariableInfo};
-use values::{Doubt, Fields, Life, Miss, Part, PathError, Step, Value};
+use std::collections::HashSet;
+
+use symbols::{CodePlace, InClass, Shape, VariableInfo};
+use values::{Doubt, Fields, Found, Life, Miss, Part, PathError, Step, Value, ValueSource};
 
 use crate::{Debuggee, OwnCall, Refused, Session};
 
+/// A unit may have thousands of variables, nobody can read that many.
+pub const MOST_VARIABLES: usize = 100;
 pub const MOST_FIELDS: usize = 100;
 /// Characters of a text that somebody asked for by name.
 pub const LONG_TEXT: u32 = 2000;
@@ -28,12 +32,21 @@ pub struct Detail {
     pub doubts: Vec<NameDoubt>,
 }
 
+/// What a path means, before any value is read.
+struct Meaning<'a> {
+    /// Variables and the way on from them.
+    found: Vec<(VariableInfo, &'a [Step<'a>])>,
+    doubts: Vec<NameDoubt>,
+}
+
 /// Something that would hide what was found, and that was not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameDoubt {
     /// `Self` of the same procedure.
     InSelf {
         meaning: InClass,
+        /// Where the value of a property comes from.
+        source: Option<ValueSource>,
         /// The field behind a property, by custom.
         similar: Option<String>,
     },
@@ -44,6 +57,9 @@ pub enum NameDoubt {
     /// Some procedure of the unit has a typed constant with this name, and nothing
     /// tells which one.
     MaybeConstant,
+    /// Several blocks have it. Only for a list of variables, because [`Detail`] has
+    /// all of them.
+    SeveralBlocks,
 }
 
 /// The procedure around this one has the name.
@@ -102,21 +118,75 @@ impl<D: Debuggee> Session<D> {
     pub fn look_up(&self, frame: usize, path: &str, from: u32) -> Result<Detail, NotFound> {
         let call = self.find_call(frame)?;
         let steps = split_path(path).ok_or(NotFound::NoPath)?;
-        let [Step::Field(name), rest @ ..] = &steps[..] else {
+        let Meaning { found, doubts } = self.find_meaning(&call, &steps)?;
+        let found = found.into_iter();
+        let found = found.map(|(own, steps)| self.see(&call, &own, steps, from));
+        let found = found.collect();
+        Ok(Detail {
+            place: call.place,
+            is_certain: call.is_certain,
+            found,
+            doubts,
+        })
+    }
+
+    /// What asking for each of these names would add to its value.
+    pub(crate) fn find_name_doubts(
+        &self,
+        call: &OwnCall,
+        names: impl Iterator<Item = String>,
+    ) -> Vec<(String, NameDoubt)> {
+        let has = |variables: &[VariableInfo], name: &str| {
+            variables.iter().any(|own| is_same(&own.name, name))
+        };
+        let mut known = HashSet::new();
+        let mut all = Vec::new();
+        for name in names.filter(|name| known.insert(name.to_lowercase())) {
+            let steps = [Step::Field(&name)];
+            let meaning = self.find_meaning(call, &steps);
+            let Ok(Meaning { found, mut doubts }) = meaning else {
+                continue;
+            };
+            if found.len() > 1 {
+                doubts.push(NameDoubt::SeveralBlocks);
+            }
+            // Asking for the name shows the field instead of the listed variable.
+            let is_listed_global = !has(&call.scope.locals, &name)
+                && !has(&call.scope.constants, &name)
+                && !doubts
+                    .iter()
+                    .any(|own| matches!(own, NameDoubt::InSelf { .. }));
+            if is_listed_global && let Some(own) = find_self(&call.scope.locals) {
+                let meaning = self.find_in_self(own, &name);
+                doubts.extend((meaning != InClass::Nothing).then_some(NameDoubt::InSelf {
+                    meaning,
+                    source: None,
+                    similar: None,
+                }));
+            }
+            all.extend(doubts.into_iter().map(|doubt| (name.clone(), doubt)));
+        }
+        all
+    }
+
+    fn find_meaning<'a>(
+        &self,
+        call: &OwnCall,
+        steps: &'a [Step<'a>],
+    ) -> Result<Meaning<'a>, NotFound> {
+        let [Step::Field(name), rest @ ..] = steps else {
             return Err(NotFound::NoPath);
         };
         let find = |variables: &[VariableInfo]| {
             let named = variables.iter().filter(|own| is_same(&own.name, name));
-            named
-                .map(|own| self.see(&call, own, rest, from))
-                .collect::<Vec<_>>()
+            named.map(|own| (own.clone(), rest)).collect::<Vec<_>>()
         };
         let (mut found, mut doubts) = (find(&call.scope.locals), Vec::new());
         if found.is_empty() {
             let own = find_self(&call.scope.locals);
             let meaning = own.map(|own| self.find_in_self(own, name));
             let is_in_self = meaning.as_ref().is_some_and(|own| *own != InClass::Nothing);
-            let outer = self.search_outer(call.scope.outer, name);
+            let outer = self.search_outer(call, name);
             let globals = find(&call.scope.globals);
             let elsewhere = self.symbols.find_inner_constants(call.at, name);
             let (lost, used): (Vec<_>, Vec<_>) =
@@ -132,19 +202,26 @@ impl<D: Debuggee> Session<D> {
             } else {
                 // A field of a descendant is not what a method of its ancestor means.
                 if let Some(own) = own.filter(|_| is_in_self || globals.is_empty()) {
-                    match self.see(&call, own, &steps[..1], 0) {
-                        Ok(_) => found.push(self.see(&call, own, &steps, from)),
+                    match self.go_along(call, own, &steps[..1]) {
+                        Ok(_) => found.push((own.clone(), steps)),
                         Err(miss) => in_self = Some(miss),
                     }
                 }
                 if found.is_empty() {
                     found = globals;
                     doubts.extend(meaning.filter(|_| is_in_self).map(|meaning| {
-                        let similar = in_self.as_ref().and_then(|miss| match &miss.why {
-                            PathError::NoField(missing) => missing.similar.clone(),
+                        let missing = in_self.as_ref().and_then(|miss| match &miss.why {
+                            PathError::NoField(missing) => Some(missing),
                             _ => None,
                         });
-                        NameDoubt::InSelf { meaning, similar }
+                        NameDoubt::InSelf {
+                            meaning,
+                            // A class nobody knows may replace a getter.
+                            source: missing
+                                .filter(|own| own.unknown.is_empty())
+                                .and_then(|own| own.source.clone()),
+                            similar: missing.and_then(|own| own.similar.clone()),
+                        }
                     }));
                 }
                 if found.is_empty() {
@@ -162,12 +239,7 @@ impl<D: Debuggee> Session<D> {
                 });
             }
         }
-        Ok(Detail {
-            place: call.place,
-            is_certain: call.is_certain,
-            found,
-            doubts,
-        })
+        Ok(Meaning { found, doubts })
     }
 
     /// Only the declared class matters, because the source knows no other.
@@ -179,26 +251,36 @@ impl<D: Debuggee> Session<D> {
     }
 
     /// The closest procedure around this one where the name means something.
-    fn search_outer(&self, mut next: Option<Rva>, name: &str) -> Option<Outer> {
-        for _ in 0..MOST_NESTED {
-            let start = next?;
-            let Some(scope) = self.symbols.scope_at(start) else {
-                break;
-            };
+    fn search_outer(&self, call: &OwnCall, name: &str) -> Option<Outer> {
+        let around = call.outer.get_or_init(|| {
+            let (mut found, mut next) = (Vec::new(), call.scope.outer);
+            while let Some(start) = next.filter(|_| found.len() < MOST_NESTED) {
+                let Some(scope) = self.symbols.scope_at(start) else {
+                    break;
+                };
+                next = scope.outer;
+                found.push((start, scope));
+            }
+            found
+        });
+        for (start, scope) in around {
             let holder = match find_self(&scope.locals) {
                 _ if scope.locals.iter().any(|own| is_same(&own.name, name)) => Holder::Variable,
                 Some(own) => Holder::InSelf(self.find_in_self(own, name)),
                 None => Holder::InSelf(InClass::Nothing),
             };
             if holder != Holder::InSelf(InClass::Nothing) {
-                let procedure = self.symbols.describe_procedure(start);
+                let procedure = self.symbols.describe_procedure(*start);
                 return Some(Outer {
                     procedure: procedure.map(|procedure| procedure.name),
                     holder,
                 });
             }
-            next = scope.outer;
         }
+        // Nothing when the outermost one was reached.
+        around
+            .last()
+            .map_or(call.scope.outer, |(_, scope)| scope.outer)?;
         Some(Outer {
             procedure: None,
             holder: Holder::InSelf(InClass::Unknown),
@@ -212,39 +294,19 @@ impl<D: Debuggee> Session<D> {
         steps: &[Step],
         from: u32,
     ) -> Result<Seen, Miss> {
-        let (start, life) = match (self.find_place(variable, call.frame), steps.first()) {
-            (Ok(found), _) => found,
-            (Err(reason), None) => {
-                return Ok(Seen {
-                    path: variable.name.clone(),
-                    value: Value::Unknown(reason),
-                    fields: None,
-                    reached: Life::Allocated,
-                    doubts: Vec::new(),
-                });
-            }
-            (Err(reason), Some(Step::Field(field))) => {
-                return Err(PathError::NoObject {
-                    before: variable.name.clone(),
-                    value: Box::new(Value::Unknown(reason)),
-                    name: (*field).to_owned(),
-                }
-                .into());
-            }
-            (Err(reason), Some(Step::Element(_))) => {
-                return Err(PathError::NoArray {
-                    before: variable.name.clone(),
-                    value: Box::new(Value::Unknown(reason)),
-                }
-                .into());
-            }
-        };
+        if steps.is_empty()
+            && let Err(reason) = self.find_place(variable, call.frame)
+        {
+            return Ok(Seen {
+                path: variable.name.clone(),
+                value: Value::Unknown(reason),
+                fields: None,
+                reached: Life::Allocated,
+                doubts: Vec::new(),
+            });
+        }
+        let found = self.go_along(call, variable, steps)?;
         let program = self.program(call.frame);
-        let found = program.walk(start, &variable.name, steps);
-        let found = found.map_err(|miss| Miss {
-            reached: miss.reached.max(life),
-            ..miss
-        })?;
         let skipped = usize::try_from(from).unwrap_or(usize::MAX);
         let part = Part {
             from,
@@ -256,9 +318,47 @@ impl<D: Debuggee> Session<D> {
             value: program.show_part(found.place, part),
             fields: program.list_fields(found.place, skipped, MOST_FIELDS),
             path: found.path,
-            reached: found.reached.max(life),
+            reached: found.reached,
             doubts: found.doubts,
         })
+    }
+
+    /// Follows the steps without reading what lies at their end.
+    fn go_along(
+        &self,
+        call: &OwnCall,
+        variable: &VariableInfo,
+        steps: &[Step],
+    ) -> Result<Found, Miss> {
+        let (start, life) = match (self.find_place(variable, call.frame), steps.first()) {
+            (Ok(found), _) => found,
+            (Err(reason), Some(Step::Field(field))) => {
+                return Err(PathError::NoObject {
+                    before: variable.name.clone(),
+                    value: Box::new(Value::Unknown(reason)),
+                    name: (*field).to_owned(),
+                }
+                .into());
+            }
+            (Err(reason), _) => {
+                return Err(PathError::NoArray {
+                    before: variable.name.clone(),
+                    value: Box::new(Value::Unknown(reason)),
+                }
+                .into());
+            }
+        };
+        let found = self.program(call.frame).walk(start, &variable.name, steps);
+        match found {
+            Ok(found) => Ok(Found {
+                reached: found.reached.max(life),
+                ..found
+            }),
+            Err(miss) => Err(Miss {
+                reached: miss.reached.max(life),
+                ..miss
+            }),
+        }
     }
 }
 

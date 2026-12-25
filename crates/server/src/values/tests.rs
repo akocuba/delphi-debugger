@@ -45,6 +45,7 @@ fn list(locals: Vec<Named>, globals: Vec<Named>) -> Variables {
         constants: Vec::new(),
         globals,
         hidden_temporaries: 0,
+        doubts: Vec::new(),
     }
 }
 
@@ -123,8 +124,9 @@ fn shows_at_most_a_hundred_variables_and_local_ones_first() {
         let named = (1..=count).map(|n| name(&format!("{prefix}{n}"), Value::Integer(7)));
         named.collect::<Vec<_>>()
     };
-    let describe =
-        |locals, globals| describe_variables(&list(row("Local", locals), row("Global", globals)));
+    let describe = |locals, globals| {
+        describe_variables(&list(row("Local", locals), row("Global", globals)), 1)
+    };
     let all = describe(2, 98);
     assert_eq!(all.matches(" = 7").count(), 100);
     assert!(!all.contains("pominięto"), "{all}");
@@ -141,7 +143,7 @@ fn shows_at_most_a_hundred_variables_and_local_ones_first() {
 fn says_a_common_doubt_once() {
     let describe = |values: Vec<Value>| {
         let named = values.into_iter().map(|value| name("Item", value));
-        describe_variables(&list(named.collect(), Vec::new()))
+        describe_variables(&list(named.collect(), Vec::new()), 1)
     };
     let unclear = || object(0x5000, Life::Unconfirmed);
     let row = "  Item = obiekt TItem ($00005000)";
@@ -292,25 +294,70 @@ fn says_how_to_read_further() {
 
 #[test]
 fn explains_what_is_missing() {
-    let missing = |member, similar: Option<&str>| {
+    let missing = |member, source, similar: Option<&str>| {
         PathError::NoField(Box::new(MissingField {
             before: "Item".to_owned(),
             class: "TItem".to_owned(),
             name: "Price".to_owned(),
             member,
+            source,
             similar: similar.map(str::to_owned),
             unknown: Vec::new(),
         }))
     };
     assert_eq!(
-        describe_path_error(&missing(None, None), 1),
+        describe_path_error(&missing(None, None, None), 1),
         "TItem nie ma pola Price."
     );
     assert_eq!(
-        describe_path_error(&missing(Some(Member::Property), Some("FPrice")), 2),
-        "Price to właściwość, debugger odczytuje tylko pola. Jest pole FPrice: variables(name: \
-         \"Item.FPrice\", frame: 2)"
+        describe_path_error(&missing(None, None, Some("FPrice")), 2),
+        "TItem nie ma pola Price. Jest pole FPrice: variables(name: \"Item.FPrice\", frame: 2)"
     );
+    // A field with a similar name proves nothing about a property.
+    let property = |source| missing(Some(Member::Property), source, Some("FPrice"));
+    assert_eq!(
+        describe_path_error(&property(None), 2),
+        "Price to właściwość, debugger odczytuje tylko pola."
+    );
+    let own = ValueSource::Field {
+        name: "FAmount".to_owned(),
+        hidden: None,
+    };
+    assert_eq!(
+        describe_path_error(&property(Some(own)), 1),
+        "Price to właściwość, która czyta pole FAmount: variables(name: \"Item.FAmount\")"
+    );
+    let hidden = ValueSource::Field {
+        name: "FPrice".to_owned(),
+        hidden: Some(("TItem".to_owned(), "TLast".to_owned())),
+    };
+    assert_eq!(
+        describe_path_error(&property(Some(hidden)), 1),
+        "Price to właściwość, która czyta pole FPrice klasy TItem. Ścieżka Item.FPrice prowadzi do \
+         pola klasy TLast, które może mieć inną wartość. Oba pola pokazuje variables(name: \
+         \"Item\")"
+    );
+    let getter = |class: Option<&str>, replaced_in: &[&str]| ValueSource::Method {
+        name: "GetPrice".to_owned(),
+        class: class.map(str::to_owned),
+        replaced_in: replaced_in.iter().map(|own| (*own).to_owned()).collect(),
+    };
+    let field = "Pole FPrice może mieć inną wartość: variables(name: \"Item.FPrice\")";
+    for (source, who) in [
+        (getter(Some("TItem"), &[]), "TItem.GetPrice"),
+        (getter(None, &[]), "GetPrice"),
+        (
+            getter(Some("TItem"), &["TLast", "TMiddle"]),
+            "TItem.GetPrice albo, gdy to metoda wirtualna, TLast.GetPrice lub TMiddle.GetPrice",
+        ),
+    ] {
+        assert_eq!(
+            describe_path_error(&property(Some(source)), 1),
+            format!(
+                "Price to właściwość, jej wartość liczy {who}. Debugger jej nie uruchamia. {field}"
+            )
+        );
+    }
     let stopped = |value| {
         let error = PathError::NoObject {
             before: "Item.FNext".to_owned(),
@@ -655,7 +702,7 @@ fn a_parameter_outside_the_stack_is_marked() {
             reached,
             ..name("APrice", price())
         };
-        describe_variables(&list(vec![variable], Vec::new()))
+        describe_variables(&list(vec![variable], Vec::new()), 1)
     };
     assert_eq!(row(Life::Allocated), "Zmienne lokalne:\n  APrice = 8.5000");
     let marked = format!("Zmienne lokalne:\n  APrice = 8.5000 {doubt}");
@@ -763,8 +810,54 @@ fn a_refusal_is_as_doubtful_as_what_it_was_read_from() {
 }
 
 #[test]
+fn a_list_of_variables_has_remarks_about_names() {
+    let named = |name: &str, number| Named {
+        name: name.to_owned(),
+        value: Value::Integer(number),
+        reached: Life::Allocated,
+    };
+    let unknown = || NameDoubt::InSelf {
+        meaning: InClass::Unknown,
+        source: None,
+        similar: None,
+    };
+    let doubts = [
+        ("Local", NameDoubt::SeveralBlocks),
+        ("Limit", NameDoubt::MaybeConstant),
+        ("Step", NameDoubt::ConstantByCode),
+        ("Limit", unknown()),
+        ("Step", unknown()),
+    ];
+    let variables = Variables {
+        doubts: doubts.map(|(name, doubt)| (name.to_owned(), doubt)).into(),
+        ..list(
+            vec![named("Local", 101), named("Local", 102)],
+            vec![named("Limit", 900)],
+        )
+    };
+    let expected = "\
+Zmienne lokalne:
+  Local = 101
+  Local = 102
+Zmienne modułu:
+  Limit = 900
+Uwaga, Local: kilka bloków ma zmienną o tej nazwie, nie wiadomo, która teraz obowiązuje.
+Uwaga, Limit: w kodzie ta nazwa może znaczyć stałą z typem z wnętrza procedury.
+Uwaga, Step: stała z typem z wnętrza procedury i coś innego mają tę samą nazwę. Kod tej procedury \
+zawiera adres stałej.
+Uwaga, Limit, Step: nie udało się sprawdzić, czy Self ma coś o tej nazwie. Wtedy w kodzie \
+obowiązuje Self, a nie to, co pokazano.";
+    assert_eq!(describe_variables(&variables, 1), expected);
+}
+
+#[test]
 fn says_what_else_the_name_may_mean() {
     let in_self = |meaning, similar: Option<&str>| NameDoubt::InSelf {
+        source: matches!(meaning, InClass::Member(..)).then(|| ValueSource::Method {
+            name: "GetKind".to_owned(),
+            class: Some("TItem".to_owned()),
+            replaced_in: Vec::new(),
+        }),
         meaning,
         similar: similar.map(str::to_owned),
     };
@@ -785,8 +878,9 @@ fn says_what_else_the_name_may_mean() {
         ),
         (
             in_self(property(), Some("FKind")),
-            "w kodzie tej metody nazwa znaczy właściwość klasy TItem, a nie to, co pokazano. Jest \
-             pole FKind: variables(name: \"Self.FKind\")"
+            "w kodzie tej metody nazwa znaczy właściwość klasy TItem, a nie to, co pokazano. To \
+             właściwość, jej wartość liczy TItem.GetKind. Debugger jej nie uruchamia. Pole FKind \
+             może mieć inną wartość: variables(name: \"Self.FKind\")"
                 .to_owned(),
         ),
         (
@@ -871,6 +965,7 @@ fn a_missing_name_says_who_has_it() {
             class: "TItem".to_owned(),
             name: "Sum".to_owned(),
             member: Some(Member::Method),
+            source: None,
             similar: None,
             unknown: Vec::new(),
         }))
@@ -920,7 +1015,7 @@ fn constants_of_procedures_stand_apart() {
         ..list(one("Count"), one("Total"))
     };
     assert_eq!(
-        describe_variables(&variables),
+        describe_variables(&variables, 1),
         "Zmienne lokalne:\n  Count = 1\nStałe z typem z wnętrza procedur, użyte w kodzie tej \
          procedury:\n  Rate = 1\nZmienne modułu:\n  Total = 1"
     );
@@ -957,6 +1052,7 @@ fn a_missing_field_or_element_is_not_overstated() {
         class: "TOther".to_owned(),
         name: "FPercent".to_owned(),
         member: None,
+        source: None,
         similar: None,
         unknown: vec!["TOther".to_owned()],
     }));

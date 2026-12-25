@@ -116,6 +116,10 @@ _Unikaj_: błąd
 Inne znaczenie, które nazwa może mieć w kodzie, np. właściwość albo zmienna procedury zewnętrznej. Zawsze widoczna obok wartości.
 _Unikaj_: ostrzeżenie
 
+**Źródło właściwości** (`PropertySource`, `ValueSource`):
+Pole, które właściwość czyta, albo metoda, która liczy jej wartość.
+_Unikaj_: getter dla właściwości, która czyta pole
+
 **Procedura zewnętrzna** (`Outer`):
 Procedura, wewnątrz której zapisano bieżącą. Jej zmienne i `Self` są w bieżącej widoczne.
 _Unikaj_: wołający, rodzic

@@ -9,14 +9,12 @@ use std::fmt::Write;
 
 use session::{
     Detail, Doubt, Elements, Enumeration, Fields, Holder, InClass, LONG_TEXT, Life, MOST_ELEMENTS,
-    MOST_FIELDS, Member, Miss, NameDoubt, NotFound, Outer, PathError, Reason, Seen, Text, Value,
-    Variables,
+    MOST_FIELDS, MOST_VARIABLES, Member, Miss, NameDoubt, NotFound, Outer, PathError, Reason, Seen,
+    Text, Value, ValueSource, Variables,
 };
 
 use crate::text::describe_refusal;
 
-/// A unit may have thousands of variables, an agent cannot read that many.
-const MOST_VARIABLES: usize = 100;
 /// A shorter run of numbers in a set is written one by one.
 const SHORTEST_RANGE: usize = 3;
 const UNCONFIRMED: &str = ", nie potwierdzono, że ta pamięć jest nadal zajęta";
@@ -31,7 +29,7 @@ const UNREADABLE: u16 = 0xfffd;
 /// Where a character may take several bytes.
 const UTF_8: u16 = 65001;
 
-pub fn describe_variables(variables: &Variables) -> String {
+pub fn describe_variables(variables: &Variables, frame: usize) -> String {
     let mut text = String::new();
     let locals = variables.locals.len().min(MOST_VARIABLES);
     let constants = variables.constants.len().min(MOST_VARIABLES - locals);
@@ -63,6 +61,7 @@ pub fn describe_variables(variables: &Variables) -> String {
     if text.is_empty() {
         text.push_str("Brak zmiennych.\n");
     }
+    text += &describe_name_doubts(&variables.doubts, frame);
     if is_shared {
         text.push_str(SHARED_DOUBT);
     }
@@ -150,7 +149,7 @@ pub fn describe_detail(detail: &Detail, frame: usize, from: u32) -> Result<Strin
                 let doubts = detail
                     .doubts
                     .iter()
-                    .map(|own| describe_name_doubt(own, frame));
+                    .map(|own| format!("Uwaga: {}", describe_name_doubt(own, frame)));
                 let miss = std::iter::once(describe_miss(miss, frame));
                 return Err(miss.chain(doubts).collect::<Vec<_>>().join("\n"));
             }
@@ -162,39 +161,78 @@ pub fn describe_detail(detail: &Detail, frame: usize, from: u32) -> Result<Strin
         );
     }
     let doubts = detail.doubts.iter();
-    parts.extend(doubts.map(|own| describe_name_doubt(own, frame)));
+    parts.extend(doubts.map(|own| format!("Uwaga: {}", describe_name_doubt(own, frame))));
     Ok(parts.join("\n"))
 }
 
 fn describe_name_doubt(doubt: &NameDoubt, frame: usize) -> String {
     match doubt {
-        NameDoubt::InSelf { meaning, similar } => {
+        NameDoubt::InSelf {
+            meaning,
+            source,
+            similar,
+        } => {
             let mut text = match meaning {
-                InClass::Unknown => {
-                    "Uwaga: nie udało się sprawdzić, czy Self ma coś o tej nazwie. \
+                InClass::Unknown => "nie udało się sprawdzić, czy Self ma coś o tej nazwie. \
                      Wtedy w kodzie obowiązuje Self, a nie to, co pokazano."
-                        .to_owned()
-                }
+                    .to_owned(),
                 _ => format!(
-                    "Uwaga: w kodzie tej metody nazwa znaczy {}, a nie to, co pokazano.",
+                    "w kodzie tej metody nazwa znaczy {}, a nie to, co pokazano.",
                     describe_meaning(meaning)
                 ),
             };
-            if let Some(similar) = similar {
-                text += &suggest_field("Self", similar, frame);
+            let is_property = matches!(meaning, InClass::Member(_, Member::Property));
+            match (source, similar) {
+                (Some(source), similar) if is_property => {
+                    text += " To właściwość, ";
+                    text += &describe_source(source, "która", "Self", similar, frame);
+                }
+                (_, Some(similar)) if !is_property => {
+                    text += &suggest_field("Self", similar, frame);
+                }
+                _ => {}
             }
             text
         }
-        NameDoubt::Outer(outer) => format!("Uwaga: {} Pokazano co innego.", describe_outer(outer)),
-        NameDoubt::ConstantByCode => {
-            "Uwaga: to stała z typem z wnętrza procedury. Tę samą nazwę ma \
+        NameDoubt::Outer(outer) => format!("{} Pokazano co innego.", describe_outer(outer)),
+        NameDoubt::ConstantByCode => "to stała z typem z wnętrza procedury. Tę samą nazwę ma \
              tu też coś innego. Stałą wybrano, bo kod tej procedury zawiera jej adres."
-                .to_owned()
-        }
-        NameDoubt::MaybeConstant => "Uwaga: stała z typem o tej nazwie jest wewnątrz którejś \
+            .to_owned(),
+        NameDoubt::MaybeConstant => "stała z typem o tej nazwie jest wewnątrz którejś \
              procedury tego modułu, nie wiadomo której."
             .to_owned(),
+        NameDoubt::SeveralBlocks => {
+            "kilka bloków ma zmienną o tej nazwie, nie wiadomo, która teraz obowiązuje.".to_owned()
+        }
     }
+}
+
+/// For names in a list, where a constant stands beside what has the same name.
+fn describe_listed_doubt(doubt: &NameDoubt, frame: usize) -> String {
+    match doubt {
+        NameDoubt::ConstantByCode => "stała z typem z wnętrza procedury i coś innego mają tę samą \
+             nazwę. Kod tej procedury zawiera adres stałej."
+            .to_owned(),
+        NameDoubt::MaybeConstant => {
+            "w kodzie ta nazwa może znaczyć stałą z typem z wnętrza procedury.".to_owned()
+        }
+        doubt => describe_name_doubt(doubt, frame),
+    }
+}
+
+/// Every remark once, with all the names it is about.
+fn describe_name_doubts(doubts: &[(String, NameDoubt)], frame: usize) -> String {
+    let mut remarks: Vec<(String, Vec<&str>)> = Vec::new();
+    for (name, doubt) in doubts {
+        let remark = describe_listed_doubt(doubt, frame);
+        match remarks.iter_mut().find(|(known, _)| *known == remark) {
+            Some((_, names)) => names.push(name),
+            None => remarks.push((remark, vec![name])),
+        }
+    }
+    let rows = remarks.iter();
+    let rows = rows.map(|(remark, names)| format!("Uwaga, {}: {remark}\n", names.join(", ")));
+    rows.collect()
 }
 
 /// What a name means in a class, for the middle of a sentence.
@@ -575,6 +613,56 @@ fn suggest_field(before: &str, field: &str, frame: usize) -> String {
     format!(" Jest pole {field}: {call}")
 }
 
+/// Goes on after a comma. `which` begins what is said about a property with a field.
+fn describe_source(
+    source: &ValueSource,
+    which: &str,
+    before: &str,
+    similar: &Option<String>,
+    frame: usize,
+) -> String {
+    let write_field = |field: &str| write_call(&format!("{before}.{field}"), frame, 0);
+    let (name, class, replaced_in) = match source {
+        ValueSource::Field { name, hidden: None } => {
+            return format!("{which} czyta pole {name}: {}", write_field(name));
+        }
+        ValueSource::Field {
+            name,
+            hidden: Some((class, other)),
+        } => {
+            return format!(
+                "{which} czyta pole {name} klasy {class}. Ścieżka {before}.{name} prowadzi do pola \
+                 klasy {other}, które może mieć inną wartość. Oba pola pokazuje {}",
+                write_call(before, frame, 0)
+            );
+        }
+        ValueSource::Method {
+            name,
+            class,
+            replaced_in,
+        } => (name, class, replaced_in),
+    };
+    let class = class
+        .as_ref()
+        .map_or(String::new(), |own| format!("{own}."));
+    let mut text = format!("jej wartość liczy {class}{name}");
+    if !replaced_in.is_empty() {
+        let others = replaced_in.iter().map(|other| format!("{other}.{name}"));
+        let others: Vec<_> = others.collect();
+        let _ = write!(
+            text,
+            " albo, gdy to metoda wirtualna, {}",
+            others.join(" lub ")
+        );
+    }
+    text += ". Debugger jej nie uruchamia.";
+    if let Some(field) = similar {
+        let call = write_field(field);
+        let _ = write!(text, " Pole {field} może mieć inną wartość: {call}");
+    }
+    text
+}
+
 fn describe_path_error(error: &PathError, frame: usize) -> String {
     match error {
         PathError::NoObject {
@@ -617,6 +705,7 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
         }
         PathError::NoField(missing) => {
             let mut text = match missing.member {
+                Some(Member::Property) if missing.source.is_some() => String::new(),
                 Some(member) => format!(
                     "{} to {}, debugger odczytuje tylko pola.",
                     missing.name,
@@ -630,8 +719,17 @@ fn describe_path_error(error: &PathError, frame: usize) -> String {
                 }
                 None => format!("Nie znaleziono pola {} w znanych klasach.", missing.name),
             };
-            if let Some(similar) = &missing.similar {
-                text += &suggest_field(&missing.before, similar, frame);
+            match (&missing.source, &missing.similar) {
+                (Some(source), similar) => {
+                    let _ = write!(text, "{} to właściwość, ", missing.name);
+                    text += &describe_source(source, "która", &missing.before, similar, frame);
+                }
+                // Nothing says that a property has the value of this field.
+                (None, Some(_)) if missing.member == Some(Member::Property) => {}
+                (None, Some(similar)) => {
+                    text += &suggest_field(&missing.before, similar, frame);
+                }
+                (None, None) => {}
             }
             if !missing.unknown.is_empty() {
                 let unknown: Vec<_> = missing.unknown.iter().map(String::as_str).collect();

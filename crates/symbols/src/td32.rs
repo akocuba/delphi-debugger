@@ -17,6 +17,7 @@ use crate::{
     ClassInfo, Damage, DebugInfoCounts, FieldInfo, Member, Rva, Shape, Storage, SymbolsError,
     TypeId,
 };
+pub(crate) use types::Source;
 use types::{CLASS_RECORD, RECORD_RECORD};
 
 const MARK: &[u8] = b"FB09";
@@ -90,8 +91,15 @@ pub(crate) struct Class {
 struct Members {
     parent: Option<TypeId>,
     fields: Vec<Field>,
-    properties: Vec<NameId>,
+    properties: Vec<Property>,
     methods: Vec<NameId>,
+}
+
+#[derive(Debug)]
+struct Property {
+    name: NameId,
+    /// Its own record, not the type of its value.
+    ty: TypeId,
 }
 
 #[derive(Debug)]
@@ -744,15 +752,24 @@ impl Tables {
     pub fn find_member(&self, ty: TypeId, wanted: &str, file: Bytes) -> Option<Member> {
         let members = self.classes.get(&ty)?.members.as_ref()?;
         let wanted = wanted.to_lowercase();
-        let has = |names: &[NameId]| {
-            let mut names = names.iter().map(|name| self.name(*name, file));
-            names.any(|name| name.to_lowercase() == wanted)
-        };
-        match (has(&members.properties), has(&members.methods)) {
+        let is_wanted = |name: NameId| self.name(name, file).to_lowercase() == wanted;
+        let is_property = members.properties.iter().any(|own| is_wanted(own.name));
+        let is_method = members.methods.iter().any(|name| is_wanted(*name));
+        match (is_property, is_method) {
             (true, _) => Some(Member::Property),
             (_, true) => Some(Member::Method),
             _ => None,
         }
+    }
+
+    /// Nothing when the class itself has no such property, or when the record of the
+    /// property makes no sense.
+    pub fn find_source(&self, ty: TypeId, property: &str, file: Bytes) -> Option<Source> {
+        let members = self.classes.get(&ty)?.members.as_ref()?;
+        let wanted = property.to_lowercase();
+        let mut properties = members.properties.iter();
+        let own = properties.find(|own| self.name(own.name, file).to_lowercase() == wanted)?;
+        self.read_source(own.ty, file)
     }
 
     pub fn find_classes(&self, name: &str) -> &[TypeId] {

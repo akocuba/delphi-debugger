@@ -83,7 +83,8 @@ fn read_code() -> Vec<u8> {
     code
 }
 
-fn read_symbols(file: &str) -> Symbols {
+/// With `has_lost_line` one more line has an address that cannot be used.
+fn read_symbols(file: &str, has_lost_line: bool) -> Symbols {
     let mut exe = build_empty_exe();
     exe[0x200..0x300].copy_from_slice(&read_code());
     let mut info = DebugInfo::new(file);
@@ -106,6 +107,10 @@ fn read_symbols(file: &str) -> Symbols {
             info.line(1, distance + 3, line + 1);
             info.line(1, distance + 0x10, line + 2);
         }
+    }
+    if has_lost_line {
+        info.line(1, 0x18, 900);
+        info.lose_line(900);
     }
     exe.extend(info.build());
     Symbols::read(exe).unwrap()
@@ -131,6 +136,10 @@ const STACK: u32 = FRAME - 0x10;
 impl Scene {
     /// Words are written at the given places of the stack.
     fn new(file: &str, words: &[(u32, u32)], line: u32) -> Self {
+        Self::with_symbols(read_symbols(file, false), file, words, line)
+    }
+
+    fn with_symbols(symbols: Symbols, file: &str, words: &[(u32, u32)], line: u32) -> Self {
         let mut memory = MemoryPieces::default();
         memory.put(CODE, &read_code());
         memory.put(SYSTEM, &[0x90; 0x100]);
@@ -144,7 +153,7 @@ impl Scene {
             log: Rc::clone(&log),
             memory,
         };
-        let mut session = Session::new(script, read_symbols(file), Origin::Attached);
+        let mut session = Session::new(script, symbols, Origin::Attached);
         let breakpoint = session.set_breakpoint(file, line).unwrap();
         let place = breakpoint.places[0];
         log.borrow_mut().registers = registers(place.0, STACK, FRAME);
@@ -179,6 +188,21 @@ impl Scene {
             (FRAME + 0x80, 0),
         ];
         Self::new("Sale.pas", &[&words, changes].concat(), line)
+    }
+
+    /// The same stack, but nobody can tell whether `Sort` has lines.
+    fn in_compare_with_a_lost_line(line: u32) -> Self {
+        let words = [
+            (STACK - 4, at(COMPARE, 0x15)),
+            (FRAME, FRAME + 0x40),
+            (FRAME + 4, at(SORT, 6)),
+            (FRAME + 0x20, at(COUNT, 13)),
+            (FRAME + 0x40, FRAME + 0x80),
+            (FRAME + 0x44, at(CLOSE, 0x10)),
+            (FRAME + 0x80, 0),
+        ];
+        let symbols = read_symbols("Sale.pas", true);
+        Self::with_symbols(symbols, "Sale.pas", &words, line)
     }
 
     /// The program runs alone up to a trap.
@@ -314,6 +338,27 @@ fn into_a_library_passes_it_and_says_so() {
     scene.hit(OWN, at(COMPARE, 0x15), STACK);
     scene.turn();
     assert_eq!(scene.note(), Some(StepNote::NotEntered));
+}
+
+/// `Sort` looks like a library, but its lines may be the ones that are lost.
+#[test]
+fn a_procedure_without_its_lines_is_not_passed_in_silence() {
+    let mut scene = Scene::in_compare_with_a_lost_line(12);
+    let stack = scene.session.stack(None).unwrap();
+    let lost: Vec<_> = stack.calls.iter().map(|call| call.lost_lines).collect();
+    assert_eq!(lost, [0, 1, 0, 0]);
+    scene.session.step(How::Into).unwrap();
+    scene.lead(&[(at(SORT, 0), STACK - 4)]);
+    scene.turn();
+    scene.lead(&[(at(COMPARE, 3), STACK)]);
+    scene.hit(OWN, at(COMPARE, 0x15), STACK);
+    scene.turn();
+    assert_eq!(scene.note(), Some(StepNote::MissedLines));
+
+    let mut scene = Scene::in_compare_with_a_lost_line(12);
+    scene.session.step(How::Out).unwrap();
+    scene.hit(OWN, at(COUNT, 13), FRAME + 0x24);
+    assert_eq!(scene.note(), Some(StepNote::MissedCaller));
 }
 
 /// Three rows of the rules for an uncertain caller.

@@ -566,7 +566,7 @@ impl Server {
         Ok(format!(
             "{}\n{}{}",
             text::describe_call(&variables.place, variables.is_certain),
-            values::describe_variables(&variables),
+            values::describe_variables(&variables, frame),
             values::suggest_object(&variables, frame)
         ))
     }
@@ -927,13 +927,20 @@ fn write_record(session: &Session<WindowsProgram>) -> String {
             }
         };
         match files.contains(&variables.place.file) {
-            true => variables.globals.clear(),
+            true => {
+                variables.globals.clear();
+                let (locals, constants) = (&variables.locals, &variables.constants);
+                variables.doubts.retain(|(name, _)| {
+                    let mut left = locals.iter().chain(constants);
+                    left.any(|own| own.name == *name)
+                });
+            }
             false => files.push(variables.place.file.clone()),
         }
         parts.push(format!(
             "{frame}  {}\n{}",
             text::describe_call(&variables.place, variables.is_certain),
-            values::describe_variables(&variables)
+            values::describe_variables(&variables, frame)
         ));
     }
     parts.join("\n\n")

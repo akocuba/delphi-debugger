@@ -33,6 +33,19 @@ const ARRAY_TYPE: u32 = 0x2400;
 const FIELD_TYPES: u32 = 0x2800;
 const CAPACITY: u32 = 4;
 
+/// How the debug information writes the names of generic classes. Memory always
+/// has the units, also inside the arguments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Written {
+    WithUnits,
+    /// `%TList__1$p5TItem%`, as in some programs.
+    Bare,
+    /// Like the one before, and another library has a list of the same name.
+    BesideForeign,
+    /// The foreign one looks the same from outside, but not inside.
+    BesideTwin,
+}
+
 struct Shop {
     symbols: Symbols,
     heap: DelphiHeap,
@@ -46,6 +59,10 @@ struct Shop {
 impl Shop {
     /// A list with two items and room for four.
     fn open(class: u32) -> Self {
+        Self::open_written(class, Written::WithUnits)
+    }
+
+    fn open_written(class: u32, written: Written) -> Self {
         let mut info = DebugInfo::new("Shop.pas");
         let item = info.class_with("@Shop@TItem", None, 12, &[("FPrice", 4, CURRENCY)]);
         info.class_with("@System@TObject", None, 4, &[]);
@@ -56,7 +73,26 @@ impl Shop {
             ("FTypeInfo", 8, pointer),
         ];
         let helper = info.record_with("TListHelper", 24, &helper);
-        let name = "@System@Generics@Collections@%TList__1$p10Shop@TItem%";
+        let twin = [
+            ("FCount", 0, INTEGER),
+            ("FItems", 4, pointer),
+            ("FTypeInfo", 8, pointer),
+        ];
+        let twin = info.record_with("TListHelper", 24, &twin);
+        match written {
+            Written::BesideForeign => {
+                let fields = [("FFirst", 4, pointer), ("FLength", 8, INTEGER)];
+                info.class_with("%TList__1$i%", None, 28, &fields);
+            }
+            Written::BesideTwin => {
+                info.class_with("%TList__1$i%", None, 28, &[("FListHelper", 4, twin)]);
+            }
+            _ => {}
+        }
+        let name = match written {
+            Written::WithUnits => "@System@Generics@Collections@%TList__1$p10Shop@TItem%",
+            _ => "%TList__1$p5TItem%",
+        };
         let generic = info.class_with(name, None, 28, &[("FListHelper", 4, helper)]);
         info.class_with("@Shop@TItems", Some(generic), 32, &[("FNote", 28, INTEGER)]);
         let array = info.dynamic_array(pointer);
@@ -173,6 +209,33 @@ fn shows_objects_of_every_kind_of_list() {
     }
     let own = Shop::open(OWNER).walk(&[Step::Field("FNote")]);
     assert_eq!(own, Ok((Value::Integer(7), Life::Allocated)));
+}
+
+/// The variable is declared as an object, so its type tells nothing about a list.
+#[test]
+fn a_list_is_found_however_its_name_is_written() {
+    for written in [Written::WithUnits, Written::Bare, Written::BesideForeign] {
+        for class in [GENERIC, OWNER] {
+            let shop = Shop::open_written(class, written);
+            let shown = shop.show();
+            let expected = (shop.items.clone(), 2, Life::Allocated);
+            assert_eq!(shown, expected, "{written:?}, {class:x}");
+            let price = shop.walk(&[Step::Element("1"), Step::Field("FPrice")]);
+            assert_eq!(price, Ok((Value::Currency(120_000), Life::Allocated)));
+        }
+        let mut empty = Shop::open_written(GENERIC, written);
+        empty.set_count(0);
+        empty.heap.memory.put_word(empty.list + 4, 0);
+        assert_eq!(empty.show(), (vec![], 0, Life::Allocated), "{written:?}");
+    }
+}
+
+/// Nothing tells which of the two layouts is the one of Delphi.
+#[test]
+fn lists_that_differ_inside_prove_no_layout() {
+    let shop = Shop::open_written(GENERIC, Written::BesideTwin);
+    let value = shop.ask(|program, place| program.show(place));
+    assert!(matches!(value, Value::Object { .. }), "{value:?}");
 }
 
 /// A record may begin with the address of a class, and then it looks like an

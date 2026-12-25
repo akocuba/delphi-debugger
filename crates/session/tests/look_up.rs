@@ -11,7 +11,7 @@ use fixtures::{DebugInfo, INTEGER, MemoryPieces, Procedure};
 use script::{BASE, Log, Script};
 use session::{
     Address, Detail, Event, Holder, InClass, Life, Member, NameDoubt, NotFound, Origin, Outer,
-    PathError, Refused, Registers, Session, Symbols, ThreadId, Value,
+    PathError, Refused, Registers, Session, Symbols, ThreadId, Value, ValueSource,
 };
 
 const FRAME: u32 = 0x10_0000;
@@ -43,7 +43,7 @@ fn stand(outer: Option<&[&str]>, change: impl FnOnce(&mut MemoryPieces)) -> Sess
         ("Count", 8, INTEGER),
         ("Both", 12, INTEGER),
         ("FKind", 16, INTEGER),
-        ("Kind", 0, info.property(INTEGER)),
+        ("Kind", 0, info.property_by(INTEGER, "@Shop@TItem@Sell")),
     ];
     let class = info.class_with("@Shop@TItem", None, 20, &fields);
     info.class_with("@Shop@TSale", Some(class), 24, &[("Total", 20, INTEGER)]);
@@ -220,6 +220,7 @@ fn a_variable_of_the_unit_is_doubtful_when_self_hides_it() {
         assert_eq!(number(&detail), ("Both", 6));
         let doubt = NameDoubt::InSelf {
             meaning: InClass::Field,
+            source: None,
             similar: None,
         };
         assert_eq!(detail.doubts, [doubt]);
@@ -238,9 +239,26 @@ fn a_variable_of_the_unit_is_doubtful_when_self_hides_it() {
     assert_eq!(number(&detail), ("Kind", 16));
     let doubt = NameDoubt::InSelf {
         meaning: InClass::Member("TItem".to_owned(), Member::Property),
+        source: Some(ValueSource::Method {
+            name: "Sell".to_owned(),
+            class: None,
+            replaced_in: Vec::new(),
+        }),
         similar: Some("FKind".to_owned()),
     };
     assert_eq!(detail.doubts, [doubt]);
+    // The class of this object is not in the debug information, so nobody knows
+    // whether it replaces the method.
+    let detail = stand_in_method(|memory| {
+        memory.put_class(SALE + 0x400, "Shop", "THidden", 28, CLASS);
+        memory.put_word(OBJECT, SALE + 0x400);
+    });
+    let detail = detail.look_up(1, "kind", 0).unwrap();
+    assert!(
+        matches!(detail.doubts[..], [NameDoubt::InSelf { source: None, .. }]),
+        "{:?}",
+        detail.doubts
+    );
 }
 
 #[test]
@@ -278,6 +296,33 @@ fn a_constant_of_a_procedure_is_known_by_its_address_in_the_code() {
     assert_eq!(names(&variables.constants), ["Rate", "Fee"]);
     let globals = ["Kind", "Fee", "Spare", "Both", "Total"];
     assert_eq!(names(&variables.globals), globals);
+}
+
+/// A list of variables must not look surer than an answer about one of them.
+#[test]
+fn a_list_of_variables_has_the_doubts_of_every_name() {
+    let session = stand_in_method(|_| ());
+    let variables = session.variables(1).unwrap();
+    let find = |name: &str| -> Vec<_> {
+        let own = variables.doubts.iter().filter(|(own, _)| own == name);
+        own.map(|(_, doubt)| doubt.clone()).collect()
+    };
+    for name in ["Fee", "Spare", "Kind"] {
+        let asked = session.look_up(1, name, 0).unwrap().doubts;
+        assert_eq!((asked.len(), find(name)), (1, asked), "{name}");
+    }
+    assert_eq!(find("Twice"), [NameDoubt::SeveralBlocks]);
+    // Asking shows the field of `Self`, the list has the variable of the unit.
+    let both = session.look_up(1, "Both", 0).unwrap();
+    assert_eq!((number(&both).0, both.doubts.len()), ("Self.Both", 0));
+    let hidden = NameDoubt::InSelf {
+        meaning: InClass::Field,
+        source: None,
+        similar: None,
+    };
+    assert_eq!(find("Both"), [hidden]);
+    // Every other name means what is listed.
+    assert_eq!(variables.doubts.len(), 5, "{:?}", variables.doubts);
 }
 
 #[test]

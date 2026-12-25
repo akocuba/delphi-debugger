@@ -36,6 +36,9 @@ pub struct Call {
     pub is_certain: bool,
     /// Something may be missing between the previous call and this one.
     pub follows_gap: bool,
+    /// For a library: how many lines of its unit have an address that cannot be
+    /// used. Then the procedure may have a source after all.
+    pub lost_lines: usize,
     /// Something led straight to it, even if that was only a probable frame.
     /// Otherwise its address just lies on the stack.
     pub(crate) is_linked: bool,
@@ -111,6 +114,9 @@ pub(crate) struct Callers {
     pub last: Option<Return>,
     /// A nearer own caller may be missing.
     pub has_gap: bool,
+    /// One of the callers looks like a library, but may be own code whose lines
+    /// cannot be read.
+    pub passes_lost: bool,
 }
 
 #[derive(Clone)]
@@ -336,6 +342,7 @@ impl Walker<'_> {
             own,
             last: last.filter(|_| !has_certain),
             has_gap: calls.iter().any(|call| call.follows_gap),
+            passes_lost: calls.iter().skip(1).any(|call| call.lost_lines > 0),
         }
     }
 
@@ -371,9 +378,14 @@ impl Walker<'_> {
             (None, Some(procedure)) => Code::Library(procedure.name.clone()),
             (None, None) => Code::System,
         };
+        let lost_lines = match (&code, &procedure) {
+            (Code::Library(_), Some(procedure)) => procedure.lost_lines,
+            _ => 0,
+        };
         WalkedCall {
             call: Call {
                 code,
+                lost_lines,
                 is_certain: true,
                 follows_gap: false,
                 is_linked: true,

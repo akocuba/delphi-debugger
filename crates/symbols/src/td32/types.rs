@@ -4,7 +4,8 @@
 //! records. A record begins with its length and its kind.
 
 use super::{
-    Class, FIRST_STORED_TYPE, Field, Members, NameId, Reader, Tables, UNREADABLE, to_simple_shape,
+    Class, FIRST_STORED_TYPE, Field, Members, NameId, Property, Reader, Tables, UNREADABLE,
+    to_simple_shape,
 };
 use crate::bytes::{Bytes, offset, to_size};
 use crate::{Damage, Enumeration, Shape, TypeId};
@@ -23,6 +24,10 @@ const ANSI_TEXT_RECORD: u16 = 0x0036;
 const TEXT_RECORD: u16 = 0x003a;
 /// Set in pointers the source does not show: objects and `var` parameters.
 const HIDDEN_POINTER: u16 = 0x0020;
+
+/// Set in a property whose value comes from a method. The record then has the name
+/// of the method in place of the distance of a field.
+const READ_BY_METHOD: u16 = 0x0002;
 
 const PARAMETER_LIST: u16 = 0x0201;
 const FIELD_LIST: u16 = 0x0204;
@@ -303,7 +308,7 @@ impl Reader<'_> {
                 let kind = record.map(|record| self.file.u16(offset(record, 1, 2)?));
                 // Properties stand among fields, but have no place in the object.
                 if kind.transpose()? == Some(PROPERTY_RECORD) {
-                    properties.push(name);
+                    properties.push(Property { name, ty });
                 } else {
                     fields.push(Field {
                         name,
@@ -324,7 +329,27 @@ impl Reader<'_> {
     }
 }
 
+/// Where the record of a property says its value comes from.
+pub enum Source {
+    Method(String),
+    /// The distance from the start of the object, and the type of the property.
+    Field(u32, TypeId),
+}
+
 impl Tables {
+    pub(super) fn read_source(&self, property: TypeId, file: Bytes) -> Option<Source> {
+        let record = find_record(&self.records, property, 0).ok()??;
+        let ty = TypeId(file.u32(offset(record, 1, 4).ok()?).ok()?);
+        let flags = file.u16(offset(record, 1, 8).ok()?).ok()?;
+        let read = offset(record, 1, 18).ok()?;
+        if flags & READ_BY_METHOD == 0 {
+            return Some(Source::Field(file.u32(read).ok()?, ty));
+        }
+        // With the class in front, `TItem@GetPrice`.
+        let method = shorten(&self.name(NameId(file.size(read).ok()?), file));
+        (!method.is_empty()).then_some(Source::Method(method))
+    }
+
     /// The names and numbers of an enumeration in the order of the source.
     pub fn enumeration(&self, ty: TypeId, file: Bytes) -> Option<Enumeration> {
         let record = find_record(&self.records, ty, 0).ok()??;

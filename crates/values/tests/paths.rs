@@ -5,7 +5,7 @@ use fixtures::{CURRENCY, DebugInfo, DelphiHeap, INTEGER, METHOD, MemoryPieces};
 use symbols::{Member, Symbols, TypeId};
 use values::{
     Address, Doubt, Found, Life, Memory, Miss, Part, PathError, Place, Program, Reason, Step, Text,
-    Unreadable, Value,
+    Unreadable, Value, ValueSource,
 };
 
 struct Pieces(MemoryPieces);
@@ -406,6 +406,143 @@ fn a_value_is_as_doubtful_as_the_way_to_it() {
     let path = [Step::Field("FNext"), Step::Element("0")];
     let element = shop.ask(|program| program.walk(place(shop.item), "Item", &path));
     assert_eq!(element.unwrap_err().reached, Life::Freed);
+}
+
+/// `FWidth` keeps the width without a margin, `GetWidth` computes it.
+#[test]
+fn a_property_says_where_its_value_comes_from() {
+    const WIDEST: u32 = 0x4000;
+    let mut info = DebugInfo::new("Shop.pas");
+    let members = [
+        (
+            "Width",
+            0,
+            info.property_by(CURRENCY, "@Shapes@TBase@GetWidth"),
+        ),
+        ("Alias", 0, info.property_of(CURRENCY, 8)),
+        // Another type, so this is not the field but something else that begins there.
+        ("Part", 0, info.property_of(INTEGER, 8)),
+        ("Behind", 0, info.property_of(CURRENCY, 0x500)),
+        ("Lost", 0, info.property(CURRENCY)),
+        ("FWidth", 8, CURRENCY),
+        ("GetWidth", 0, METHOD),
+    ];
+    let base = info.class_with("@Shapes@TBase", None, 16, &members);
+    let members = [
+        ("Outer", 0, info.property_by(CURRENCY, "TBase@getwidth")),
+        ("Kept", 0, info.property_of(CURRENCY, 8)),
+        (
+            "Foreign",
+            0,
+            info.property_by(CURRENCY, "%TBox__1$p10Shop@TItem%@Unlisted"),
+        ),
+    ];
+    let middle = info.class_with("@Shapes@TMiddle", Some(base), 20, &members);
+    let members = [("GetWidth", 0, METHOD)];
+    let last = info.class_with("@Shapes@TLast", Some(middle), 24, &members);
+    // It has a field and a method with the names from `TBase`.
+    let members = [("FWidth", 24, CURRENCY), ("GetWidth", 0, METHOD)];
+    let widest = info.class_with("@Shapes@TWidest", Some(last), 32, &members);
+    info.line(1, 0, 1);
+    let symbols = Symbols::read(info.build_exe()).unwrap();
+    let mut memory = MemoryPieces::default();
+    memory.put_class(ROOT, "Shapes", "TBase", 20, 0);
+    memory.put_class(GOODS, "Shapes", "TMiddle", 24, ROOT);
+    memory.put_class(DISCOUNT, "Shapes", "TLast", 28, GOODS);
+    memory.put_class(WIDEST, "Shapes", "TWidest", 36, DISCOUNT);
+    memory.put_word(ITEM, 0x5000);
+    let mut pieces = Pieces(memory);
+    let mut ask_declared = |declared, class, name: &str| {
+        pieces.0.put_word(0x5000, class);
+        let program = Program {
+            memory: &pieces,
+            symbols: &symbols,
+            base: Address(0),
+            frame: None,
+        };
+        let found = program.walk(place(declared), "Item", &[Step::Field(name)]);
+        match found.map_err(|miss| miss.why) {
+            Err(PathError::NoField(missing)) => {
+                assert_eq!(missing.member, Some(Member::Property), "{name}");
+                missing.source
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let path = |hidden: Option<(&str, &str)>| {
+        hidden.map(|(own, other)| (own.to_owned(), other.to_owned()))
+    };
+    let hidden = ValueSource::Field {
+        name: "FWidth".to_owned(),
+        hidden: path(Some(("TBase", "TWidest"))),
+    };
+    assert_eq!(ask_declared(widest, WIDEST, "Alias"), Some(hidden));
+    let mut ask = |class, name: &str| ask_declared(middle, class, name);
+    let method = |name: &str, class: Option<&str>, replaced_in: &[&str]| {
+        Some(ValueSource::Method {
+            name: name.to_owned(),
+            class: class.map(str::to_owned),
+            replaced_in: replaced_in.iter().map(|own| (*own).to_owned()).collect(),
+        })
+    };
+    let field = |hidden: Option<(&str, &str)>| {
+        Some(ValueSource::Field {
+            name: "FWidth".to_owned(),
+            hidden: path(hidden),
+        })
+    };
+    let base = Some("TBase");
+    assert_eq!(ask(GOODS, "width"), method("GetWidth", base, &[]));
+    assert_eq!(ask(GOODS, "Outer"), method("getwidth", base, &[]));
+    // The class of the object has a method of this name too.
+    let replaced = method("GetWidth", base, &["TLast"]);
+    assert_eq!(ask(DISCOUNT, "Width"), replaced);
+    // Both may replace it, and only the program knows which one does.
+    let replaced = method("GetWidth", base, &["TWidest", "TLast"]);
+    assert_eq!(ask(WIDEST, "Width"), replaced);
+    // The variable is a `TMiddle`, which sees only the field of `TBase`.
+    assert_eq!(ask(WIDEST, "Alias"), field(None));
+    assert_eq!(ask(GOODS, "Foreign"), method("Unlisted", None, &[]));
+    assert_eq!(ask(GOODS, "Alias"), field(None));
+    assert_eq!(ask(GOODS, "Kept"), field(None));
+    for name in ["Part", "Behind", "Lost"] {
+        assert_eq!(ask(GOODS, name), None, "{name}");
+    }
+}
+
+/// A property of a record that is only written has the same zero as one that reads
+/// the first field.
+#[test]
+fn nothing_proves_that_a_property_reads_the_first_field_of_a_record() {
+    let mut info = DebugInfo::new("Shapes.pas");
+    let members = [
+        ("Low", 0, INTEGER),
+        ("High", 4, INTEGER),
+        ("First", 0, info.property_of(INTEGER, 0)),
+        ("Second", 0, info.property_of(INTEGER, 4)),
+    ];
+    let record = info.record_with("@Shapes@TPair", 8, &members);
+    info.line(1, 0, 1);
+    let symbols = Symbols::read(info.build_exe()).unwrap();
+    let program = Program {
+        memory: &Pieces(MemoryPieces::default()),
+        symbols: &symbols,
+        base: Address(0),
+        frame: None,
+    };
+    let ask = |name| match program.walk(place(record), "Item", &[Step::Field(name)]) {
+        Err(Miss {
+            why: PathError::NoField(missing),
+            ..
+        }) => missing.source,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask("First"), None);
+    let second = ValueSource::Field {
+        name: "High".to_owned(),
+        hidden: None,
+    };
+    assert_eq!(ask("Second"), Some(second));
 }
 
 /// Every class has its own meaning of `Tag`: a field, a property or a method.

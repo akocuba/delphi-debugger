@@ -220,6 +220,11 @@ pub fn describe_step_note(note: &StepNote) -> String {
         StepNote::NotEntered => "Linia wywołała tylko procedury bez źródeł. Jeśli któraś z nich \
              woła nasz kod, ustaw w nim breakpoint."
             .to_owned(),
+        StepNote::MissedLines => {
+            "Linia wywołała procedurę z modułu, w którym części linii nie da się \
+             odczytać. Krok do niej nie wszedł, choć może mieć źródło."
+                .to_owned()
+        }
         StepNote::MissedCaller => {
             "Na stosie była luka, bliższy wołający mógł zostać pominięty.".to_owned()
         }
@@ -418,11 +423,8 @@ fn describe_foreign_calls(calls: &[Call]) -> String {
         Some(Code::Library(name)) => Some(name.clone()),
         _ => None,
     };
-    let doubt = match calls.iter().filter(|call| !call.is_certain).count() {
-        0 => "",
-        doubtful if doubtful == calls.len() => " (prawdopodobne)",
-        _ => " (część prawdopodobna)",
-    };
+    let known = calls.iter().map(|call| (call.is_certain, call.lost_lines));
+    let doubt = describe_library_doubt(&known.collect::<Vec<_>>());
     match (name(calls.first()), name(calls.last())) {
         (Some(only), Some(_)) if calls.len() == 1 => format!("{only}, biblioteka{doubt}"),
         (Some(first), Some(last)) => {
@@ -432,6 +434,19 @@ fn describe_foreign_calls(calls: &[Call]) -> String {
             )
         }
         _ => "Windows lub inna biblioteka DLL".to_owned(),
+    }
+}
+
+/// For each call whether it is certain and how many lines of its unit are lost.
+fn describe_library_doubt(calls: &[(bool, usize)]) -> String {
+    let doubt = match calls.iter().filter(|(is_certain, _)| !is_certain).count() {
+        0 => "",
+        doubtful if doubtful == calls.len() => " (prawdopodobne)",
+        _ => " (część prawdopodobna)",
+    };
+    match calls.iter().any(|(_, lost_lines)| *lost_lines > 0) {
+        true => format!("{doubt} (może mieć źródło, części linii modułu nie da się odczytać)"),
+        false => doubt.to_owned(),
     }
 }
 
@@ -595,6 +610,15 @@ mod tests {
         assert!(!needs_gap_row([probable], true));
         assert!(needs_gap_row([certain], true));
         assert!(needs_gap_row([probable, certain], true));
+    }
+
+    #[test]
+    fn a_library_may_be_own_code_without_its_lines() {
+        let lost = " (może mieć źródło, części linii modułu nie da się odczytać)";
+        let describe = describe_library_doubt;
+        assert_eq!(describe(&[(true, 0)]), "");
+        assert_eq!(describe(&[(true, 0), (true, 2)]), lost);
+        assert_eq!(describe(&[(false, 1)]), format!(" (prawdopodobne){lost}"));
     }
 
     #[test]

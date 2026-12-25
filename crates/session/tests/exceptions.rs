@@ -25,6 +25,10 @@ const OTHER: ThreadId = ThreadId(8);
 
 /// `Sale.Count` stands at line 11 behind a call. Its frame is at `STACK`.
 fn open(file: &str) -> (Session<Script>, Rc<RefCell<Log>>) {
+    open_with(file, |_| ())
+}
+
+fn open_with(file: &str, more: impl FnOnce(&mut DebugInfo)) -> (Session<Script>, Rc<RefCell<Log>>) {
     let mut info = DebugInfo::new(file);
     info.procedure(&Procedure {
         name: "@Sale@Count$qqrv",
@@ -38,6 +42,7 @@ fn open(file: &str) -> (Session<Script>, Rc<RefCell<Log>>) {
     });
     info.line(1, 0, 10);
     info.line(1, 3, 11);
+    more(&mut info);
     let mut code = [0x90; 0x20];
     code[..3].copy_from_slice(&[0x55, 0x8b, 0xec]);
     // A call of something outside the program.
@@ -91,6 +96,39 @@ fn play(session: &mut Session<Script>, log: &RefCell<Log>, raised: &Raised) -> S
 
 fn is_at_exception(state: &State) -> bool {
     matches!(state, State::Stopped(stop) if stop.reason == StopReason::Exception)
+}
+
+/// The nearest line is the one of a caller when the procedure itself has lost its
+/// lines. Then it is only probable.
+#[test]
+fn the_place_of_an_exception_is_doubtful_behind_code_without_its_lines() {
+    for (lost, is_certain) in [(None, true), (Some(900), false)] {
+        let (mut session, log) = open_with("Sale.pas", |info| {
+            info.next_unit("Tools", "Tools.pas");
+            info.procedure(&Procedure {
+                name: "@Tools@Check$qqrv",
+                section: 1,
+                distance: 0x20,
+                length: 0x20,
+                frame_start: 3,
+                frame_end: 0x20,
+                locals: &[],
+                registers: &[],
+            });
+            if let Some(number) = lost {
+                info.line(1, 0x20, number);
+                info.lose_line(number);
+            }
+        });
+        // The frame of Windows from `open` now belongs to `Check`.
+        let mut raised = raise_at(CODE + 0x28);
+        raised.arguments[5] = STACK - 0x40;
+        raised.arguments[6] = STACK - 0x60;
+        play(&mut session, &log, &raised);
+        let known = session.exceptions().next().unwrap();
+        let nearest = known.place.as_ref().unwrap();
+        assert_eq!((nearest.place.line, nearest.is_certain), (11, is_certain));
+    }
 }
 
 #[test]

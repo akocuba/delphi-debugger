@@ -68,6 +68,7 @@ enum Block {
     List {
         array: u32,
         items: Vec<u32>,
+        is_generic: bool,
     },
     /// The array of a list, with room for so many.
     Room(u32),
@@ -184,7 +185,14 @@ impl World {
             self.heap.memory.put_word(at + distance, word);
         }
         let items = words[..count].to_vec();
-        self.blocks.insert(at, Block::List { array, items });
+        self.blocks.insert(
+            at,
+            Block::List {
+                array,
+                items,
+                is_generic: class == LISTS[0],
+            },
+        );
         self.remember(4 * COUNT, at);
     }
 
@@ -357,17 +365,43 @@ struct Tally {
     refused: u32,
 }
 
+/// How the debug information writes the names of classes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Names {
+    WithUnits,
+    Bare,
+    /// Another library has a generic list of the same name and other fields. The
+    /// unit lists its classes, as in real programs.
+    BesideForeign,
+}
+
+const NAMES: [Names; 3] = [Names::WithUnits, Names::Bare, Names::BesideForeign];
+
 struct Judge<'a> {
     world: &'a World,
     program: Program<'a>,
     types: [u32; KINDS as usize],
     price: u32,
     is_damaged: bool,
-    has_units: bool,
+    names: Names,
     tally: Tally,
 }
 
 impl Judge<'_> {
+    /// Without the names of units a plain list is only an object. A generic one is
+    /// known by its layout.
+    fn knows_list(&self, at: u32) -> bool {
+        let block = self.world.blocks.get(&at);
+        self.names == Names::WithUnits
+            || matches!(
+                block,
+                Some(Block::List {
+                    is_generic: true,
+                    ..
+                })
+            )
+    }
+
     fn place(&self, index: u32) -> Place {
         Place::new(
             Address(VARIABLES + 4 * index),
@@ -449,8 +483,7 @@ impl Judge<'_> {
                 assert_eq!(shown.0, at);
                 if !self.is_damaged {
                     let is_list = matches!(block, Some(Block::List { .. }));
-                    // Without the names of units a list is only an object there.
-                    assert!(!(is_list && self.has_units), "a list is an object");
+                    assert!(!(is_list && self.knows_list(at)), "a list is an object");
                     let is_right = class.starts_with("TList") == is_list;
                     assert!(is_right || block.is_none(), "{class}");
                 }
@@ -518,18 +551,19 @@ impl Judge<'_> {
                 let value = self.program.show(found.place);
                 self.count(price == Some(value), found.reached);
             }
-            Err(miss) if miss.reached != Life::Allocated || self.has_units => {
-                self.check_miss(&miss, from, price.is_some());
+            Err(miss) if miss.reached != Life::Allocated || self.knows_list(from) => {
+                // Nothing proves whose class an element has when no unit lists it.
+                let is_known = self.names != Names::Bare;
+                self.check_miss(&miss, from, price.is_some() && is_known);
             }
-            // Without the names of units a list is only an object.
-            Err(_) => self.count_unknown(price.is_some() && self.has_units),
+            Err(_) => self.count_unknown(false),
         }
     }
 
     fn check_missing_element(&mut self, index: u32, from: u32) {
         let steps = [Step::Element("999")];
         match self.program.walk(self.place(index), "Table", &steps) {
-            Err(miss) if index / COUNT != 4 || self.has_units => {
+            Err(miss) if index / COUNT != 4 || self.knows_list(from) => {
                 self.check_miss(&miss, from, false);
             }
             Err(_) => {}
@@ -703,9 +737,10 @@ impl Judge<'_> {
 }
 
 /// The last type is a `var` parameter.
-fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize], u32) {
+fn read_symbols(written: Names) -> (Symbols, [u32; KINDS as usize], u32) {
     let mut info = DebugInfo::new("Shop.pas");
     let text = info.text();
+    let is_whole = written == Names::WithUnits;
     let name = |unit: &str, class: &str| match is_whole {
         true => format!("@{unit}@{class}"),
         false => class.to_owned(),
@@ -718,6 +753,11 @@ fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize], u32) {
     let item = info.class_with(&name("Shop", "TItem"), None, 24, &fields);
     let fields = [("FSold", 24, DOUBLE)];
     let class = info.class_with(&name("Shop", "TDiscount"), Some(item), 32, &fields);
+    if written == Names::BesideForeign {
+        info.unit("Shop");
+        info.type_of_unit("TItem", item - 1);
+        info.type_of_unit("TDiscount", class - 1);
+    }
     let numbers = info.dynamic_array(INTEGER);
     let kinds = [("knNone", 0), ("knCash", 1), ("knCard", 2)];
     let kind = info.enumeration("TKind", 0x10, &kinds);
@@ -730,10 +770,17 @@ fn read_symbols(is_whole: bool) -> (Symbols, [u32; KINDS as usize], u32) {
         .map(|((name, offset), ty)| (name, offset, ty))
         .collect();
     let helper = info.record_with("TListHelper", 24, &parts);
-    let generic = name(
-        "System@Generics@Collections",
-        "%TList__1$p14Shop@TDiscount%",
-    );
+    let arguments = if is_whole {
+        "14Shop@TDiscount"
+    } else {
+        "9TDiscount"
+    };
+    let generic = format!("%TList__1$p{arguments}%");
+    let generic = name("System@Generics@Collections", &generic);
+    if written == Names::BesideForeign {
+        let fields = [("FCount", 4, INTEGER), ("FFirst", 8, pointer)];
+        info.class_with("%TList__1$i%", None, 28, &fields);
+    }
     let list = info.class_with(&generic, None, 28, &[("FListHelper", 4, helper)]);
     let items = info.dynamic_array(pointer);
     let fields = [("FList", 4, items), ("FCount", 8, INTEGER)];
@@ -752,7 +799,7 @@ fn read_number(name: &str, usual: u64) -> u64 {
 #[test]
 fn a_value_is_right_or_marked_or_unknown() {
     let seed = read_number("SEED", 0);
-    let known = [read_symbols(true), read_symbols(false)];
+    let known = NAMES.map(read_symbols);
     let mut whole = Tally::default();
     for round in seed..seed + read_number("ROUNDS", 400) {
         let mut world = World::new(round);
@@ -765,7 +812,8 @@ fn a_value_is_right_or_marked_or_unknown() {
             if step % 6 != 5 {
                 continue;
             }
-            let (symbols, types, price) = &known[usize::from(round % 4 < 2)];
+            let names = usize::try_from(round / 2 % 3).unwrap();
+            let (symbols, types, price) = &known[names];
             let pieces = Pieces(&world.heap.memory);
             let mut judge = Judge {
                 world: &world,
@@ -778,7 +826,7 @@ fn a_value_is_right_or_marked_or_unknown() {
                 types: *types,
                 price: *price,
                 is_damaged,
-                has_units: round % 4 >= 2,
+                names: NAMES[names],
                 tally: Tally::default(),
             };
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -824,7 +872,7 @@ impl Memory for Counted<'_> {
 #[test]
 fn random_bytes_end_every_question_soon() {
     const SIZE: u32 = 0x8000;
-    let (symbols, types, price) = read_symbols(true);
+    let (symbols, types, price) = read_symbols(Names::WithUnits);
     for seed in 0..60 {
         let mut dice = Dice((seed + 1) * 0x9e37_79b9);
         let mut words = Vec::new();

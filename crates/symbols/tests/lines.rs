@@ -243,6 +243,7 @@ fn build(units: &[Unit], lost: Option<(usize, usize, u16)>) -> Symbols {
 #[test]
 fn no_answer_that_a_lost_line_may_change_looks_certain() {
     let (mut wrong_lines, mut lost_answers, mut hints) = (0, 0, 0);
+    let mut without_line = 0;
     for seed in 1..=1500 {
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
         let units = make_units(&mut dice);
@@ -260,6 +261,11 @@ fn no_answer_that_a_lost_line_may_change_looks_certain() {
                 .is_none_or(|own| !own.name.starts_with(&format!("Unit{unit}.")));
             if is_other_unit {
                 assert_eq!(truth, place, "seed {seed}, {at:#x}");
+            } else if let (Some(_), None) = (&truth, &place) {
+                // It looks like a procedure of a library.
+                let own = found.describe_procedure(Rva(at)).unwrap();
+                assert_eq!(own.lost_lines, 1, "seed {seed}, {at:#x}");
+                without_line += 1;
             } else if let (Some(truth), Some(place)) = (truth, place) {
                 assert_eq!(place.lost_lines, 1, "seed {seed}, {at:#x}");
                 wrong_lines += u32::from((truth.line, truth.file) != (place.line, place.file));
@@ -319,6 +325,7 @@ fn no_answer_that_a_lost_line_may_change_looks_certain() {
     }
     // The rules above say nothing about cases that never came.
     assert!(wrong_lines > 500, "{wrong_lines}");
+    assert!(without_line > 200, "{without_line}");
     assert!(lost_answers > 200, "{lost_answers}");
     assert!(hints > 1000, "{hints}");
 }

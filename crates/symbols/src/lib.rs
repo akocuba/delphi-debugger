@@ -143,6 +143,15 @@ pub enum Member {
     Method,
 }
 
+/// Where the value of a property comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropertySource {
+    /// A method with this name. Only the program can run it.
+    Method(String),
+    /// Its name and the class that has it, which may be an ancestor.
+    Field(String, TypeId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldInfo {
     pub name: String,

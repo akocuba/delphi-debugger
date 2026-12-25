@@ -4,7 +4,7 @@
 //! the fields are. The two are joined by unit, name and size, because names
 //! repeat: a wrong class would give wrong values that look right.
 
-use symbols::{ClassInfo, FieldInfo, FoundClasses, Member, Shape, Symbols, TypeId};
+use symbols::{ClassInfo, FieldInfo, FoundClasses, Member, PropertySource, Shape, Symbols, TypeId};
 
 use crate::array::Holds;
 use crate::declared::{Declared, read_description, read_doubles, read_unit};
@@ -146,10 +146,33 @@ pub struct MissingField {
     pub name: String,
     /// The name means something, but no field.
     pub member: Option<Member>,
+    /// Where the value of a property comes from. Nothing when that is not certain.
+    pub source: Option<ValueSource>,
     /// The field behind a property with this name, by custom.
     pub similar: Option<String>,
     /// Classes whose fields are not known.
     pub unknown: Vec<String>,
+}
+
+/// Where the value of a property comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueSource {
+    Field {
+        name: String,
+        /// The class with that field, and the one whose field of the same name a path
+        /// leads to instead.
+        hidden: Option<(String, String)>,
+    },
+    /// A method, which only the program can run.
+    Method {
+        name: String,
+        /// The class whose method the property names. Nothing when no known class
+        /// has it.
+        class: Option<String>,
+        /// The class of the object, or some between, may replace that method. The
+        /// debug information does not say whether they do.
+        replaced_in: Vec<String>,
+    },
 }
 
 /// An object with a class that makes sense.
@@ -267,6 +290,9 @@ impl Program<'_> {
                 class: object.class,
                 name: name.to_owned(),
                 member: members.first().map(|(.., member)| *member),
+                source: members
+                    .first()
+                    .and_then(|(index, ..)| self.find_value_source(&levels, *index, visible, name)),
                 similar: levels.iter().find_map(|level| {
                     let fields = &level.known.as_ref()?.1.fields;
                     find_similar(fields, name)
@@ -318,6 +344,65 @@ impl Program<'_> {
         })
     }
 
+    /// For a property of the class at `index`. The declared class is at `visible`.
+    fn find_value_source(
+        &self,
+        levels: &[Level],
+        index: usize,
+        visible: usize,
+        property: &str,
+    ) -> Option<ValueSource> {
+        let (ty, _) = levels.get(index)?.known.as_ref()?;
+        let name = match self.symbols.find_source(*ty, property)? {
+            PropertySource::Field(name, owner) => {
+                return self.find_reachable(levels, visible, name, owner);
+            }
+            PropertySource::Method(name) => name,
+        };
+        let has_method = |level: &&Level| {
+            let known = level.known.as_ref();
+            known
+                .is_some_and(|(ty, _)| self.symbols.find_member(*ty, &name) == Some(Member::Method))
+        };
+        let (descendants, own) = levels.split_at_checked(index)?;
+        let find = |levels: &[Level]| {
+            let levels = levels.iter().filter(has_method);
+            levels.map(|level| level.name.clone()).collect::<Vec<_>>()
+        };
+        let (class, replaced_in) = (find(own).into_iter().next(), find(descendants));
+        Some(ValueSource::Method {
+            name,
+            class,
+            replaced_in,
+        })
+    }
+
+    /// Whether a path with the name of this field leads to it.
+    fn find_reachable(
+        &self,
+        levels: &[Level],
+        visible: usize,
+        name: String,
+        owner: TypeId,
+    ) -> Option<ValueSource> {
+        let infos = levels.iter().enumerate();
+        let mut having: Vec<_> = infos
+            .filter_map(|(index, level)| {
+                let (ty, info) = level.known.as_ref()?;
+                let has_it = info.fields.iter().any(|field| is_same(&field.name, &name));
+                has_it.then_some((index, *ty, &level.name))
+            })
+            .collect();
+        having.sort_by_key(|(index, ..)| *index < visible);
+        let (_, taken, other) = having.first()?;
+        let (.., own) = having.iter().find(|(_, ty, _)| *ty == owner)?;
+        let is_hidden = *taken != owner;
+        Some(ValueSource::Field {
+            hidden: is_hidden.then(|| ((*own).clone(), (*other).clone())),
+            name,
+        })
+    }
+
     fn enter_record(
         &self,
         before: &Found,
@@ -333,6 +418,17 @@ impl Program<'_> {
                 class: record.clone(),
                 name: name.to_owned(),
                 member: self.symbols.find_member(place.ty, name),
+                source: self
+                    .symbols
+                    .find_source(place.ty, name)
+                    .map(|own| match own {
+                        PropertySource::Field(name, _) => ValueSource::Field { name, hidden: None },
+                        PropertySource::Method(name) => ValueSource::Method {
+                            name,
+                            class: self.symbols.type_name(place.ty),
+                            replaced_in: Vec::new(),
+                        },
+                    }),
                 similar: find_similar(fields, name),
                 unknown: if info.is_none() {
                     vec![record]

@@ -14,6 +14,8 @@ const GENERIC_UNIT: &str = "System.Generics.Collections";
 const GENERIC_NAME: &str = "TList<";
 /// All of them, whatever their elements are.
 const ANY_GENERIC_NAME: &str = "TList<>";
+/// The field with the array and the count, only in lists of Delphi.
+const HELPER_NAME: &str = "FListHelper";
 const PLAIN_UNIT: &str = "System.Classes";
 const PLAIN_NAME: &str = "TList";
 /// A plain list that takes only objects.
@@ -84,7 +86,7 @@ impl Program<'_> {
                 },
             });
         }
-        let helper = find(&fields, object, "FListHelper")?;
+        let helper = find(&fields, object, HELPER_NAME)?;
         let inner = self.symbols.class(helper.ty)?.fields;
         Some(Parts {
             items: find(&inner, helper.at, "FItems")?.at,
@@ -95,26 +97,33 @@ impl Program<'_> {
     }
 
     /// The fields of a generic list do not depend on its elements. That holds
-    /// only when all known ones agree.
+    /// only when all known ones agree. Some programs write their names without the
+    /// unit, then the helper tells them from lists of other libraries.
     fn find_common_fields(&self, size: u32) -> Option<Vec<FieldInfo>> {
-        let FoundClasses::InUnit(lists) = self.symbols.find_classes(GENERIC_UNIT, ANY_GENERIC_NAME)
-        else {
-            return None;
+        let has_helper =
+            |info: &ClassInfo| info.fields.iter().any(|field| field.name == HELPER_NAME);
+        let (lists, is_proven) = match self.symbols.find_classes(GENERIC_UNIT, ANY_GENERIC_NAME) {
+            FoundClasses::InUnit(lists) => (lists, true),
+            FoundClasses::ByName(lists) => (lists, false),
         };
-        let mut lists = lists.iter().map(|ty| self.symbols.class(*ty));
-        let first = lists.next()??;
+        let infos = lists.iter().map(|ty| self.symbols.class(*ty));
+        let mut infos = infos.filter(|info| is_proven || info.as_ref().is_some_and(has_helper));
+        let first = infos.next()??;
+        let layout = self.describe_layout(&first);
         let is_same = |other: Option<ClassInfo>| {
-            other.is_some_and(|other| {
-                let names = |info: &ClassInfo| -> Vec<_> {
-                    let fields = info.fields.iter();
-                    fields
-                        .map(|field| (field.name.clone(), field.offset))
-                        .collect()
-                };
-                other.size == first.size && names(&other) == names(&first)
-            })
+            other.is_some_and(|other| self.describe_layout(&other) == layout)
         };
-        (has_size(&first, size) && lists.all(is_same)).then_some(first.fields)
+        (has_size(&first, size) && infos.all(is_same)).then_some(first.fields)
+    }
+
+    /// Its size, its fields and the ones of its helper.
+    fn describe_layout(&self, list: &ClassInfo) -> (u32, Vec<(String, u32)>) {
+        let helper = list.fields.iter().find(|field| field.name == HELPER_NAME);
+        let inner = helper.and_then(|field| self.symbols.class(field.ty));
+        let inner = inner.map_or(Vec::new(), |inner| inner.fields);
+        let fields = list.fields.iter().chain(&inner);
+        let fields = fields.map(|field| (field.name.clone(), field.offset));
+        (list.size, fields.collect())
     }
 
     fn read_list(&self, object: &Object, parts: &Parts) -> Result<List, Reason> {

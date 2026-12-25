@@ -17,7 +17,7 @@ use symbols::{Enumeration, Shape, Symbols, TypeId};
 
 pub use declared::Declared;
 pub use heap::Life;
-pub use object::{Doubt, Field, Fields, Found, Miss, MissingField, PathError, Step};
+pub use object::{Doubt, Field, Fields, Found, Miss, MissingField, PathError, Step, ValueSource};
 pub use text::Text;
 
 use array::Holds;

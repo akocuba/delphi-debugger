@@ -5,8 +5,10 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::bytes::Bytes;
 use crate::names::{is_temporary, make_readable};
-use crate::td32::{Line, Procedure, Variable};
-use crate::{ClassInfo, Enumeration, Member, Passing, Rva, Shape, Storage, Symbols, TypeId};
+use crate::td32::{Line, Procedure, Source, Variable};
+use crate::{
+    ClassInfo, Enumeration, Member, Passing, PropertySource, Rva, Shape, Storage, Symbols, TypeId,
+};
 
 /// More only in a damaged file.
 const MOST_ANCESTORS: usize = 64;
@@ -78,6 +80,9 @@ pub struct ProcedureInfo {
     /// Its first instructions build a frame. False does not prove that it has
     /// none, only that nobody should count on one.
     pub builds_frame: bool,
+    /// See [`CodePlace::lost_lines`]. Without them a procedure that has no line may
+    /// still have a source.
+    pub lost_lines: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +273,7 @@ impl Symbols {
             name: self.name_procedure(procedure),
             start: procedure.start,
             builds_frame: self.starts_with(procedure.start, &BUILD_FRAME),
+            lost_lines: self.count_lost_around(procedure),
         })
     }
 
@@ -314,10 +320,10 @@ impl Symbols {
         };
         let wanted = name.to_lowercase();
         let is_wanted = |variable: &&Variable| {
-            let name = self.tables.name(variable.name, Bytes::new(&self.image));
+            let name = || self.tables.name(variable.name, Bytes::new(&self.image));
             variable.module == own.module
                 && !self.belongs_to_unit(variable)
-                && short_name(&name).to_lowercase() == wanted
+                && short_name(&name()).to_lowercase() == wanted
                 && !self.uses(own, &self.find_proof(variable))
         };
         let found = self.tables.globals.iter().filter(is_wanted);
@@ -496,6 +502,33 @@ impl Symbols {
     pub fn find_member(&self, ty: TypeId, name: &str) -> Option<Member> {
         let file = Bytes::new(&self.image);
         self.tables.find_member(ty, name, file)
+    }
+
+    /// Where the value of a property of the class itself comes from. Nothing when
+    /// that is not certain.
+    pub fn find_source(&self, ty: TypeId, property: &str) -> Option<PropertySource> {
+        let file = Bytes::new(&self.image);
+        let (distance, of) = match self.tables.find_source(ty, property, file)? {
+            Source::Method(name) => return Some(PropertySource::Method(name)),
+            // A record may begin with a field, but a property that is only written has
+            // the same zero.
+            Source::Field(0, _) => return None,
+            Source::Field(distance, of) => (distance, of),
+        };
+        let mut next = Some(ty);
+        for _ in 0..MOST_ANCESTORS {
+            let ty = next?;
+            let info = self.class(ty)?;
+            // A property may also read a part of a record, which begins where the
+            // record does. The type tells them apart.
+            let mut fields = info.fields.iter().filter(|own| own.offset == distance);
+            if let Some(field) = fields.next() {
+                let is_only = fields.next().is_none() && field.ty == of;
+                return is_only.then(|| PropertySource::Field(field.name.clone(), ty));
+            }
+            next = info.parent;
+        }
+        None
     }
 
     /// Every class with this name. The compiler writes the unit into the name of a

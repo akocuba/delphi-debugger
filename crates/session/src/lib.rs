@@ -6,6 +6,7 @@ mod look_up;
 mod stack;
 mod step;
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
@@ -13,7 +14,8 @@ use std::time::{Duration, Instant};
 pub use debuggee::{Debuggee, DebuggeeError, Event, Registers, Stepped, ThreadId};
 pub use exceptions::{Exception, KEPT_EXCEPTIONS, Nearest, Raised};
 pub use look_up::{
-    Detail, Holder, LONG_TEXT, MOST_ELEMENTS, MOST_FIELDS, NameDoubt, NotFound, Outer, Seen,
+    Detail, Holder, LONG_TEXT, MOST_ELEMENTS, MOST_FIELDS, MOST_VARIABLES, NameDoubt, NotFound,
+    Outer, Seen,
 };
 pub use stack::{Call, Code, Stack, StackEnd};
 pub use step::{How, StepNote, StepProgress};
@@ -23,7 +25,7 @@ pub use symbols::{
 };
 pub use values::{
     Address, Declared, Doubt, Elements, Field, Fields, Life, Memory, Miss, MissingField, PathError,
-    Reason, Text, Unreadable, Value,
+    Reason, Text, Unreadable, Value, ValueSource,
 };
 
 use exceptions::Exceptions;
@@ -128,6 +130,9 @@ pub struct Variables {
     pub constants: Vec<Named>,
     pub globals: Vec<Named>,
     pub hidden_temporaries: usize,
+    /// Names that may mean something else in the source than what is listed. Only
+    /// the first [`MOST_VARIABLES`] are examined.
+    pub doubts: Vec<(String, NameDoubt)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +150,8 @@ struct OwnCall {
     frame: Option<Address>,
     at: Rva,
     scope: Scope,
+    /// The procedures around this one, the nearest first. Found when first needed.
+    outer: OnceCell<Vec<(Rva, Scope)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,7 +560,13 @@ impl<D: Debuggee> Session<D> {
             });
             named.collect()
         };
+        let (locals, constants) = (&own.scope.locals, &own.scope.constants);
+        let all = locals.iter().chain(constants).chain(&own.scope.globals);
+        let names = all
+            .take(MOST_VARIABLES)
+            .map(|variable| variable.name.clone());
         Ok(Variables {
+            doubts: self.find_name_doubts(&own, names),
             locals: read(&own.scope.locals),
             constants: read(&own.scope.constants),
             globals: read(&own.scope.globals),
@@ -581,6 +594,7 @@ impl<D: Debuggee> Session<D> {
             frame: call.frame,
             at: call.at,
             scope: self.symbols.scope_at(call.at).ok_or(Refused::NoSource)?,
+            outer: OnceCell::new(),
         })
     }
 
@@ -628,13 +642,16 @@ impl<D: Debuggee> Session<D> {
     fn find_nearest(&self, start: Registers, is_return: bool) -> Option<Nearest> {
         let mut nearest = None;
         let mut filter = OwnFilter::default();
+        // A nearer call may be own code whose lines cannot be read.
+        let mut has_lost = false;
         self.walker().walk(start, is_return, &mut |call| {
+            has_lost |= call.lost_lines > 0;
             let is_own = filter.accepts(call);
             match &call.code {
                 Code::Own(place) if is_own => {
                     nearest = Some(Nearest {
                         place: place.clone(),
-                        is_certain: call.is_certain,
+                        is_certain: call.is_certain && !has_lost,
                     });
                     ControlFlow::Break(())
                 }

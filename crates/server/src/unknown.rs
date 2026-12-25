@@ -139,6 +139,7 @@ mod tests {
             constants: vec![name(Value::Unknown(Reason::Freed(Address(0x5000))))],
             globals: vec![name(list), name(Value::Nil)],
             hidden_temporaries: 0,
+            doubts: Vec::new(),
         });
         assert_eq!(
             unknown.describe(),

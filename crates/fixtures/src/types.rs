@@ -88,12 +88,31 @@ impl DebugInfo {
         self.add_type(vec![0x3a, 0, 0, 0, 0, 0])
     }
 
-    /// The type a property has among the fields of its class.
+    /// The type a property has among the fields of its class. Where its value comes
+    /// from is damaged.
     pub fn property(&mut self, target: u32) -> u32 {
+        self.property_from(target, 6, 0)
+    }
+
+    /// A property whose value a method computes. Delphi writes the class in front,
+    /// `@Shop@TItem@GetPrice`.
+    pub fn property_by(&mut self, target: u32, getter: &str) -> u32 {
+        let getter = self.name(getter);
+        self.property_from(target, 2, getter)
+    }
+
+    /// A property that reads the field at this distance from the start of the object.
+    pub fn property_of(&mut self, target: u32, field: u32) -> u32 {
+        self.property_from(target, 0, field)
+    }
+
+    fn property_from(&mut self, target: u32, flags: u16, read: u32) -> u32 {
         let mut data = record(0x35);
         data.extend(target.to_le_bytes());
-        data.extend([6, 0, 0, 0, 0, 0, 0, 0, 0, 0x80]);
-        data.extend([0; 8]);
+        data.extend(flags.to_le_bytes());
+        data.extend([0, 0, 0, 0, 0, 0, 0, 0x80]);
+        data.extend(read.to_le_bytes());
+        data.extend([0; 4]);
         self.add_type(data)
     }
 
