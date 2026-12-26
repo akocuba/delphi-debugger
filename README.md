@@ -2,7 +2,7 @@
 
 Pozwala agentowi AI obserwować program Delphi Win32: zatrzymać go w wybranej linii, przeczytać zmienne i zobaczyć, kto wywołał bieżącą procedurę. Agent rozmawia z debuggerem przez [MCP](https://modelcontextprotocol.io). Debugger tylko czyta: nie zmienia zmiennych programu, jego pliku exe ani źródeł. Zapisuje jeden własny plik, [listę tego, czego nie umiał pokazać](#lista-braków).
 
-**Stan: etap 3 odebrany bez ostatniej części.** Zostały w niej listy liczb, kwot i rekordów oraz sporne parametry. Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Działają też ścieżki przez pola i elementy, na przykład `Item.FPrice` albo `Items[2].FName`. Czytelne typy to liczby, znaki, `string`, `AnsiString`, wyliczenia, zbiory, rekordy, tablice stałe i dynamiczne, obiekty, listy `TList`, `TList<T>` i `TObjectList<T>` z obiektami, daty w polach oraz parametry `var` tych typów. `Variant`, `WideString`, `ShortString`, wskaźniki metod i interfejsy pozostają „nieznane” z podanym powodem.
+**Stan: etap 3 odebrany.** Dla list liczb, tekstów, kwot i rekordów debugger podaje na razie tylko liczbę elementów i ich typ, a część rekordów w parametrach pozostaje „nieznana”. Działa uruchomienie, podłączenie, breakpointy, kroki, pauza, lista wyjątków, stos wywołań oraz zmienne każdej procedury na stosie i jej modułu. Działają też ścieżki przez pola i elementy, na przykład `Item.FPrice` albo `Items[2].FName`. Czytelne typy to liczby, znaki, `string`, `AnsiString`, wyliczenia, zbiory, rekordy, tablice stałe i dynamiczne, obiekty, listy `TList`, `TList<T>` i `TObjectList<T>` z obiektami, daty w polach oraz parametry `var` tych typów. `Variant`, `WideString`, `ShortString`, wskaźniki metod i interfejsy pozostają „nieznane” z podanym powodem.
 
 ## Czego nie widzi
 
@@ -45,6 +45,16 @@ Klient MCP uruchamia serwer z argumentami:
 | `variables` | zmienne procedury i jej modułu. Z `name` jedna wartość dokładniej: ścieżka przez pola i elementy, wszystkie pola obiektu, do 100 pól rekordu lub elementów tablicy albo listy, dłuższy tekst. `from` oddaje dalszą część. `frame` to numer ze `stack` wywołanego bez `thread`, a gdy go nie ma, najbliższa procedura ze źródłem |
 | `status` | stan, breakpointy, ostatnie wyjątki i liczby do raportu, w tym pominięte miejsca pliku exe i liczba wartości „nieznanych” z powodami |
 | `end` | kończy sesję |
+
+### Gdy program stoi, a agent go nie puszcza
+
+Najpierw poproś agenta o `continue` albo `end`. Jeśli nie odpowiada:
+
+| Co robisz | Co się stanie |
+|---|---|
+| Zamykasz VS Code | Debugger się odłącza, a program działa dalej. Program uruchomiony przez `start` zostaje zamknięty. Gdy `attach` ostrzegał, że program może zginąć razem z klientem, licz się z jego końcem |
+| Zabijasz program | Sesja się kończy, a niezapisane dane programu przepadają. Uruchom go ponownie, a agent wywoła `attach` i ustawi breakpointy od nowa |
+| Zabijasz `delphi-debugger.exe` | **Program zwykle też się kończy.** W Menedżerze zadań są dwa takie procesy: zabicie pracującego kończy program, zabicie czekającego tylko go odłącza. Nie widać, który jest który |
 
 ### Zasady, które warto znać
 
